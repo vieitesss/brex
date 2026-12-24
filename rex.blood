@@ -295,7 +295,7 @@ test "a window is found by label, position, or the beginning of one label" {
 }
 
 
-priv fn replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+fn replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
     let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
     errdefer std.sys.Net.close_quiet(move server)
     let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1 }
@@ -306,7 +306,7 @@ priv fn replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix
     (c, move server)
 }
 
-priv fn ok(id: u64, payload: str) -> str {
+fn ok(id: u64, payload: str) -> str {
     "{\"type\":\"response\",\"id\":\"${id}\",\"payload\":${payload}}"
 }
 
@@ -417,5 +417,169 @@ test "an unrelated error while reading older text still fails" {
         }
         assert got == "internal: boom"
         assert h.id == 7 && h.start == 60
+    }
+}
+
+test "latest keeps the leading modes and counts offsets after them" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"\\u001b[?1h\\u001b[?2004hpre\",\"id\":4,\"total\":30}"),
+            ok(2, "{\"data\":\"half\\r\\nrest\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 10)?
+        assert text == "\u{1b}[?1h\u{1b}[?2004hrest"
+        assert rest is .Some(_)
+        match rest {
+            .Some(h) => assert h.id == 4 && h.total == 17 && h.start == 13 && h.anchor == "rest",
+            .None => assert false,
+        }
+    }
+}
+
+test "latest reads the whole alternate screen and keeps its modes" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"\\u001b[?1049h\\u001b[?25halt screen\",\"id\":4,\"total\":24}"),
+            ok(2, "{\"data\":\"alt screen\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 5)?
+        assert text == "\u{1b}[?1049h\u{1b}[?25halt screen"
+        assert rest is .None
+    }
+}
+
+test "latest and older keep offsets from the modes, even after Rex drops the copy" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"\\u001b[?1h\\u001b[?2004hone\\r\\ntwo\\r\\nthree\\r\\nfour\\r\\nfive\\r\\nsix\",\"id\":4,\"total\":45}"),
+            ok(2, "{\"data\":\"r\\r\\nfive\\r\\nsix\",\"eof\":true}"),
+            failed(3, "not_found", "gone"),
+            ok(4, "{\"content\":\"\\u001b[?1h\\u001b[?2004h\\u001b[?1006hone\\r\\ntwo\\r\\nthree\\r\\nfour\\r\\nfive\\r\\nsix\",\"id\":9,\"total\":53}"),
+            ok(5, "{\"data\":\"five\",\"eof\":true}"),
+            ok(6, "{\"data\":\"wo\\r\\nthree\\r\\nfour\\r\\n\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 12)?
+        assert text == "\u{1b}[?1h\u{1b}[?2004hfive\r\nsix"
+        let h = match rest {
+            .Some(h) => h,
+            .None => { assert false; History { id: 0, total: 0, start: 0, anchor: "" } },
+        }
+        assert h.id == 4 && h.total == 32 && h.start == 23 && h.anchor == "five"
+        let got = c.older("s", "b", mut h, 17)?
+        assert got == .Some("three\r\nfour\r\n")
+        assert h.id == 9 && h.total == 32 && h.start == 10 && h.anchor == "three"
+    }
+}
+
+test "older stops at the end of the leading modes and never includes them" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"\\u001b[?2004hfirst line\\r\\nsecond line\",\"id\":4,\"total\":31}"),
+            ok(2, "{\"data\":\"second line\",\"eof\":true}"),
+            ok(3, "{\"data\":\"irst line\\r\\nsecond line\",\"eof\":true}"),
+            ok(4, "{\"data\":\"first line\\r\\n\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 11)?
+        assert text == "\u{1b}[?2004hsecond line"
+        let h = match rest {
+            .Some(h) => h,
+            .None => { assert false; History { id: 0, total: 0, start: 0, anchor: "" } },
+        }
+        assert h.id == 4 && h.total == 23 && h.start == 12 && h.anchor == "second line"
+        assert c.older("s", "b", mut h, 100)? == .Some("first line\r\n")
+        assert h.start == 0
+        assert c.older("s", "b", mut h, 100)? is .None
+    }
+}
+
+test "a read retries from the next byte when it starts inside a character" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"data\":\"\\ufffdab\",\"eof\":false}"),
+            ok(2, "{\"data\":\"abc\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        assert c.read("s", "b", 3, 5, 9)? == "abc"
+    }
+}
+
+test "a read retries at most three times for a character it cannot skip" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"data\":\"\\ufffdxx\",\"eof\":false}"),
+            ok(2, "{\"data\":\"\\ufffdxx\",\"eof\":false}"),
+            ok(3, "{\"data\":\"\\ufffdxx\",\"eof\":false}"),
+            ok(4, "{\"data\":\"\\ufffdx\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        assert c.read("s", "b", 3, 0, 5)? == "\u{FFFD}x"
+    }
+}
+
+test "older reads farther back for a line longer than its window" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"data\":\"abcd\\n\",\"eof\":true}"),
+            ok(2, "{\"data\":\"x\\r\\n123456\\n\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let h = History { id: 3, total: 200, start: 150, anchor: "anchor" }
+        let got = c.older("s", "b", mut h, 5)?
+        assert got == .Some("123456\n")
+        assert h.start == 143 && h.anchor == "123456"
+    }
+}
+
+test "latest reads farther back for a line longer than its window" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"prefix\",\"id\":4,\"total\":30}"),
+            ok(2, "{\"data\":\"abcde\",\"eof\":true}"),
+            ok(3, "{\"data\":\"prev\\r\\nline\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 5)?
+        assert text == "line"
+        match rest {
+            .Some(h) => assert h.id == 4 && h.total == 30 && h.start == 26 && h.anchor == "line",
+            .None => assert false,
+        }
+    }
+}
+
+test "a read that finds no line after 4 MB gives up" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"data\":\"no\\n\",\"eof\":true}"),
+            ok(2, "{\"data\":\"\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let h = History { id: 3, total: 4_100_000, start: 4_000_100, anchor: "anchor" }
+        assert c.older("s", "b", mut h, 4_000_000)? is .None
+    }
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"prefix\",\"id\":4,\"total\":4_000_100}"),
+            ok(2, "{\"data\":\"no\\n\",\"eof\":true}"),
+            ok(3, "{\"data\":\"\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 4_000_000)?
+        assert text == "no\n"
+        assert rest is .None
     }
 }
