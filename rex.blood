@@ -26,7 +26,10 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct WriteText { data: str }
 @derive(std.Json) priv struct FormatArgs { session_id: str, block_id: str, args: FormatOptions }
 @derive(std.Json) priv struct FormatOptions { format: str, extra_cursor: bool, extra_style: bool,
-    extra_modes: bool, extra_keyboard: bool, extra_kitty_keyboard: bool, extra_scrolling_region: bool, extra_tabstops: bool, extra_charsets: bool }
+    extra_modes: bool, extra_keyboard: bool, extra_kitty_keyboard: bool, extra_scrolling_region: bool, extra_tabstops: bool, extra_charsets: bool,
+    max_bytes: u64 }
+@derive(std.Json) priv struct ReadArgs { session_id: str, block_id: str, args: ReadPart }
+@derive(std.Json, Copy) priv struct ReadPart { id: u64, offset: u64, max_bytes: u64 }
 
 // What we receive. Decoding skips JSON fields we don't declare, so these list only what we use.
 @derive(std.Json) priv struct Envelope { type: str, id: Option<str> = .None, error: Option<Failure> = .None }
@@ -38,7 +41,11 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct Window { window_id: str, focused_block_id: Option<str> = .None }
 @derive(std.Json) priv struct Ticket { ticket: str }
 @derive(std.Json) priv struct Written { bytes_written: u64 }
-@derive(std.Json) priv struct Screen { content: str }
+@derive(std.Json) priv struct Screen { content: str, id: Option<u64> = .None, total: u64 = 0 }
+@derive(std.Json) priv struct Part { data: str, eof: bool }
+
+priv const PART: u64 = 983_040 // the most Rex puts in one answer
+priv const RECENT: u64 = 4_000_000
 
 /// An open control connection.
 pub linear struct Control {
@@ -83,10 +90,32 @@ pub fn Control.ticket(mut c: Control, session_id: str, block_id: str) -> str nee
 
 /// The terminal's scrollback and screen, as escape sequences that redraw it. With `modes`, they
 /// also switch on what the program has, such as mouse reports or the alternate screen.
+///
+/// Rex can keep 64 MB of scrollback. When there is much more than `RECENT` bytes, this leaves out the oldest.
 pub fn Control.screen(mut c: Control, session_id: str, block_id: str, modes: bool) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
     let args = FormatOptions { format: "vt", extra_cursor: true, extra_style: true,
-        extra_modes: modes, extra_keyboard: modes, extra_kitty_keyboard: modes, extra_scrolling_region: modes, extra_tabstops: modes, extra_charsets: modes }
-    c.call<FormatArgs, Screen>("com.superlogical.terminal.format", FormatArgs { session_id: session_id.clone(), block_id: block_id.clone(), args })?.content
+        extra_modes: modes, extra_keyboard: modes, extra_kitty_keyboard: modes, extra_scrolling_region: modes, extra_tabstops: modes, extra_charsets: modes,
+        max_bytes: PART }
+    let first = c.call<FormatArgs, Screen>("com.superlogical.terminal.format", FormatArgs { session_id: session_id.clone(), block_id: block_id.clone(), args })?
+    let id = first.id ?? return first.content // that was all of it
+    let skip = first.total > first.content.len() + RECENT
+    let text = if skip { "" } else { first.content.clone() }
+    let offset = if skip { first.total - RECENT } else { text.len() }
+    loop {
+        let args = ReadArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: ReadPart { id, offset, max_bytes: PART } }
+        let part = c.call<ReadArgs, Part>("com.superlogical.terminal.blob_read", args)?
+        text.push(part.data)
+        offset += part.data.len()
+        if part.eof { break }
+        if part.data.is_empty() { fail .Protocol("the screen ended early") }
+    }
+    if skip { after_first_line(text) } else { text }
+}
+
+/// We may have started reading in the middle of a line, or even of an escape sequence.
+fn after_first_line(text: str) -> str {
+    let end = std.bytes.find(text, 0, text.len(), "\n")
+    if end == text.len() { text.clone() } else { text[end + 1..text.len()].clone() }
 }
 
 /// Types `data` into the terminal. Waits for the answer, which keeps the keys in order.
@@ -116,4 +145,37 @@ fn Control.receive(mut c: Control) -> str needs { std.sys.Net, std.sys.Random } 
 
 fn decode<T: std.Json>(msg: str) -> T fails { Error } {
     std.json.decode<T>(msg) catch { e => fail .Json(e) }
+}
+
+/// Asks for a screen when the server's answers are already waiting: `payloads`, in order.
+priv fn screen_from(payloads: Vec<str>) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+    let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move server)
+    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1 }
+    defer c.close()
+    for n in 0..payloads.len() {
+        let answer = "{\"type\":\"response\",\"id\":\"${n + 1}\",\"payload\":${payloads[n]}}"
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, answer, .None)) catch { e => fail .Io(e) }
+    }
+    c.screen("s", "b", true)?
+}
+
+test "a screen too big for one answer is read in parts" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        assert screen_from(["{\"content\":\"all\"}"])? == "all"
+        assert screen_from([
+            "{\"content\":\"one \",\"id\":3,\"total\":13}",
+            "{\"data\":\"two \",\"eof\":false}",
+            "{\"data\":\"three\",\"eof\":true}",
+        ])? == "one two three"
+    }
+}
+
+test "the oldest part of a huge screen is left out, up to a whole line" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        assert screen_from([
+            "{\"content\":\"oldest\",\"id\":3,\"total\":60000000}",
+            "{\"data\":\"half a line\\r\\nrecent\",\"eof\":true}",
+        ])? == "recent"
+    }
 }
