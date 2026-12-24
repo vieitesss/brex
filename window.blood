@@ -3,6 +3,8 @@ namespace brex.window
 
 priv const FONT_SIZE: f32 = 13.0
 priv const FRAME_NS: u64 = 8_000_000
+priv const RESIZE_NS: u64 = 50_000_000 // while the window's edge is dragged, resize this often
+priv const MAX_DROP_NS: u64 = 100_000_000
 priv const MAX_WAIT_MS: u64 = 1_000
 priv const MAX_EVENTS: u64 = 32
 priv const MAX_COMPOSED: u64 = 1_024
@@ -12,7 +14,8 @@ priv const MAX_COMPOSED: u64 = 1_024
 
 /// Opens a window titled `title` and returns once it closes, or the terminal's program exits.
 ///
-/// The terminal keeps the size it has in Rex, whatever the size of the window.
+/// The terminal gets the window's size unless another client owns it. Then it keeps that client's
+/// size until something is typed or clicked here.
 pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, session: str, block: str)
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { brex.rex.Error, NoWindow } {
@@ -37,8 +40,9 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
     defer scene.close()
     scene.prefer(.Instant)
 
-    // The stream's own snapshot is in a format we can't read, so ask for the screen instead.
-    feed(mut pane, win, rex.screen(session, block, true)?, std.sys.Clock.now())
+    rex.own(session, block, true)?
+
+    if !load(mut pane, win, mut rex, mut stream, session, block)? { return }
 
     let wakes: Vec<ui.FdWake> = []
     defer { for n in 0..wakes.len() { wakes[n].close() } }
@@ -47,6 +51,7 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
     win.set_visible(true)
     let input = Input.new()
     let drawn_at: u64 = 0
+    let fit = Fit { terminal: pane.term.size() }
     loop {
         // 1. What the program printed. Stop to draw now and then, even if it never stops printing.
         let started = std.sys.Clock.now()
@@ -54,7 +59,10 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
             match stream.poll(mut rex)? {
                 .None => break true
                 .Some(.Output(bytes)) => feed(mut pane, win, bytes, started)
-                .Some(.Resized { cols, rows }) => resize(mut pane, cols, rows)
+                .Some(.Resized { cols, rows }) => {
+                    resize(mut pane, cols, rows)
+                    fit.resized(pane.term.size())
+                }
                 .Some(.Ended) => return
                 .Some(.Keyboard) => {}
             }
@@ -73,9 +81,81 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
 
         // 3. Wait for keys, the mouse, more output, or the cursor's next blink.
         let wait = if !drained { 0 } else if changed { 1 } else { wait_ms(pane.next_tick_deadline_ns(now), now) }
+        if fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
         let typed = std.bytes.Bytes.new()
         if !input.handle(win, mut scene, mut pane, wait, mut typed) { return }
+
+        // 4. Make the terminal fit the window, before the keys reach it.
+        if input.window is .Some(window) { fit.window = .Some(size_in(pane.metrics, window)) }
+        let ask = fit.next(input.used, std.sys.Clock.now())
+        if ask.own { rex.own(session, block, false)? }
+        if ask.size is .Some(size) { rex.resize(session, block, size)? }
         if typed.len() > 0 { rex.write(session, block, typed.to_str() catch { _ => "" })? }
+    }
+}
+
+/// Shows what is on the terminal's screen now. Returns false if its program has exited.
+///
+/// The stream's own snapshot is in a format we can't read, so we ask for the screen instead. That
+/// already includes the output waiting in the stream, which we drop so as not to show it twice.
+/// What the program prints while Rex answers can still show twice.
+fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, session: str, block: str) -> bool
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { brex.rex.Error } {
+    let started = std.sys.Clock.now()
+    while stream.poll(mut rex)? is .Some(event) {
+        match event {
+            .Resized { cols, rows } => resize(mut pane, cols, rows)
+            .Ended => return false
+            .Output(_) | .Keyboard => {}
+        }
+        if std.sys.Clock.now() - started > MAX_DROP_NS { break } // it may never stop printing
+    }
+    feed(mut pane, win, rex.screen(session, block, true)?, std.sys.Clock.now())
+    true
+}
+
+/// Decides when to ask Rex for the size that fits the window.
+priv struct Fit {
+    terminal: vt.GridSize,                  // the size it has in Rex
+    window: Option<brex.rex.Size> = .None,  // the size that fits
+    asked: Option<brex.rex.Size> = .None,
+    asked_at: u64 = 0,
+    owned: bool = false, // we took the terminal, and it hasn't changed size since
+}
+
+priv struct Ask { own: bool, size: Option<brex.rex.Size> }
+
+fn Fit.resized(mut f: Fit, terminal: vt.GridSize) {
+    f.terminal = terminal
+    f.owned = false
+}
+
+/// Whether there is a size we haven't asked for yet.
+fn Fit.waiting(f: Fit) -> bool { f.window != f.asked }
+
+/// `used`: something was typed or clicked in the window, so the terminal should fit this one.
+fn Fit.next(mut f: Fit, used: bool, now: u64) -> Ask {
+    let window = f.window ?? return Ask { own: false, size: .None }
+    let fits = f.terminal == vt.GridSize.new(window.rows, window.columns)
+    let own = used && !fits && !f.owned
+    if own { f.owned = true }
+    let due = f.asked is .None || now - f.asked_at >= RESIZE_NS
+    if !own && !(f.waiting() && due) { return Ask { own: false, size: .None } }
+    f.asked = f.window
+    f.asked_at = now
+    Ask { own, size: .Some(window) }
+}
+
+/// The size of the terminal that fits in a window of `window` points.
+fn size_in(metrics: ui.terminal.CellMetrics, window: (f32, f32)) -> brex.rex.Size {
+    let (w, h) = window
+    let grid = metrics.grid_for(w, h)
+    brex.rex.Size {
+        columns: grid.cols,
+        rows: grid.rows,
+        cell_width_px: std.f32.round(metrics.cell_w * metrics.scale_factor).to_u64(),
+        cell_height_px: std.f32.round(metrics.cell_h * metrics.scale_factor).to_u64(),
     }
 }
 
@@ -128,6 +208,8 @@ priv struct Input {
     composed: buf<u8>,
     tracker: ui.terminal.InputTracker,
     pointer: (f32, f32),
+    window: Option<(f32, f32)>, // its size, once we know it
+    used: bool,                 // the last `handle` had a key or a click
 }
 
 fn Input.new() -> Input {
@@ -137,6 +219,8 @@ fn Input.new() -> Input {
         composed: std.buf.filled<u8>(MAX_COMPOSED, 0),
         tracker: ui.terminal.InputTracker.new(),
         pointer: (0.0, 0.0),
+        window: .None,
+        used: false,
     }
 }
 
@@ -149,14 +233,16 @@ fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut 
         win.poll(wait, mut room)
     }
     let now = std.sys.Clock.now()
+    i.used = false
     let actions: Vec<ui.terminal.PaneAction> = []
     for n in 0..count {
         let event = ui.engine.HostEvent { t_ns: now, ..i.events[n] }
         if event.kind == ui.engine.EV_QUIT { return false }
         if event.kind == ui.engine.EV_RESIZE {
-            // The window's size, not the terminal's: only the drawing area changes.
-            let size = ui.Input.Resize { width: event.a.to_f32() / 16.0, height: event.b.to_f32() / 16.0 }
-            scene.input_with(mut pane, size, draw_pane, on_nothing)
+            // Only the drawing area changes here. The terminal follows once Rex has resized it.
+            let (width, height) = (event.a.to_f32() / 16.0, event.b.to_f32() / 16.0)
+            i.window = .Some((width, height))
+            scene.input_with(mut pane, ui.Input.Resize { width, height }, draw_pane, on_nothing)
             pane.dirty = true
             continue
         }
@@ -167,6 +253,7 @@ fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut 
         let text = i.composed_text(win, event.kind)
         let (x, y) = i.pointer
         if ui.terminal.translate_host_event(event, pane.metrics, pane.term.size(), x, y, context, text, mut i.tracker) is .Some(what) {
+            if (what is .Key(key) && !(key.action is .Release)) || what is .Commit { .. } || what is .PointerDown { .. } || what is .Paste(_) { i.used = true }
             pane.handle_input(what, now, mut actions)
         }
         act(mut pane, win, now, mut actions, mut typed)
@@ -224,6 +311,33 @@ test "waits until the deadline, but never too long" {
     assert wait_ms(.Some(5), 5) == 0
     assert wait_ms(.Some(2_500_005), 5) == 3
     assert wait_ms(.Some(60_000_000_000), 5) == MAX_WAIT_MS
+}
+
+priv fn size_of(columns: u64, rows: u64) -> brex.rex.Size { brex.rex.Size { columns, rows, cell_width_px: 8, cell_height_px: 16 } }
+
+test "asks for the window's size once, and not too often while it changes" {
+    let fit = Fit { terminal: vt.GridSize.new(24, 80) }
+    assert fit.next(false, 0).size is .None // we don't know the window's size yet
+    fit.window = .Some(size_of(100, 30))
+    assert fit.next(false, 1).size == .Some(size_of(100, 30))
+    assert fit.next(false, 2).size is .None
+    fit.window = .Some(size_of(101, 30))
+    assert fit.next(false, 3).size is .None && fit.waiting()
+    assert fit.next(false, 3 + RESIZE_NS).size == .Some(size_of(101, 30))
+    assert !fit.waiting()
+}
+
+test "takes the terminal over only when used, and only while it doesn't fit" {
+    let fit = Fit { terminal: vt.GridSize.new(24, 80), window: .Some(size_of(100, 30)) }
+    assert !fit.next(false, 0).own
+    let ask = fit.next(true, 1)
+    assert ask.own && ask.size == .Some(size_of(100, 30))
+    assert !fit.next(true, 2).own // already asked
+    fit.resized(vt.GridSize.new(30, 100))
+    assert !fit.next(true, 3).own // it fits
+    fit.resized(vt.GridSize.new(24, 80))
+    assert !fit.next(false, 4).own
+    assert fit.next(true, 5).own // another client changed it
 }
 
 test "the pane follows the terminal's size, and keeps its text" {

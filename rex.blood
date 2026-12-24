@@ -24,12 +24,17 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct ConnectArgs { session_id: str, block_id: str, data_ref_id: str, subprotocol: str }
 @derive(std.Json) priv struct WriteArgs { session_id: str, block_id: str, args: WriteText }
 @derive(std.Json) priv struct WriteText { data: str }
+@derive(std.Json) priv struct OwnArgs { session_id: str, block_ids: Vec<str>, mode: str }
+@derive(std.Json) priv struct ResizeArgs { session_id: str, block_id: str, args: Size }
 @derive(std.Json) priv struct FormatArgs { session_id: str, block_id: str, args: FormatOptions }
 @derive(std.Json) priv struct FormatOptions { format: str, extra_cursor: bool, extra_style: bool,
     extra_modes: bool, extra_keyboard: bool, extra_kitty_keyboard: bool, extra_scrolling_region: bool, extra_tabstops: bool, extra_charsets: bool,
-    max_bytes: u64 }
+    unwrap: bool, max_bytes: u64 }
 @derive(std.Json) priv struct ReadArgs { session_id: str, block_id: str, args: ReadPart }
 @derive(std.Json, Copy) priv struct ReadPart { id: u64, offset: u64, max_bytes: u64 }
+
+/// A terminal's size in characters, and the size of one character in pixels.
+@derive(std.Json, std.Show, Copy, Eq) pub struct Size { columns: u64, rows: u64, cell_width_px: u64, cell_height_px: u64 }
 
 // What we receive. Decoding skips JSON fields we don't declare, so these list only what we use.
 @derive(std.Json) priv struct Envelope { type: str, id: Option<str> = .None, error: Option<Failure> = .None }
@@ -39,6 +44,7 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct Attached { view: SessionView }
 @derive(std.Json) priv struct SessionView { active_window_id: Option<str> = .None, windows: Option<Vec<Window>> = .None }
 @derive(std.Json) priv struct Window { window_id: str, focused_block_id: Option<str> = .None }
+@derive(std.Json, Copy) priv struct Nothing {}
 @derive(std.Json) priv struct Ticket { ticket: str }
 @derive(std.Json) priv struct Written { bytes_written: u64 }
 @derive(std.Json) priv struct Screen { content: str, id: Option<u64> = .None, total: u64 = 0 }
@@ -88,14 +94,15 @@ pub fn Control.ticket(mut c: Control, session_id: str, block_id: str) -> str nee
     c.call<ConnectArgs, Ticket>("data.connect", args)?.ticket
 }
 
-/// The terminal's scrollback and screen, as escape sequences that redraw it. With `modes`, they
-/// also switch on what the program has, such as mouse reports or the alternate screen.
+/// The terminal's scrollback and screen, as escape sequences that redraw it. With `exact`, for a
+/// terminal of the same size, they also keep long lines whole, so that they wrap again when the
+/// size changes, and switch on what the program has, such as mouse reports or the alternate screen.
 ///
 /// Rex can keep 64 MB of scrollback. When there is much more than `RECENT` bytes, this leaves out the oldest.
-pub fn Control.screen(mut c: Control, session_id: str, block_id: str, modes: bool) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
+pub fn Control.screen(mut c: Control, session_id: str, block_id: str, exact: bool) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
     let args = FormatOptions { format: "vt", extra_cursor: true, extra_style: true,
-        extra_modes: modes, extra_keyboard: modes, extra_kitty_keyboard: modes, extra_scrolling_region: modes, extra_tabstops: modes, extra_charsets: modes,
-        max_bytes: PART }
+        extra_modes: exact, extra_keyboard: exact, extra_kitty_keyboard: exact, extra_scrolling_region: exact, extra_tabstops: exact, extra_charsets: exact,
+        unwrap: exact, max_bytes: PART }
     let first = c.call<FormatArgs, Screen>("com.superlogical.terminal.format", FormatArgs { session_id: session_id.clone(), block_id: block_id.clone(), args })?
     let id = first.id ?? return first.content // that was all of it
     let skip = first.total > first.content.len() + RECENT
@@ -116,6 +123,19 @@ pub fn Control.screen(mut c: Control, session_id: str, block_id: str, modes: boo
 fn after_first_line(text: str) -> str {
     let end = std.bytes.find(text, 0, text.len(), "\n")
     if end == text.len() { text.clone() } else { text[end + 1..text.len()].clone() }
+}
+
+/// Asks for a size. The terminal takes it at once if we own it or nobody does, and otherwise
+/// when we become the owner. `Stream` reports the change.
+pub fn Control.resize(mut c: Control, session_id: str, block_id: str, size: Size) needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let _ = c.call<ResizeArgs, Nothing>("com.superlogical.terminal.resize", ResizeArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: size })?
+}
+
+/// Becomes the client whose size the terminal follows: now, or with `polite` only once no other
+/// client is.
+pub fn Control.own(mut c: Control, session_id: str, block_id: str, polite: bool) needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = OwnArgs { session_id: session_id.clone(), block_ids: [block_id.clone()], mode: if polite { "request" } else { "take" } }
+    let _ = c.call<OwnArgs, Nothing>("session.own_block", args)?
 }
 
 /// Types `data` into the terminal. Waits for the answer, which keeps the keys in order.
