@@ -135,13 +135,13 @@ pub fn Control.screen(mut c: Control, session_id: str, block_id: str) -> str nee
 }
 
 /// Rex's copy of the terminal's text, and where the part we have begins.
-/// `total` and `start` count from the end of the leading modes (`skip` bytes).
+/// `total` and `start` count from the end of the leading prefix (`skip` bytes).
 pub struct History { id: u64, total: u64, start: u64, anchor: str, skip: u64 = 0 }
 
 fn Control.capture(mut c: Control, session_id: str, block_id: str) -> Screen needs { std.sys.Net, std.sys.Random } fails { Error } {
     let args = FormatOptions { format: "vt", extra_cursor: true, extra_style: true,
         extra_modes: true, extra_keyboard: true, extra_kitty_keyboard: true, extra_scrolling_region: true, extra_tabstops: true, extra_charsets: true,
-        unwrap: true, max_bytes: 1024 }
+        unwrap: true, max_bytes: 8192 }
     c.call<FormatArgs, Screen>("com.superlogical.terminal.format", FormatArgs { session_id: session_id.clone(), block_id: block_id.clone(), args })?
 }
 
@@ -181,7 +181,7 @@ fn Control.read_parts(mut c: Control, session_id: str, block_id: str, id: u64, f
 pub fn Control.latest(mut c: Control, session_id: str, block_id: str, bytes: u64) -> (str, Option<History>) needs { std.sys.Net, std.sys.Random } fails { Error } {
     let first = c.capture(session_id, block_id)?
     let id = first.id ?? return (first.content.clone(), .None)
-    let (run_len, alt) = mode_run(first.content)
+    let (run_len, alt) = prefix(first.content)
     let modes = first.content[0..run_len].clone()
     if first.total < run_len { return (modes, .None) }
     let total = first.total - run_len
@@ -247,7 +247,7 @@ fn Control.read_older(mut c: Control, session_id: str, block_id: str, mut h: His
             // Rex drops its copy after a while. Lines keep their place in a new one, unless the oldest are gone.
             let again = c.capture(session_id, block_id)?
             let id = again.id ?? return .None
-            let (run_len, alt) = mode_run(again.content)
+            let (run_len, alt) = prefix(again.content)
             if alt || again.total < run_len { return .None }
             let total = again.total - run_len
             if total < h.start + h.anchor.len() { return .None }
@@ -277,44 +277,115 @@ fn whole_from(text: str, from: u64) -> str {
 
 fn is_alt_mode(value: u64) -> bool { value == 47u64 || value == 1047u64 || value == 1049u64 }
 
-/// The leading run of private modes, and whether it leaves the terminal on the alternate screen.
-fn mode_run(content: str) -> (u64, bool) {
+/// The end of a mode sequence at `at`, or 0 when there is not one.
+fn mode_end(content: str, at: u64, private: bool) -> u64 {
+    let len = content.len()
+    if at + 2u64 > len { return 0 }
+    if content.byte(at) != 27 || content.byte(at + 1u64) != 91 { return 0 }
+    let p = at + 2u64
+    if private {
+        if p >= len || content.byte(p) != 63 { return 0 }
+        p += 1u64
+    } else if p < len && content.byte(p) == 63 {
+        return 0
+    }
+    let digits: u64 = 0
+    loop {
+        if p >= len { break }
+        let b = content.byte(p)
+        if b >= 48 && b <= 57 {
+            digits += 1u64
+            p += 1u64
+        } else if b == 59 && digits > 0u64 {
+            digits = 0u64
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 || p >= len { return 0 }
+    let b = content.byte(p)
+    if b != 104 && b != 108 { return 0 }
+    p + 1u64
+}
+
+/// Whether a private mode sequence names an alternate screen mode, and turns it on.
+fn mode_alt(content: str, from: u64, to: u64) -> (bool, bool) {
+    let p = from
+    let value: u64 = 0
+    let digits: u64 = 0
+    let found = false
+    loop {
+        if p >= to { break }
+        let b = content.byte(p)
+        if b >= 48 && b <= 57 {
+            value = value * 10u64 + (b - 48).to_u64()
+            digits += 1u64
+        } else {
+            if digits > 0u64 && is_alt_mode(value) { found = true }
+            value = 0u64
+            digits = 0u64
+        }
+        p += 1u64
+    }
+    if digits > 0u64 && is_alt_mode(value) { found = true }
+    (found, content.byte(to) == 104)
+}
+
+/// The end of one tab stop pair (`CSI n G` then `ESC H`), or 0 when there is not one.
+fn tab_pair_end(content: str, at: u64) -> u64 {
+    let len = content.len()
+    if at + 3u64 > len { return 0 }
+    if content.byte(at) != 27 || content.byte(at + 1u64) != 91 { return 0 }
+    let p = at + 2u64
+    let digits: u64 = 0
+    loop {
+        if p >= len { return 0 }
+        let b = content.byte(p)
+        if b < 48 || b > 57 { break }
+        digits += 1u64
+        p += 1u64
+    }
+    if digits == 0u64 || p + 3u64 > len { return 0 }
+    if content.byte(p) != 71 || content.byte(p + 1u64) != 27 || content.byte(p + 2u64) != 72 { return 0 }
+    p + 3u64
+}
+
+/// The end of Rex's tab stop block (`CSI 3 g`, pairs, `CSI H`), or 0 when it is absent.
+fn tab_block_end(content: str, at: u64) -> u64 {
+    let len = content.len()
+    if at + 4u64 > len { return 0 }
+    if content.byte(at) != 27 || content.byte(at + 1u64) != 91 || content.byte(at + 2u64) != 51 || content.byte(at + 3u64) != 103 { return 0 }
+    let p = at + 4u64
+    loop {
+        let next = tab_pair_end(content, p)
+        if next == 0u64 { break }
+        p = next
+    }
+    if p + 3u64 > len { return 0 }
+    if content.byte(p) != 27 || content.byte(p + 1u64) != 91 || content.byte(p + 2u64) != 72 { return 0 }
+    p + 3u64
+}
+
+/// The leading modes and tab stops Rex writes before the text, and whether they leave the terminal on the alternate screen.
+fn prefix(content: str) -> (u64, bool) {
     let at: u64 = 0
     let alt = false
-    let len = content.len()
     loop {
-        if at + 4u64 > len { break }
-        if content.byte(at) != 27 || content.byte(at + 1u64) != 91 || content.byte(at + 2u64) != 63 { break }
-        let p = at + 3u64
-        let digits: u64 = 0
-        let value: u64 = 0
-        let seq_alt = false
-        let closed = false
-        loop {
-            if p >= len { break }
-            let b = content.byte(p)
-            if b >= 48 && b <= 57 {
-                value = value * 10u64 + (b - 48).to_u64()
-                digits += 1u64
-                p += 1u64
-            } else if b == 59 && digits > 0u64 {
-                if is_alt_mode(value) { seq_alt = true }
-                value = 0u64
-                digits = 0u64
-                p += 1u64
-            } else if (b == 104 || b == 108) && digits > 0u64 {
-                if is_alt_mode(value) { seq_alt = true }
-                if seq_alt { alt = b == 104 }
-                p += 1u64
-                closed = true
-                break
-            } else {
-                break
-            }
+        let start = at
+        let private = mode_end(content, start, true)
+        let plain = mode_end(content, start, false)
+        if private == 0u64 && plain == 0u64 { break }
+        if private > 0u64 {
+            let (changes, value) = mode_alt(content, start + 3u64, private - 1u64)
+            if changes { alt = value }
+            at = private
+        } else {
+            at = plain
         }
-        if !closed { break }
-        at = p
     }
+    let stops = tab_block_end(content, at)
+    if stops > 0u64 { at = stops }
     (at, alt)
 }
 
@@ -604,6 +675,84 @@ test "older stops at the end of the leading modes and never includes them" {
         assert h.id == 4 && h.total == 23 && h.start == 12 && h.anchor == "second line"
         assert c.older("s", "b", mut h, 100)? == .Some("first line\r\n")
         assert h.start == 0
+        assert c.older("s", "b", mut h, 100)? is .None
+    }
+}
+
+test "a plain mode before the private modes still finds the alternate screen" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"\\u001b[4h\\u001b[?1049halt screen\",\"id\":4,\"total\":22}"),
+            ok(2, "{\"data\":\"alt screen\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 5)?
+        assert text == "\u{1b}[4h\u{1b}[?1049halt screen"
+        assert rest is .None
+    }
+}
+
+test "latest keeps the whole prefix Rex writes before the first line" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"\\u001b[4h\\u001b[20h\\u001b[?1h\\u001b[?6h\\u001b[?2004h\\u001b[3g\\u001b[9G\\u001bH\\u001b[17G\\u001bH\\u001b[Hone\\r\\ntwo\",\"id\":4,\"total\":55}"),
+            ok(2, "{\"data\":\"e\\r\\ntwo\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 3)?
+        assert text == "\u{1b}[4h\u{1b}[20h\u{1b}[?1h\u{1b}[?6h\u{1b}[?2004h\u{1b}[3g\u{1b}[9G\u{1b}H\u{1b}[17G\u{1b}H\u{1b}[Htwo"
+        match rest {
+            .Some(h) => assert h.id == 4 && h.total == 8 && h.start == 5 && h.anchor == "two" && h.skip == 47,
+            .None => assert false,
+        }
+    }
+}
+
+test "a first line starting with a color is not taken as prefix" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"\\u001b[4h\\u001b[20h\\u001b[?1h\\u001b[?6h\\u001b[?2004h\\u001b[3g\\u001b[9G\\u001bH\\u001b[17G\\u001bH\\u001b[H\\u001b[0m\\u001b[38;2;0;0;0mfirst\\r\\nsecond\",\"id\":4,\"total\":77}"),
+            ok(2, "{\"data\":\"\\nsecond\",\"eof\":true}"),
+            ok(3, "{\"data\":\"\\u001b[0m\\u001b[38;2;0;0;0mfirst\\r\\n\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 7)?
+        assert text == "\u{1b}[4h\u{1b}[20h\u{1b}[?1h\u{1b}[?6h\u{1b}[?2004h\u{1b}[3g\u{1b}[9G\u{1b}H\u{1b}[17G\u{1b}H\u{1b}[Hsecond"
+        let h = match rest {
+            .Some(h) => h,
+            .None => { assert false; History { id: 0, total: 0, start: 0, anchor: "" } },
+        }
+        assert h.total == 30 && h.start == 24 && h.anchor == "second" && h.skip == 47
+        assert c.older("s", "b", mut h, 100)? == .Some("\u{1b}[0m\u{1b}[38;2;0;0;0mfirst\r\n")
+        assert h.start == 0
+        assert c.older("s", "b", mut h, 100)? is .None
+    }
+}
+
+test "a new copy with more tab stops and one more mode still loads to the first line" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"content\":\"\\u001b[4h\\u001b[20h\\u001b[?1h\\u001b[?6h\\u001b[?2004h\\u001b[3g\\u001b[9G\\u001bH\\u001b[17G\\u001bH\\u001b[Hfirst\\r\\nsecond\\r\\nthird\\r\\nfourth\",\"id\":4,\"total\":75}"),
+            ok(2, "{\"data\":\"hird\\r\\nfourth\",\"eof\":true}"),
+            failed(3, "not_found", "gone"),
+            ok(4, "{\"content\":\"\\u001b[4h\\u001b[20h\\u001b[?1h\\u001b[?6h\\u001b[?2004h\\u001b[?1006h\\u001b[3g\\u001b[9G\\u001bH\\u001b[17G\\u001bH\\u001b[25G\\u001bH\\u001b[33G\\u001bH\\u001b[Hfirst\\r\\nsecond\\r\\nthird\\r\\nfourth\",\"id\":9,\"total\":97}"),
+            ok(5, "{\"data\":\"fourth\",\"eof\":true}"),
+            ok(6, "{\"data\":\"first\\r\\nsecond\\r\\nthird\\r\\n\",\"eof\":true}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let (text, rest) = c.latest("s", "b", 12)?
+        assert text == "\u{1b}[4h\u{1b}[20h\u{1b}[?1h\u{1b}[?6h\u{1b}[?2004h\u{1b}[3g\u{1b}[9G\u{1b}H\u{1b}[17G\u{1b}H\u{1b}[Hfourth"
+        let h = match rest {
+            .Some(h) => h,
+            .None => { assert false; History { id: 0, total: 0, start: 0, anchor: "" } },
+        }
+        assert h.id == 4 && h.total == 28 && h.start == 22 && h.anchor == "fourth"
+        assert c.older("s", "b", mut h, 100)? == .Some("first\r\nsecond\r\nthird\r\n")
+        assert h.id == 9 && h.total == 28 && h.start == 0
         assert c.older("s", "b", mut h, 100)? is .None
     }
 }
