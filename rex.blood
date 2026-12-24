@@ -51,7 +51,8 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct Part { data: str, eof: bool }
 
 priv const PART: u64 = 983_040 // the most Rex puts in one answer
-priv const RECENT: u64 = 4_000_000
+pub const MOST: u64 = 4_000_000 // the most we read back for one line
+priv const RECENT: u64 = MOST
 priv const ANCHOR: u64 = 400
 
 /// An open control connection.
@@ -123,21 +124,19 @@ pub fn Control.screen(mut c: Control, session_id: str, block_id: str) -> str nee
     let first = c.call<FormatArgs, Screen>("com.superlogical.terminal.format", FormatArgs { session_id: session_id.clone(), block_id: block_id.clone(), args })?
     let id = first.id ?? return first.content // that was all of it
     let skip = first.total > first.content.len() + RECENT
-    let text = if skip { "" } else { first.content.clone() }
-    let offset = if skip { first.total - RECENT } else { text.len() }
-    loop {
-        let args = ReadArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: ReadPart { id, offset, max_bytes: PART } }
-        let part = c.call<ReadArgs, Part>("com.superlogical.terminal.blob_read", args)?
-        text.push(part.data)
-        offset += part.data.len()
-        if part.eof { break }
-        if part.data.is_empty() { fail .Protocol("the screen ended early") }
+    if skip {
+        let tail = c.read_parts(session_id, block_id, id, first.total - RECENT, .None)?
+        return after_first_line(tail)
     }
-    if skip { after_first_line(text) } else { text }
+    let text = first.content.clone()
+    let tail = c.read_parts(session_id, block_id, id, text.len(), .None)?
+    text.push(tail)
+    text
 }
 
 /// Rex's copy of the terminal's text, and where the part we have begins.
-pub struct History { id: u64, total: u64, start: u64, anchor: str }
+/// `total` and `start` count from the end of the leading modes (`skip` bytes).
+pub struct History { id: u64, total: u64, start: u64, anchor: str, skip: u64 = 0 }
 
 fn Control.capture(mut c: Control, session_id: str, block_id: str) -> Screen needs { std.sys.Net, std.sys.Random } fails { Error } {
     let args = FormatOptions { format: "vt", extra_cursor: true, extra_style: true,
@@ -147,14 +146,33 @@ fn Control.capture(mut c: Control, session_id: str, block_id: str) -> Screen nee
 }
 
 fn Control.read(mut c: Control, session_id: str, block_id: str, id: u64, from: u64, to: u64) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
+    c.read_parts(session_id, block_id, id, from, .Some(to))?
+}
+
+/// Reads from `from` until `to`, or to the end when `to` is none. The first answer may start
+/// inside a UTF-8 character; retry past its stray bytes at most three times.
+fn Control.read_parts(mut c: Control, session_id: str, block_id: str, id: u64, from: u64, to: Option<u64>) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
     let text = ""
     let offset = from
-    while offset < to {
-        let args = ReadArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: ReadPart { id, offset, max_bytes: std.num.min(PART, to - offset) } }
+    let first = true
+    let retries: u64 = 0
+    loop {
+        if to is .Some(end) && offset >= end { break }
+        let max_bytes = if to is .Some(end) { std.num.min(PART, end - offset) } else { PART }
+        let args = ReadArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: ReadPart { id, offset, max_bytes } }
         let part = c.call<ReadArgs, Part>("com.superlogical.terminal.blob_read", args)?
-        if part.data.is_empty() { fail .Protocol("the text ended early") }
+        if first && part.data.starts_with("\u{FFFD}") && retries < 3u64 {
+            retries += 1u64
+            offset += 1u64
+            continue
+        }
+        first = false
         text.push(part.data)
         offset += part.data.len()
+        if part.eof { break }
+        if part.data.is_empty() {
+            fail .Protocol(if to is .None { "the screen ended early" } else { "the text ended early" })
+        }
     }
     text
 }
@@ -163,13 +181,36 @@ fn Control.read(mut c: Control, session_id: str, block_id: str, id: u64, from: u
 pub fn Control.latest(mut c: Control, session_id: str, block_id: str, bytes: u64) -> (str, Option<History>) needs { std.sys.Net, std.sys.Random } fails { Error } {
     let first = c.capture(session_id, block_id)?
     let id = first.id ?? return (first.content.clone(), .None)
-    let from = if first.total > bytes { first.total - bytes } else { 0 }
-    let text = c.read(session_id, block_id, id, from, first.total)?
-    if from == 0 { return (text, .None) }
-    let whole = after_first_line(text)
-    let start = first.total - whole.len()
-    let anchor = head(whole)
-    (whole, .Some(History { id, total: first.total, start, anchor }))
+    let (run_len, alt) = mode_run(first.content)
+    let modes = first.content[0..run_len].clone()
+    if first.total < run_len { return (modes, .None) }
+    let total = first.total - run_len
+    if alt {
+        let text = c.read(session_id, block_id, id, run_len, first.total)?
+        modes.push(text)
+        return (modes, .None)
+    }
+    let want = bytes
+    loop {
+        let from = if total > want { total - want } else { 0 }
+        let text = c.read(session_id, block_id, id, run_len + from, first.total)?
+        let whole = whole_from(text, from)
+        if whole.len() > 0u64 {
+            if from == 0u64 {
+                modes.push(whole)
+                return (modes, .None)
+            }
+            let start = total - whole.len()
+            let anchor = head(whole)
+            modes.push(whole)
+            return (modes, .Some(History { id, total, start, anchor, skip: run_len }))
+        }
+        if from == 0u64 || want >= MOST {
+            modes.push(text)
+            return (modes, .None)
+        }
+        want = if want == 0u64 { 1u64 } else { std.num.min(MOST, want * 2u64) }
+    }
 }
 
 fn head(text: str) -> str {
@@ -179,32 +220,102 @@ fn head(text: str) -> str {
 
 /// The `bytes` before what we have, in whole lines. None when Rex no longer has the text we have.
 pub fn Control.older(mut c: Control, session_id: str, block_id: str, mut h: History, bytes: u64) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { Error } {
-    let from = if h.start > bytes { h.start - bytes } else { 0 }
-    let text = c.read(session_id, block_id, h.id, from, h.start) catch {
+    if bytes == 0u64 { return .None }
+    let want = bytes
+    loop {
+        let from = if h.start > want { h.start - want } else { 0 }
+        let text = match c.read_older(session_id, block_id, mut h, from)? {
+            .Some(text) => text,
+            .None => return .None,
+        }
+        let whole = whole_from(text, from)
+        if whole.len() > 0u64 {
+            h.start -= whole.len()
+            h.anchor = head(whole)
+            return .Some(whole)
+        }
+        if from == 0u64 || want >= MOST { return .None }
+        want = std.num.min(MOST, want * 2u64)
+    }
+}
+
+/// Reads older text, taking a new copy from Rex when the old one is gone.
+fn Control.read_older(mut c: Control, session_id: str, block_id: str, mut h: History, from: u64) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let text = c.read(session_id, block_id, h.id, h.skip + from, h.skip + h.start) catch {
         Error.Refused { code, message } => {
             if code != "not_found" { fail .Refused { code: code, message: message } }
             // Rex drops its copy after a while. Lines keep their place in a new one, unless the oldest are gone.
             let again = c.capture(session_id, block_id)?
             let id = again.id ?? return .None
-            if again.total < h.start + h.anchor.len() { return .None }
-            if c.read(session_id, block_id, id, h.start, h.start + h.anchor.len())? != h.anchor { return .None }
+            let (run_len, alt) = mode_run(again.content)
+            if alt || again.total < run_len { return .None }
+            let total = again.total - run_len
+            if total < h.start + h.anchor.len() { return .None }
+            if c.read(session_id, block_id, id, run_len + h.start, run_len + h.start + h.anchor.len())? != h.anchor { return .None }
             h.id = id
-            h.total = again.total
-            c.read(session_id, block_id, id, from, h.start)?
+            h.total = total
+            h.skip = run_len
+            c.read(session_id, block_id, id, run_len + from, run_len + h.start)?
         }
         e => fail e
     }
-    let whole = if from == 0 { text } else { after_first_line(text) }
-    if whole.len() == 0u64 { return .None }
-    h.start -= whole.len()
-    h.anchor = head(whole)
-    .Some(whole)
+    .Some(text)
 }
 
 /// We may have started reading in the middle of a line, or even of an escape sequence.
 fn after_first_line(text: str) -> str {
     let end = std.bytes.find(text, 0, text.len(), "\n")
     if end == text.len() { text.clone() } else { text[end + 1..text.len()].clone() }
+}
+
+/// What is left after the partial first line, or "" when no line was complete.
+fn whole_from(text: str, from: u64) -> str {
+    if from == 0u64 { return text.clone() }
+    if std.bytes.find(text, 0, text.len(), "\n") == text.len() { return "" }
+    after_first_line(text)
+}
+
+fn is_alt_mode(value: u64) -> bool { value == 47u64 || value == 1047u64 || value == 1049u64 }
+
+/// The leading run of private modes, and whether it leaves the terminal on the alternate screen.
+fn mode_run(content: str) -> (u64, bool) {
+    let at: u64 = 0
+    let alt = false
+    let len = content.len()
+    loop {
+        if at + 4u64 > len { break }
+        if content.byte(at) != 27 || content.byte(at + 1u64) != 91 || content.byte(at + 2u64) != 63 { break }
+        let p = at + 3u64
+        let digits: u64 = 0
+        let value: u64 = 0
+        let seq_alt = false
+        let closed = false
+        loop {
+            if p >= len { break }
+            let b = content.byte(p)
+            if b >= 48 && b <= 57 {
+                value = value * 10u64 + (b - 48).to_u64()
+                digits += 1u64
+                p += 1u64
+            } else if b == 59 && digits > 0u64 {
+                if is_alt_mode(value) { seq_alt = true }
+                value = 0u64
+                digits = 0u64
+                p += 1u64
+            } else if (b == 104 || b == 108) && digits > 0u64 {
+                if is_alt_mode(value) { seq_alt = true }
+                if seq_alt { alt = b == 104 }
+                p += 1u64
+                closed = true
+                break
+            } else {
+                break
+            }
+        }
+        if !closed { break }
+        at = p
+    }
+    (at, alt)
 }
 
 /// Asks for a size. The terminal takes it at once if we own it or nobody does, and otherwise
@@ -251,14 +362,11 @@ fn decode<T: std.Json>(msg: str) -> T fails { Error } {
 
 /// Asks for a screen when the server's answers are already waiting: `payloads`, in order.
 priv fn screen_from(payloads: Vec<str>) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
-    let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
+    let messages: Vec<str> = []
+    for n in 0..payloads.len() { messages.push(ok(n + 1u64, payloads[n])) }
+    let (c, server) = replies(messages)?
     defer std.sys.Net.close_quiet(move server)
-    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1 }
     defer c.close()
-    for n in 0..payloads.len() {
-        let answer = "{\"type\":\"response\",\"id\":\"${n + 1}\",\"payload\":${payloads[n]}}"
-        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, answer, .None)) catch { e => fail .Io(e) }
-    }
     c.screen("s", "b")?
 }
 
@@ -282,6 +390,26 @@ test "the oldest part of a huge screen is left out, up to a whole line" {
     }
 }
 
+test "opening a window loads older lines until the pane has scrollback" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        pane.term.feed_str("line 1\r\nline 2\r\n")
+        assert pane.term.scrollback_len() == 0u64
+        let aged = brex.older.opened(pane)
+        let history: Option<History> = .Some(History { id: 7, total: 100, start: 12, anchor: "a" })
+        let (c, server) = replies([ok(1, "{\"data\":\"a\\r\\nb\\r\\nc\\r\\nd\\r\\n\",\"eof\":true}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        while pane.term.scrollback_len() == 0u64 && history is .Some(_) {
+            brex.window.load_older(mut pane, mut aged, mut c, "s", "b", mut history)?
+        }
+        assert pane.term.scrollback_len() > 0u64
+        assert aged.valid(pane)
+        pane.term.feed_str("\u{1b}[3J")
+        assert !aged.valid(pane)
+    }
+}
+
 test "a window is found by label, position, or the beginning of one label" {
     let windows: Vec<Window> = []
     for label in ["subagent-build-1", "subagent-build-10", "review", "2"] { windows.push(Window { window_id: "w", label: label.clone() }) }
@@ -295,7 +423,7 @@ test "a window is found by label, position, or the beginning of one label" {
 }
 
 
-fn replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+priv fn replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
     let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
     errdefer std.sys.Net.close_quiet(move server)
     let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1 }
@@ -306,7 +434,7 @@ fn replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std
     (c, move server)
 }
 
-fn ok(id: u64, payload: str) -> str {
+priv fn ok(id: u64, payload: str) -> str {
     "{\"type\":\"response\",\"id\":\"${id}\",\"payload\":${payload}}"
 }
 
@@ -367,15 +495,15 @@ test "older asks for a new copy when Rex dropped it, and stops unless it matches
             failed(1, "not_found", "gone"),
             ok(2, "{\"content\":\"prefix\",\"id\":9,\"total\":100}"),
             ok(3, "{\"data\":\"anchor text\",\"eof\":true}"),
-            ok(4, "{\"data\":\"0123456789abcdefghij\",\"eof\":true}"),
+            ok(4, "{\"data\":\"0123456789ab\\r\\ncdefgh\",\"eof\":true}"),
         ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let h = History { id: 7, total: 100, start: 60, anchor: "anchor text" }
         let got = c.older("s", "b", mut h, 20)?
-        assert got == .Some("0123456789abcdefghij")
-        assert h.id == 9 && h.total == 100 && h.start == 40
-        assert h.anchor == "0123456789abcdefghij"
+        assert got == .Some("cdefgh")
+        assert h.id == 9 && h.total == 100 && h.start == 54
+        assert h.anchor == "cdefgh"
     }
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let (c, server) = replies([
@@ -459,7 +587,7 @@ test "latest and older keep offsets from the modes, even after Rex drops the cop
             ok(2, "{\"data\":\"r\\r\\nfive\\r\\nsix\",\"eof\":true}"),
             failed(3, "not_found", "gone"),
             ok(4, "{\"content\":\"\\u001b[?1h\\u001b[?2004h\\u001b[?1006hone\\r\\ntwo\\r\\nthree\\r\\nfour\\r\\nfive\\r\\nsix\",\"id\":9,\"total\":53}"),
-            ok(5, "{\"data\":\"five\",\"eof\":true}"),
+            ok(5, "{\"data\":\"five\\r\\nsix\",\"eof\":true}"),
             ok(6, "{\"data\":\"wo\\r\\nthree\\r\\nfour\\r\\n\",\"eof\":true}"),
         ])?
         defer std.sys.Net.close_quiet(move server)
@@ -470,10 +598,10 @@ test "latest and older keep offsets from the modes, even after Rex drops the cop
             .Some(h) => h,
             .None => { assert false; History { id: 0, total: 0, start: 0, anchor: "" } },
         }
-        assert h.id == 4 && h.total == 32 && h.start == 23 && h.anchor == "five"
+        assert h.id == 4 && h.total == 32 && h.start == 23 && h.anchor == "five\r\nsix"
         let got = c.older("s", "b", mut h, 17)?
         assert got == .Some("three\r\nfour\r\n")
-        assert h.id == 9 && h.total == 32 && h.start == 10 && h.anchor == "three"
+        assert h.id == 9 && h.total == 32 && h.start == 10 && h.anchor == "three\r\nfour\r\n"
     }
 }
 
@@ -537,7 +665,7 @@ test "older reads farther back for a line longer than its window" {
         let h = History { id: 3, total: 200, start: 150, anchor: "anchor" }
         let got = c.older("s", "b", mut h, 5)?
         assert got == .Some("123456\n")
-        assert h.start == 143 && h.anchor == "123456"
+        assert h.start == 143 && h.anchor == "123456\n"
     }
 }
 
@@ -572,7 +700,7 @@ test "a read that finds no line after 4 MB gives up" {
     }
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let (c, server) = replies([
-            ok(1, "{\"content\":\"prefix\",\"id\":4,\"total\":4_000_100}"),
+            ok(1, "{\"content\":\"prefix\",\"id\":4,\"total\":4000100}"),
             ok(2, "{\"data\":\"no\\n\",\"eof\":true}"),
             ok(3, "{\"data\":\"\",\"eof\":true}"),
         ])?

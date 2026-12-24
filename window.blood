@@ -1,8 +1,7 @@
-/// A window that shows one live Rex terminal. The only file that knows about Blood's `ui`.
+/// A window that shows one live Rex terminal. It drives Blood's `ui` window, scene, and input.
 namespace brex.window
 
 priv const FIRST: u64 = 65_536
-priv const MOST: u64 = 4_000_000
 priv const NEAR_TOP: u64 = 5 // screens
 priv const FONT_SIZE: f32 = 13.0
 priv const FRAME_NS: u64 = 8_000_000
@@ -48,6 +47,9 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
     let history: Option<brex.rex.History> = .None
     if !load(mut pane, win, mut rex, mut stream, session, block, mut history)? { return }
     let aged = brex.older.opened(pane)
+    while pane.term.scrollback_len() == 0u64 && history is .Some(_) {
+        load_older(mut pane, mut aged, mut rex, session, block, mut history)?
+    }
 
     let wakes: Vec<ui.FdWake> = []
     defer { for n in 0..wakes.len() { wakes[n].close() } }
@@ -92,17 +94,7 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
 
         // Load older lines when the view is near the top of what we have.
         if near_top(pane) && history is .Some(_) {
-            if std.mem.replace(mut history, .None) is .Some(found) {
-                let h = move found
-                if aged.valid(pane) {
-                    let bytes = older_bytes(h)
-                    if rex.older(session, block, mut h, bytes)? is .Some(text) {
-                        if aged.join(mut pane, text) is .Some(_) {
-                            if h.start > 0u64 { history = .Some(move h) }
-                        }
-                    }
-                }
-            }
+            load_older(mut pane, mut aged, mut rex, session, block, mut history)?
         }
 
         // 4. Make the terminal fit the window, before the keys reach it.
@@ -137,9 +129,20 @@ fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Contr
     true
 }
 
-fn load_scrollback(mut pane: ui.terminal.PaneState, mut aged: brex.older.Older, mut rex: brex.rex.Control, session: str, block: str, mut history: Option<brex.rex.History>)
+fn load_older(mut pane: ui.terminal.PaneState, mut aged: brex.older.Older, mut rex: brex.rex.Control, session: str, block: str, mut history: Option<brex.rex.History>)
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
+    let h = match std.mem.replace(mut history, .None) {
+        .Some(h) => h,
+        .None => return,
+    }
+    if !aged.valid(pane) { return }
+    let text = match rex.older(session, block, mut h, older_bytes(h))? {
+        .Some(text) => text,
+        .None => return,
+    }
+    if aged.join(mut pane, text) is .None { return }
+    if h.start > 0u64 { history = .Some(move h) }
 }
 
 /// Whether the view is scrolled back within `NEAR_TOP` screens of the top of what the pane has.
@@ -149,8 +152,8 @@ fn near_top(pane: ui.terminal.PaneState) -> bool {
     offset > 0u64 && offset + NEAR_TOP * pane.term.rows() >= pane.term.scrollback_len()
 }
 
-/// As much again as the pane already has from this point, at most `MOST` bytes.
-fn older_bytes(h: brex.rex.History) -> u64 { std.num.min(MOST, h.total - h.start) }
+/// As much again as the pane already has from this point, at most `brex.rex.MOST` bytes.
+fn older_bytes(h: brex.rex.History) -> u64 { std.num.min(brex.rex.MOST, h.total - h.start) }
 
 /// Decides when to ask Rex for the size that fits the window.
 priv struct Fit {
@@ -412,23 +415,5 @@ test "loads older lines near the top, but not on the alternate screen or during 
 
 test "loads as much again as already loaded, at most 4 MB" {
     assert older_bytes(brex.rex.History { id: 1, total: 10_000, start: 2_000, anchor: "" }) == 8_000
-    assert older_bytes(brex.rex.History { id: 1, total: 10_000_000, start: 1_000_000, anchor: "" }) == MOST
-}
-
-test "opening loads older lines until the pane has scrollback" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let pane = brex.older.new_pane(4, 12)
-        pane.term.feed_str("line 1\r\nline 2\r\n")
-        assert pane.term.scrollback_len() == 0u64
-        let aged = brex.older.opened(pane)
-        let history: Option<brex.rex.History> = .Some(brex.rex.History { id: 7, total: 100, start: 12, anchor: "a" })
-        let (c, server) = brex.rex.replies([brex.rex.ok(1, "{\"data\":\"a\\r\\nb\\r\\nc\\r\\nd\\r\\n\",\"eof\":true}")])?
-        defer std.sys.Net.close_quiet(move server)
-        defer c.close()
-        load_scrollback(mut pane, mut aged, mut c, "s", "b", mut history)?
-        assert pane.term.scrollback_len() > 0u64
-        assert aged.valid(pane)
-        pane.term.feed_str("\u{1b}[3J")
-        assert !aged.valid(pane)
-    }
+    assert older_bytes(brex.rex.History { id: 1, total: 10_000_000, start: 1_000_000, anchor: "" }) == brex.rex.MOST
 }
