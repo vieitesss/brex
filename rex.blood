@@ -1,0 +1,116 @@
+/// The Rex control connection: we send requests as JSON, the server answers.
+/// A running server documents the protocol at `GET /llms.txt`.
+namespace brex.rex
+
+priv const HELLO: str = """
+    {"type":"hello","api_revision":31,"client":{"kind":"app","platform":"linux","name":"brex","version":"0.1.0"}}
+    """
+
+@derive(std.Show) pub enum Error {
+    Io(std.sys.IoError),
+    Random(std.os.Errno),
+    Json(std.json.Bad),
+    Closed { status: u16, reason: str }, // status 0: the connection dropped without a goodbye
+    Protocol(str),
+    Refused { code: str, message: str },
+}
+
+@derive(std.Json) pub struct Session { session_id: str, label: str }
+
+// What we send.
+@derive(std.Json) priv struct Request<T> { type: str = "request", id: str, method: str, payload: T }
+@derive(std.Json, Copy) priv struct NoArgs {}
+@derive(std.Json) priv struct AttachArgs { session_id: str }
+@derive(std.Json) priv struct ConnectArgs { session_id: str, block_id: str, data_ref_id: str, subprotocol: str }
+@derive(std.Json) priv struct WriteArgs { session_id: str, block_id: str, args: WriteText }
+@derive(std.Json) priv struct WriteText { data: str }
+@derive(std.Json) priv struct FormatArgs { session_id: str, block_id: str, args: FormatOptions }
+@derive(std.Json) priv struct FormatOptions { format: str, extra_cursor: bool, extra_style: bool }
+
+// What we receive. Decoding skips JSON fields we don't declare, so these list only what we use.
+@derive(std.Json) priv struct Envelope { type: str, id: Option<str> = .None, error: Option<Failure> = .None }
+@derive(std.Json) priv struct Failure { code: str, message: str }
+@derive(std.Json) priv struct Response<T> { payload: T }
+@derive(std.Json) priv struct SessionList { sessions: Option<Vec<Session>> }
+@derive(std.Json) priv struct Attached { view: SessionView }
+@derive(std.Json) priv struct SessionView { active_window_id: Option<str> = .None, windows: Option<Vec<Window>> = .None }
+@derive(std.Json) priv struct Window { window_id: str, focused_block_id: Option<str> = .None }
+@derive(std.Json) priv struct Ticket { ticket: str }
+@derive(std.Json) priv struct Written { bytes_written: u64 }
+@derive(std.Json) priv struct Screen { content: str }
+
+/// An open control connection.
+pub linear struct Control {
+    socket: Socket,
+    next_id: u64,
+}
+
+/// Connects to the server at `path` and introduces ourselves.
+pub fn Control.open(path: str) -> Control needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+    let c = Control { socket: Socket.open(path, "/api/control", "rex.control.v1")?, next_id: 1 }
+    errdefer c.close()
+    c.socket.send(http.WS_OPCODE_TEXT, HELLO)?
+    let welcome = c.receive()?
+    if decode<Envelope>(welcome)?.type != "welcome" { fail .Protocol("expected a welcome, got: $welcome") }
+    move c
+}
+
+pub fn Control.close(move c: Control) needs { std.sys.Net, std.sys.Random } {
+    let Control { socket, .. } = move c
+    socket.close()
+}
+
+pub fn Control.sessions(mut c: Control) -> Vec<Session> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    c.call<NoArgs, SessionList>("session.list", NoArgs {})?.sessions ?? []
+}
+
+/// Attaches to a session. Returns the block that has the focus, if any.
+pub fn Control.attach(mut c: Control, session_id: str) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let view = c.call<AttachArgs, Attached>("session.attach", AttachArgs { session_id: session_id.clone() })?.view
+    let active = view.active_window_id ?? return .None
+    for w in view.windows ?? [] {
+        if w.window_id == active { return w.focused_block_id.clone() }
+    }
+    .None
+}
+
+/// A one-time ticket to open a `Stream` of the terminal's output.
+pub fn Control.ticket(mut c: Control, session_id: str, block_id: str) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = ConnectArgs { session_id: session_id.clone(), block_id: block_id.clone(), data_ref_id: "terminal", subprotocol: STREAM_PROTOCOL }
+    c.call<ConnectArgs, Ticket>("data.connect", args)?.ticket
+}
+
+/// The terminal's scrollback and screen, as escape sequences that redraw it.
+pub fn Control.screen(mut c: Control, session_id: str, block_id: str) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = FormatOptions { format: "vt", extra_cursor: true, extra_style: true }
+    c.call<FormatArgs, Screen>("com.superlogical.terminal.format", FormatArgs { session_id: session_id.clone(), block_id: block_id.clone(), args })?.content
+}
+
+/// Types `data` into the terminal. Waits for the answer, which keeps the keys in order.
+pub fn Control.write(mut c: Control, session_id: str, block_id: str, data: str) needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = WriteArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: WriteText { data: data.clone() } }
+    let _ = c.call<WriteArgs, Written>("com.superlogical.terminal.write", args)?
+}
+
+/// Calls a method and waits for its answer.
+fn Control.call<A: std.Json, R: std.Json>(mut c: Control, method: str, move payload: A) -> R needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let id = "${c.next_id}"
+    c.next_id += 1
+    c.socket.send(http.WS_OPCODE_TEXT, std.json.encode(Request<A> { id: id.clone(), method: method.clone(), payload: move payload }))?
+    loop {
+        let msg = c.receive()?
+        let head = decode<Envelope>(msg)?
+        // Events can arrive before our response. Nothing uses them yet.
+        if head.type != "response" || (head.id ?? "") != id { continue }
+        if head.error is .Some(e) { fail .Refused { code: e.code, message: e.message } }
+        return decode<Response<R>>(msg)?.payload
+    }
+}
+
+fn Control.receive(mut c: Control) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
+    c.socket.receive()?.to_str() catch { std.Malformed { .. } => fail .Protocol("message is not UTF-8"), _ => ? }
+}
+
+fn decode<T: std.Json>(msg: str) -> T fails { Error } {
+    std.json.decode<T>(msg) catch { e => fail .Json(e) }
+}

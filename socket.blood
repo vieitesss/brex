@@ -1,0 +1,147 @@
+/// A WebSocket over a Unix socket. Both kinds of Rex connection use it: control and data.
+namespace brex.rex
+
+priv const MAX_MESSAGE: u64 = 1_048_576
+priv const NORMAL_CLOSURE: [u8; 2] = [0x03, 0xe8] // status 1000
+
+/// `linear`: the compiler makes us `close` it.
+pub linear struct Socket {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,      // received, but not decoded yet
+    message: std.bytes.Bytes, // the start of a message that comes in several frames
+}
+
+/// Connects to the server at `path`, then turns the HTTP connection into a WebSocket.
+pub fn Socket.open(path: str, endpoint: str, subprotocol: str) -> Socket
+    needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+    let fd = std.sys.Unix.connect(path) catch { e => fail .Io(e) }
+    let s = Socket { fd: move fd, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }
+    errdefer s.drop_connection()
+    let key = std.enc.base64_str(random(16)?, .Standard)
+    s.write("GET $endpoint HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: $subprotocol\r\nSec-WebSocket-Key: $key\r\n\r\n")?
+    s.finish_upgrade(key)?
+    move s
+}
+
+/// Says goodbye, so the server forgets us at once instead of waiting for us to reconnect.
+pub fn Socket.close(move s: Socket) needs { std.sys.Net, std.sys.Random } {
+    s.send(http.WS_OPCODE_CLOSE, NORMAL_CLOSURE) ?? ()
+    s.drop_connection()
+}
+
+/// Sends one message. WebSocket clients must mask each frame with a fresh random key.
+pub fn Socket.send(s: Socket, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let r = random(4)?
+    s.write(http.ws_encode_frame(true, opcode, payload, .Some([r[0], r[1], r[2], r[3]])))?
+}
+
+/// Waits for the next message.
+pub fn Socket.receive(mut s: Socket) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Random } fails { Error } {
+    loop {
+        if s.take()? is .Some(message) { return message }
+        s.read_more()?
+    }
+}
+
+/// The next message if all of it is already here. Never waits. Answers pings on the way.
+fn Socket.take(mut s: Socket) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    loop {
+        match http.ws_decode_frame(s.rx, MAX_MESSAGE) {
+            .Incomplete => return .None
+            .Frame { frame, consumed } => {
+                s.rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_PING {
+                    s.send(http.WS_OPCODE_PONG, frame.payload)?
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    fail closed(frame.payload)
+                } else if frame.opcode != http.WS_OPCODE_PONG {
+                    s.message.push_bytes(frame.payload)
+                    if frame.fin { return .Some(std.mem.replace(mut s.message, std.bytes.Bytes.new())) }
+                }
+            }
+            _ => fail .Protocol("bad WebSocket frame")
+        }
+    }
+}
+
+@derive(Copy) priv struct Ready { stream: bool, control: bool, keyboard: bool }
+
+/// Waits until at least one of them has bytes to read. Says which.
+fn wait_readable(stream: Socket, control: Socket, keyboard: Option<i32>) -> Ready needs { std.sys.Poll } fails { Error } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let read = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, stream.fd.borrow(), std.sys.Token { raw: 0 }, read)?
+        std.sys.Poll.register_fd(mut poller, control.fd.borrow(), std.sys.Token { raw: 1 }, read)?
+        if keyboard is .Some(fd) { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 2 }, read)? }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+        Ready {
+            stream: events.any { e => e.token.raw == 0 },
+            control: events.any { e => e.token.raw == 1 },
+            keyboard: events.any { e => e.token.raw == 2 },
+        }
+    } catch { e => fail .Io(e) }
+}
+
+fn Socket.finish_upgrade(mut s: Socket, key: str) needs { std.sys.Net } fails { Error } {
+    loop {
+        let all = s.rx.view_of()
+        let end = std.bytes.find(all, 0, all.len(), "\r\n\r\n")
+        if end < all.len() {
+            let head = std.bytes.to_str(all[0..end]) ?? ""
+            if !head.starts_with("HTTP/1.1 101") || !head.contains(http.websocket_accept_key(key)) {
+                fail .Protocol("not a WebSocket: $head")
+            }
+            s.rx.consume(end + 4) // what follows is already WebSocket data
+            return
+        }
+        s.read_more()?
+    }
+}
+
+fn Socket.drop_connection(move s: Socket) needs { std.sys.Net } {
+    let Socket { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Socket.write(s: Socket, bytes: [u8]) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.send(s.fd, bytes) catch { e => fail .Io(e) }
+}
+
+fn Socket.read_more(mut s: Socket) needs { std.sys.Net } fails { Error } {
+    let n = std.sys.Net.recv(s.fd, mut s.rx) catch { e => fail .Io(e) }
+    if n == 0 { fail .Closed { status: 0, reason: "connection lost" } }
+}
+
+/// A close frame holds a two-byte status, then the reason as text. Both are optional.
+fn closed(payload: [u8]) -> Error {
+    if payload.len() < 2 { return Error.Closed { status: 0, reason: "" } }
+    let status = payload[0].to_u16() * 256 + payload[1].to_u16()
+    Error.Closed { status, reason: std.bytes.to_str(payload[2..payload.len()]) ?? "" }
+}
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    std.sys.Random.bytes(n) catch { e => fail .Random(e) }
+}
+
+test "answers a ping in the middle of a message that comes in two frames" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (ours, server) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let s = Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }
+        defer s.close()
+
+        std.sys.Net.send(server, http.ws_encode_frame(false, http.WS_OPCODE_TEXT, "hel", .None))?
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_PING, "42", .None))?
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, "lo", .None))?
+        assert s.receive()?.to_str()? == "hello"
+
+        let reply = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(server, mut reply)?
+        let .Frame { frame, .. } = http.ws_decode_frame(reply, 100) else { fail Error.Protocol("no reply") }
+        assert frame.opcode == http.WS_OPCODE_PONG && frame.masked
+        assert std.bytes.to_str(frame.payload)? == "42"
+    }
+}

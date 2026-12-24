@@ -1,0 +1,69 @@
+namespace brex
+
+/// Where the server listens: `$REX_SERVER` when set, else the personal server's socket.
+fn socket_path(server: Option<str>, runtime_dir: Option<str>) -> str {
+    let s = server ?? "${runtime_dir ?? "/tmp"}/rex/server.sock"
+    s.replace("unix://", "")
+}
+
+/// `brex`: prints every session.
+fn list(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let rex = brex.rex.Control.open(path)?
+    defer rex.close()
+    for s in rex.sessions()? { print("${s.label}  ${s.session_id}\n")? }
+}
+
+/// `brex NAME`: shows the terminal that has the focus in session NAME, and types into it.
+/// Ctrl+] leaves. When input or output isn't a terminal, it only shows.
+fn attach(path: str, name: str)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Tty }
+    fails { brex.rex.Error } {
+    let rex = brex.rex.Control.open(path)?
+    defer rex.close()
+    let session = for s in rex.sessions()? { if s.label == name { break s.session_id.clone() } } else { fail .Protocol("no session named $name") }
+    let block = rex.attach(session)? ?? fail .Protocol("$name has no terminal")
+    let stream = brex.rex.Stream.open(path, rex.ticket(session, block)?)?
+    defer stream.close()
+
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        print(rex.screen(session, block)?)?
+        while stream.next(mut rex, .None)? is .Output(output) { print(output)? }
+        return
+    }
+
+    let keyboard = Keyboard.open() catch { e => fail .Io(e) }
+    defer keyboard.close()
+    print("\u{1b}[2J\u{1b}[H")? // clear, so the terminal's cursor positions match ours
+    print(rex.screen(session, block)?)?
+    loop {
+        match stream.next(mut rex, .Some(keyboard.tty.borrow().raw_fd()))? {
+            .Output(output) => print(output)?
+            .Keyboard => {
+                let keys = keyboard.read() catch { e => fail .Io(e) }
+                if !keys.text.is_empty() { rex.write(session, block, keys.text)? }
+                if keys.quit { return }
+            }
+            .Ended => return
+        }
+    }
+}
+
+fn print(bytes: [u8]) needs { std.sys.Stdio } fails { brex.rex.Error } {
+    std.sys.Stdio.write_out(bytes) catch { e => fail .Io(e) }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let path = socket_path(std.sys.Env.var("REX_SERVER"), std.sys.Env.var("XDG_RUNTIME_DIR"))
+    let args = std.os.args()
+    let result = if args.len() == 0 { try list(path) } else { try attach(path, args[0]) }
+    if result is .Err(e) {
+        std.sys.Stdio.eprintln("brex: $path: $e")
+        return 1
+    }
+    0
+}
+
+test "the socket comes from REX_SERVER, then the runtime directory" {
+    assert socket_path(.Some("unix:///a/b.sock"), .Some("/run/user/1000")) == "/a/b.sock"
+    assert socket_path(.None, .Some("/run/user/1000")) == "/run/user/1000/rex/server.sock"
+}

@@ -1,0 +1,135 @@
+/// The Rex data connection: everything one terminal's program prints, as it happens.
+namespace brex.rex
+
+priv const STREAM_PROTOCOL: str = "rex.data.terminal.v1"
+priv const WELCOME: u8 = 0x81
+priv const WELCOME_LEN: u64 = 32
+priv const NONCE_AT: u64 = 24
+priv const STREAM_ENDED: u16 = 1000
+priv const BLOCK_CLOSED: u16 = 4000
+
+@derive(std.Json) priv struct Notice { type: str }
+
+pub linear struct Stream {
+    socket: Socket,
+    filter: Filter,
+}
+
+pub enum Event {
+    Output(std.bytes.Bytes),
+    Keyboard, // there are keys to read
+    Ended,    // the terminal's program has exited, or its pane has closed
+}
+
+/// Opens the stream that `ticket` (from `Control.ticket`) is for.
+pub fn Stream.open(path: str, ticket: str) -> Stream needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+    let socket = Socket.open(path, "/api/data", STREAM_PROTOCOL)?
+    errdefer socket.close()
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0x01)
+    hello.push_bytes(std.enc.base64_decode_vec(ticket, .UrlNoPad) catch { _ => fail .Protocol("bad ticket") })
+    socket.send(http.WS_OPCODE_BINARY, hello)?
+    let welcome = socket.receive()?
+    if welcome.len() != WELCOME_LEN || welcome.view_of()[0] != WELCOME { fail .Protocol("the server refused the stream") }
+    Stream { socket: move socket, filter: Filter.new(std.bytes.load_u64_le(welcome, NONCE_AT)) }
+}
+
+pub fn Stream.close(move s: Stream) needs { std.sys.Net, std.sys.Random } {
+    let Stream { socket, .. } = move s
+    socket.close()
+}
+
+/// Waits for the next thing to handle: output, or a key on `keyboard`, a descriptor to watch.
+///
+/// Meanwhile it also reads `control`, because the server pings both connections and hangs up
+/// if either stops answering. Events that arrive there are ignored for now.
+pub fn Stream.next(mut s: Stream, mut control: Control, keyboard: Option<i32>) -> Event
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    loop {
+        if s.filter.exited { return .Ended }
+        let chunk = s.socket.take() catch {
+            Error.Closed { status, .. } if status == STREAM_ENDED || status == BLOCK_CLOSED => return .Ended
+            _ => ?
+        }
+        if chunk is .Some(bytes) { return .Output(s.filter.feed(bytes)) }
+        while control.socket.take()? is .Some(_) {}
+        let ready = wait_readable(s.socket, control.socket, keyboard)?
+        if ready.stream { s.socket.read_more()? }
+        if ready.control { control.socket.read_more()? }
+        if ready.keyboard { return .Keyboard }
+    }
+}
+
+/// Separates the program's output from Rex's own messages, which look like
+/// `ESC _ rex1;<nonce>;<json> ESC \`. The stream also starts with a binary snapshot of the
+/// screen. We can't draw that, so we skip everything before Rex's first message.
+priv struct Filter {
+    marker: str, // how each of Rex's messages starts
+    pending: std.bytes.Bytes,
+    started: bool = false,
+    exited: bool = false,
+}
+
+fn Filter.new(nonce: u64) -> Filter {
+    Filter { marker: "\u{1b}_rex1;$nonce;", pending: std.bytes.Bytes.new() }
+}
+
+fn Filter.feed(mut f: Filter, chunk: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    f.pending.push_bytes(chunk)
+    loop {
+        let len = f.pending.len()
+        let start = std.bytes.find(f.pending, 0, len, f.marker)
+        // Without a whole marker, hold back only what could be the beginning of one.
+        let ready = if start < len { start } else { len - partial_marker(f.pending, f.marker) }
+        if f.started { out.push_bytes(f.pending.view_of()[0..ready]) }
+        f.pending.consume(ready)
+        if start == len { return out }
+
+        let end = std.bytes.find(f.pending, 0, f.pending.len(), "\u{1b}\\")
+        if end == f.pending.len() { return out } // the rest of the message is still to come
+        let json = std.bytes.to_str(f.pending.view_of()[f.marker.len()..end]) ?? ""
+        if (std.json.decode<Notice>(json) ?? Notice { type: "" }).type == "child_exited" { f.exited = true }
+        f.pending.consume(end + 2)
+        f.started = true
+    }
+}
+
+/// How many bytes at the end of `data` match the beginning of `marker`.
+fn partial_marker(data: [u8], marker: str) -> u64 {
+    let n = std.num.min(data.len(), marker.len() - 1)
+    while n > 0 {
+        if data[data.len() - n..data.len()].eq(std.bytes.of_str(marker[0..n])) { return n }
+        n -= 1
+    }
+    0
+}
+
+priv fn feed_text(mut f: Filter, chunk: str) -> str { f.feed(chunk).to_str() ?? "not UTF-8" }
+
+test "skips the snapshot and Rex's messages, and keeps the program's output" {
+    let f = Filter.new(7)
+    assert feed_text(mut f, "SNAPSHOT") == ""
+    assert feed_text(mut f, "more\u{1b}_rex1;7;{\"type\":\"resize\",\"cols\":80}\u{1b}\\hello") == "hello"
+    assert feed_text(mut f, " a\u{1b}_rex1;7;{\"type\":\"theme\"}\u{1b}\\b") == " ab"
+    assert !f.exited
+}
+
+test "a message may arrive split anywhere" {
+    let whole = "x\u{1b}_rex1;7;{\"type\":\"resize\"}\u{1b}\\one\u{1b}[31mtwo\u{1b}_rex1;7;{\"type\":\"child_exited\",\"exit_code\":0}\u{1b}\\"
+    for cut in 0..=whole.len() {
+        let f = Filter.new(7)
+        let a = feed_text(mut f, whole[0..cut])
+        let b = feed_text(mut f, whole[cut..whole.len()])
+        assert "$a$b" == "one\u{1b}[31mtwo"
+        assert f.exited
+    }
+}
+
+test "ignores look-alikes a program printed with the wrong nonce" {
+    let f = Filter.new(7)
+    let fake = "\u{1b}_rex1;8;{\"type\":\"child_exited\"}\u{1b}\\"
+    assert feed_text(mut f, "\u{1b}_rex1;7;{\"type\":\"resize\"}\u{1b}\\") == ""
+    assert feed_text(mut f, fake) == fake
+    assert !f.exited
+}
