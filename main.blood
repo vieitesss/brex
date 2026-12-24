@@ -20,24 +20,29 @@ fn attach(path: str, name: str)
     fails { brex.rex.Error } {
     let rex = brex.rex.Control.open(path)?
     defer rex.close()
-    let session = for s in rex.sessions()? { if s.label == name { break s.session_id.clone() } } else { fail .Protocol("no session named $name") }
-    let block = rex.attach(session)? ?? fail .Protocol("$name has no terminal")
+    let (session, block) = focused_terminal(mut rex, name)?
     let stream = brex.rex.Stream.open(path, rex.ticket(session, block)?)?
     defer stream.close()
 
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
-        print(rex.screen(session, block)?)?
-        while stream.next(mut rex, .None)? is .Output(output) { print(output)? }
-        return
+        print(rex.screen(session, block, false)?)?
+        loop {
+            match stream.next(mut rex, .None)? {
+                .Output(output) => print(output)?
+                .Ended => return
+                .Resized { .. } | .Keyboard => {}
+            }
+        }
     }
 
     let keyboard = Keyboard.open() catch { e => fail .Io(e) }
     defer keyboard.close()
     print("\u{1b}[2J\u{1b}[H")? // clear, so the terminal's cursor positions match ours
-    print(rex.screen(session, block)?)?
+    print(rex.screen(session, block, false)?)?
     loop {
         match stream.next(mut rex, .Some(keyboard.tty.borrow().raw_fd()))? {
             .Output(output) => print(output)?
+            .Resized { .. } => {} // the terminal we run in keeps its own size
             .Keyboard => {
                 let keys = keyboard.read() catch { e => fail .Io(e) }
                 if !keys.text.is_empty() { rex.write(session, block, keys.text)? }
@@ -48,6 +53,25 @@ fn attach(path: str, name: str)
     }
 }
 
+/// `brex window NAME`: the same terminal, in a window of its own.
+fn open_window(path: str, name: str)
+    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock }
+    fails { brex.rex.Error, brex.window.NoWindow } {
+    let rex = brex.rex.Control.open(path)?
+    defer rex.close()
+    let (session, block) = focused_terminal(mut rex, name)?
+    let stream = brex.rex.Stream.open(path, rex.ticket(session, block)?)?
+    defer stream.close()
+    brex.window.show(name, mut rex, mut stream, session, block)?
+}
+
+/// Attaches to session NAME. Returns its ID and that of the block that has the focus.
+fn focused_terminal(mut rex: brex.rex.Control, name: str) -> (str, str) needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let session = for s in rex.sessions()? { if s.label == name { break s.session_id.clone() } } else { fail .Protocol("no session named $name") }
+    let block = rex.attach(session)? ?? fail .Protocol("$name has no terminal")
+    (session, block)
+}
+
 fn print(bytes: [u8]) needs { std.sys.Stdio } fails { brex.rex.Error } {
     std.sys.Stdio.write_out(bytes) catch { e => fail .Io(e) }
 }
@@ -55,12 +79,25 @@ fn print(bytes: [u8]) needs { std.sys.Stdio } fails { brex.rex.Error } {
 pub fn main() -> u8 needs { std.sys.Host } {
     let path = socket_path(std.sys.Env.var("REX_SERVER"), std.sys.Env.var("XDG_RUNTIME_DIR"))
     let args = std.os.args()
-    let result = if args.len() == 0 { try list(path) } else { try attach(path, args[0]) }
-    if result is .Err(e) {
-        std.sys.Stdio.eprintln("brex: $path: $e")
-        return 1
+    try {
+        if args.len() == 2 && args[0] == "window" {
+            provide { ui.WindowHost } { open_window(path, args[1])? }
+        } else if args.len() == 0 {
+            list(path)?
+        } else {
+            attach(path, args[0])?
+        }
+        0
+    } catch {
+        brex.window.NoWindow {} => {
+            std.sys.Stdio.eprintln("brex: can't open a window: no display, or no Vulkan driver")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("brex: $path: $e")
+            1
+        }
     }
-    0
 }
 
 test "the socket comes from REX_SERVER, then the runtime directory" {

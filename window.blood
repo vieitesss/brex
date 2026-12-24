@@ -1,0 +1,238 @@
+/// A window that shows one live Rex terminal. The only file that knows about Blood's `ui`.
+namespace brex.window
+
+priv const FONT_SIZE: f32 = 13.0
+priv const FRAME_NS: u64 = 8_000_000
+priv const MAX_WAIT_MS: u64 = 1_000
+priv const MAX_EVENTS: u64 = 32
+priv const MAX_COMPOSED: u64 = 1_024
+
+/// The window couldn't open: there is no Wayland or X11 display, or no Vulkan driver.
+@derive(std.Show, Copy) pub struct NoWindow {}
+
+/// Opens a window titled `title` and returns once it closes, or the terminal's program exits.
+///
+/// The terminal keeps the size it has in Rex, whatever the size of the window.
+pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, session: str, block: str)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { brex.rex.Error, NoWindow } {
+    let size = loop {
+        match stream.next(mut rex, .None)? {
+            .Resized { cols, rows } => break vt.GridSize.new(rows, cols)
+            .Ended => return
+            .Output(_) | .Keyboard => {}
+        }
+    }
+
+    let win = ui.Window.open(800.0, 600.0, title, .Dark, .Standard { start_hidden: true, min_w_pt: 240.0, min_h_pt: 140.0 })
+    if !win.is_open() { fail NoWindow {} }
+    defer win.close()
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+    pane.set_metrics(cell_metrics(win), FONT_SIZE)
+    if win.font(ui.FACE_USER, "monospace", 3) { pane.bold_face = ui.FACE_USER }
+    let w = pane.metrics.cell_w * size.cols.to_f32() + pane.metrics.pad_x * 2.0
+    let h = pane.metrics.cell_h * size.rows.to_f32() + pane.metrics.pad_y * 2.0
+    win.set_logical_size(std.f32.ceil(w).to_u32(), std.f32.ceil(h).to_u32())
+    let scene = ui.Scene.open<Nothing>(512, w, h)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    // The stream's own snapshot is in a format we can't read, so ask for the screen instead.
+    feed(mut pane, win, rex.screen(session, block, true)?, std.sys.Clock.now())
+
+    let wakes: Vec<ui.FdWake> = []
+    defer { for n in 0..wakes.len() { wakes[n].close() } }
+    for fd in stream.descriptors(rex) { if win.watch_fd(fd) is .Some(wake) { wakes.push(move wake) } }
+
+    win.set_visible(true)
+    let input = Input.new()
+    let drawn_at: u64 = 0
+    loop {
+        // 1. What the program printed. Stop to draw now and then, even if it never stops printing.
+        let started = std.sys.Clock.now()
+        let drained = loop {
+            match stream.poll(mut rex)? {
+                .None => break true
+                .Some(.Output(bytes)) => feed(mut pane, win, bytes, started)
+                .Some(.Resized { cols, rows }) => resize(mut pane, cols, rows)
+                .Some(.Ended) => return
+                .Some(.Keyboard) => {}
+            }
+            if std.sys.Clock.now() - started > FRAME_NS { break false }
+        }
+        if drained { for wake in wakes { let _ = wake.rearm() } }
+
+        // 2. Draw it.
+        let now = std.sys.Clock.now()
+        let changed = pane.dirty || pane.has_pending_snapshot() || win.has_pending_submit()
+        if changed && now - drawn_at >= FRAME_NS {
+            draw(mut win, mut scene, mut pane)
+            drawn_at = now
+            changed = false
+        }
+
+        // 3. Wait for keys, the mouse, more output, or the cursor's next blink.
+        let wait = if !drained { 0 } else if changed { 1 } else { wait_ms(pane.next_tick_deadline_ns(now), now) }
+        let typed = std.bytes.Bytes.new()
+        if !input.handle(win, mut scene, mut pane, wait, mut typed) { return }
+        if typed.len() > 0 { rex.write(session, block, typed.to_str() catch { _ => "" })? }
+    }
+}
+
+/// The pane sends no messages: we hand it every event ourselves.
+@derive(Copy) priv enum Nothing { Never }
+
+fn draw_pane(pane: ui.terminal.PaneState, mut v: ui.View<Nothing>) { ui.terminal.view_pane(pane, mut v) }
+
+fn on_nothing(mut _pane: ui.terminal.PaneState, move _msg: Nothing, move cmds: ui.Cmds<Nothing>) -> ui.Cmds<Nothing> { cmds }
+
+fn draw(mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut pane: ui.terminal.PaneState) needs { ui.WindowHost } {
+    pane.flush_snapshot()
+    if pane.has_pending_media_sync() { pane.sync_gpu_media(mut win) }
+    pane.dirty = false
+    scene.invalidate()
+    let kind = scene.step_host_with(pane, mut win, draw_pane)
+    let _ = win.present(mut scene, kind, scene.wants_frame())
+    pane.mark_presented()
+}
+
+/// Shows output. The pane also answers questions that programs ask the terminal, such as where
+/// the cursor is. We drop those answers, because the Rex server has already given its own.
+fn feed(mut pane: ui.terminal.PaneState, win: ui.Window, output: [u8], now: u64) needs { ui.WindowHost } {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    pane.feed_deferred(output, now, mut actions)
+    for action in actions {
+        match action {
+            .TitleChanged(title) => { let _ = win.set_title(title) }
+            .CopyText(text) => { let _ = win.clipboard_write(text) }
+            _ => {}
+        }
+    }
+}
+
+/// Follows the size the terminal has in Rex.
+fn resize(mut pane: ui.terminal.PaneState, cols: u64, rows: u64) {
+    if pane.term.size() == vt.GridSize.new(rows, cols) { return }
+    pane.term.resize(rows, cols)
+    pane.selection = .None
+    pane.drag = .None
+    pane.hover = .None
+    pane.last_mouse_cell = .None
+    pane.snap_dirty = true
+    pane.dirty = true
+}
+
+/// What we must remember between events to understand the next one.
+priv struct Input {
+    events: buf<ui.engine.HostEvent>,
+    composed: buf<u8>,
+    tracker: ui.terminal.InputTracker,
+    pointer: (f32, f32),
+}
+
+fn Input.new() -> Input {
+    let none = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    Input {
+        events: std.buf.filled<ui.engine.HostEvent>(MAX_EVENTS, none),
+        composed: std.buf.filled<u8>(MAX_COMPOSED, 0),
+        tracker: ui.terminal.InputTracker.new(),
+        pointer: (0.0, 0.0),
+    }
+}
+
+/// Waits up to `wait` ms for events and gives them to the pane. Adds what they type to `typed`.
+/// Returns false when the window should close.
+fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut pane: ui.terminal.PaneState, wait: u64, mut typed: std.bytes.Bytes) -> bool
+    needs { ui.WindowHost, std.sys.Clock } {
+    let count = {
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut i.events, 0, MAX_EVENTS)
+        win.poll(wait, mut room)
+    }
+    let now = std.sys.Clock.now()
+    let actions: Vec<ui.terminal.PaneAction> = []
+    for n in 0..count {
+        let event = ui.engine.HostEvent { t_ns: now, ..i.events[n] }
+        if event.kind == ui.engine.EV_QUIT { return false }
+        if event.kind == ui.engine.EV_RESIZE {
+            // The window's size, not the terminal's: only the drawing area changes.
+            let size = ui.Input.Resize { width: event.a.to_f32() / 16.0, height: event.b.to_f32() / 16.0 }
+            scene.input_with(mut pane, size, draw_pane, on_nothing)
+            pane.dirty = true
+            continue
+        }
+        if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
+            i.pointer = (event.a.to_f32() / 16.0, event.b.to_f32() / 16.0)
+        }
+        let context = ui.terminal.InputContext { overlay_open: !(pane.overlay is .None), has_selection: pane.selection is .Some(_) }
+        let text = i.composed_text(win, event.kind)
+        let (x, y) = i.pointer
+        if ui.terminal.translate_host_event(event, pane.metrics, pane.term.size(), x, y, context, text, mut i.tracker) is .Some(what) {
+            pane.handle_input(what, now, mut actions)
+        }
+        act(mut pane, win, now, mut actions, mut typed)
+    }
+    pane.tick(now, mut actions)
+    act(mut pane, win, now, mut actions, mut typed)
+    true
+}
+
+/// The text of an event that carries a composed letter, such as `á` typed as ´ then a.
+fn Input.composed_text(mut i: Input, win: ui.Window, kind: u32) -> str needs { ui.WindowHost } {
+    if kind != ui.engine.EV_COMMIT && kind != ui.engine.EV_PREEDIT { return "" }
+    let len = {
+        let room: [u8] = std.buf.slice_u8_mut(mut i.composed, 0, MAX_COMPOSED)
+        if kind == ui.engine.EV_COMMIT { win.ime_commit(mut room) } else { win.ime_preedit(mut room) }
+    }
+    std.bytes.to_str(std.buf.slice_u8(i.composed, 0, len)) ?? ""
+}
+
+/// Does what the pane asks for after input.
+fn act(mut pane: ui.terminal.PaneState, win: ui.Window, now: u64, mut actions: Vec<ui.terminal.PaneAction>, mut typed: std.bytes.Bytes) needs { ui.WindowHost } {
+    while !actions.is_empty() {
+        let batch = std.mem.replace(mut actions, [])
+        for action in batch {
+            match action {
+                .SendBytes(bytes) => typed.push_bytes(bytes)
+                .CopyText(text) => { let _ = win.clipboard_write(text) }
+                .RequestPaste => {
+                    let text = win.clipboard_read() ?? ""
+                    if !text.is_empty() { pane.handle_input(.Paste(text), now, mut actions) }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// How big one character is in the system's monospace font.
+fn cell_metrics(win: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics.default_mono()
+    let scale_factor = if win.window_display() is .Some(display) { display.scale * win.ui_scale() } else { 1.0 }
+    let cell_w = win.measure_text("MMMMMMMMMM", FONT_SIZE, ui.FACE_MONO, "") / 10.0
+    let font = win.font_metrics(FONT_SIZE, ui.FACE_MONO) ?? return base
+    if !font.valid() || cell_w < 2.0 { return base }
+    ui.terminal.CellMetrics { cell_w, cell_h: font.line_h() * 1.12, ascent: font.ascent, descent: font.descent, scale_factor, ..base }
+}
+
+fn wait_ms(deadline: Option<u64>, now: u64) -> u64 {
+    let at = deadline ?? return MAX_WAIT_MS
+    if at <= now { 0 } else { std.num.min((at - now) / 1_000_000 + 1, MAX_WAIT_MS) }
+}
+
+test "waits until the deadline, but never too long" {
+    assert wait_ms(.None, 5) == MAX_WAIT_MS
+    assert wait_ms(.Some(5), 5) == 0
+    assert wait_ms(.Some(2_500_005), 5) == 3
+    assert wait_ms(.Some(60_000_000_000), 5) == MAX_WAIT_MS
+}
+
+test "the pane follows the terminal's size, and keeps its text" {
+    let pane = ui.terminal.PaneState.new(24, 80, .Dark)
+    let actions: Vec<ui.terminal.PaneAction> = []
+    pane.feed("hello", 0, mut actions)
+    resize(mut pane, 100, 30)
+    pane.flush_snapshot()
+    assert pane.term.size() == vt.GridSize.new(30, 100)
+    assert pane.snap.rows.len() == 30
+    assert pane.term.row_text(0).starts_with("hello")
+}

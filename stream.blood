@@ -8,7 +8,7 @@ priv const NONCE_AT: u64 = 24
 priv const STREAM_ENDED: u16 = 1000
 priv const BLOCK_CLOSED: u16 = 4000
 
-@derive(std.Json) priv struct Notice { type: str }
+@derive(std.Json) priv struct Notice { type: str, cols: u64 = 0, rows: u64 = 0 }
 
 pub linear struct Stream {
     socket: Socket,
@@ -17,6 +17,7 @@ pub linear struct Stream {
 
 pub enum Event {
     Output(std.bytes.Bytes),
+    Resized { cols: u64, rows: u64 }, // the terminal's size: first of all, then each time it changes
     Keyboard, // there are keys to read
     Ended,    // the terminal's program has exited, or its pane has closed
 }
@@ -46,18 +47,47 @@ pub fn Stream.close(move s: Stream) needs { std.sys.Net, std.sys.Random } {
 pub fn Stream.next(mut s: Stream, mut control: Control, keyboard: Option<i32>) -> Event
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     loop {
-        if s.filter.exited { return .Ended }
-        let chunk = s.socket.take() catch {
-            Error.Closed { status, .. } if status == STREAM_ENDED || status == BLOCK_CLOSED => return .Ended
-            _ => ?
-        }
-        if chunk is .Some(bytes) { return .Output(s.filter.feed(bytes)) }
-        while control.socket.take()? is .Some(_) {}
-        let ready = wait_readable(s.socket, control.socket, keyboard)?
-        if ready.stream { s.socket.read_more()? }
-        if ready.control { control.socket.read_more()? }
+        if s.take(mut control)? is .Some(event) { return event }
+        let ready = wait_readable(s.socket, control.socket, keyboard, .None)?
+        s.read_ready(mut control, ready)?
         if ready.keyboard { return .Keyboard }
     }
+}
+
+/// Like `next`, but returns `.None` instead of waiting. For a caller with its own loop, which
+/// should wait until one of `descriptors` has something to read.
+pub fn Stream.poll(mut s: Stream, mut control: Control) -> Option<Event>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    loop {
+        if s.take(mut control)? is .Some(event) { return .Some(event) }
+        let ready = wait_readable(s.socket, control.socket, .None, .Some(0))?
+        if !ready.stream && !ready.control { return .None }
+        s.read_ready(mut control, ready)?
+    }
+}
+
+/// What to watch between calls to `poll`.
+pub fn Stream.descriptors(s: Stream, control: Control) -> [i32; 2] {
+    [s.socket.fd.borrow().raw_fd(), control.socket.fd.borrow().raw_fd()]
+}
+
+/// The next event if all of it is already here. Never waits.
+fn Stream.take(mut s: Stream, mut control: Control) -> Option<Event> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    while control.socket.take()? is .Some(_) {}
+    loop {
+        if s.filter.take() is .Some(event) { return .Some(event) }
+        let chunk = s.socket.take() catch {
+            Error.Closed { status, .. } if status == STREAM_ENDED || status == BLOCK_CLOSED => return .Some(.Ended)
+            _ => ?
+        }
+        let bytes = chunk ?? return .None
+        s.filter.feed(bytes)
+    }
+}
+
+fn Stream.read_ready(mut s: Stream, mut control: Control, ready: Ready) needs { std.sys.Net } fails { Error } {
+    if ready.stream { s.socket.read_more()? }
+    if ready.control { control.socket.read_more()? }
 }
 
 /// Separates the program's output from Rex's own messages, which look like
@@ -67,29 +97,45 @@ priv struct Filter {
     marker: str, // how each of Rex's messages starts
     pending: std.bytes.Bytes,
     started: bool = false,
-    exited: bool = false,
+    events: Vec<Event>, // found, but not taken yet; the oldest is last
 }
 
 fn Filter.new(nonce: u64) -> Filter {
-    Filter { marker: "\u{1b}_rex1;$nonce;", pending: std.bytes.Bytes.new() }
+    Filter { marker: "\u{1b}_rex1;$nonce;", pending: std.bytes.Bytes.new(), events: [] }
 }
 
-fn Filter.feed(mut f: Filter, chunk: [u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
+/// The next event, in the order they arrived.
+fn Filter.take(mut f: Filter) -> Option<Event> {
+    .Some(f.events.pop() catch { _ => return .None })
+}
+
+fn Filter.feed(mut f: Filter, chunk: [u8]) {
     f.pending.push_bytes(chunk)
+    f.events.reverse()
+    f.find_events()
+    f.events.reverse()
+}
+
+fn Filter.find_events(mut f: Filter) {
     loop {
         let len = f.pending.len()
         let start = std.bytes.find(f.pending, 0, len, f.marker)
         // Without a whole marker, hold back only what could be the beginning of one.
         let ready = if start < len { start } else { len - partial_marker(f.pending, f.marker) }
-        if f.started { out.push_bytes(f.pending.view_of()[0..ready]) }
+        if f.started && ready > 0 {
+            let output = std.bytes.Bytes.new()
+            output.push_bytes(f.pending.view_of()[0..ready])
+            f.events.push(.Output(move output))
+        }
         f.pending.consume(ready)
-        if start == len { return out }
+        if start == len { return }
 
         let end = std.bytes.find(f.pending, 0, f.pending.len(), "\u{1b}\\")
-        if end == f.pending.len() { return out } // the rest of the message is still to come
+        if end == f.pending.len() { return } // the rest of the message is still to come
         let json = std.bytes.to_str(f.pending.view_of()[f.marker.len()..end]) ?? ""
-        if (std.json.decode<Notice>(json) ?? Notice { type: "" }).type == "child_exited" { f.exited = true }
+        let notice = std.json.decode<Notice>(json) ?? Notice { type: "" }
+        if notice.type == "resize" { f.events.push(.Resized { cols: notice.cols, rows: notice.rows }) }
+        if notice.type == "child_exited" { f.events.push(.Ended) }
         f.pending.consume(end + 2)
         f.started = true
     }
@@ -105,31 +151,42 @@ fn partial_marker(data: [u8], marker: str) -> u64 {
     0
 }
 
-priv fn feed_text(mut f: Filter, chunk: str) -> str { f.feed(chunk).to_str() ?? "not UTF-8" }
+/// Feeds `chunk`, then writes the events out as text: output as it is, the others in brackets.
+priv fn feed_text(mut f: Filter, chunk: str) -> str {
+    f.feed(chunk)
+    let out = ""
+    while f.take() is .Some(event) {
+        match event {
+            .Output(bytes) => out.push(bytes.to_str() ?? "[not UTF-8]")
+            .Resized { cols, rows } => out.push("[${cols}x$rows]")
+            .Ended => out.push("[ended]")
+            .Keyboard => out.push("[keyboard]")
+        }
+    }
+    out
+}
 
-test "skips the snapshot and Rex's messages, and keeps the program's output" {
+test "skips the snapshot, and keeps the program's output and size changes in order" {
     let f = Filter.new(7)
     assert feed_text(mut f, "SNAPSHOT") == ""
-    assert feed_text(mut f, "more\u{1b}_rex1;7;{\"type\":\"resize\",\"cols\":80}\u{1b}\\hello") == "hello"
+    assert feed_text(mut f, "more\u{1b}_rex1;7;{\"type\":\"resize\",\"cols\":80,\"rows\":24}\u{1b}\\hello") == "[80x24]hello"
     assert feed_text(mut f, " a\u{1b}_rex1;7;{\"type\":\"theme\"}\u{1b}\\b") == " ab"
-    assert !f.exited
+    assert feed_text(mut f, "c\u{1b}_rex1;7;{\"type\":\"resize\",\"cols\":90,\"rows\":30}\u{1b}\\d") == "c[90x30]d"
 }
 
 test "a message may arrive split anywhere" {
-    let whole = "x\u{1b}_rex1;7;{\"type\":\"resize\"}\u{1b}\\one\u{1b}[31mtwo\u{1b}_rex1;7;{\"type\":\"child_exited\",\"exit_code\":0}\u{1b}\\"
+    let whole = "x\u{1b}_rex1;7;{\"type\":\"resize\",\"cols\":80,\"rows\":24}\u{1b}\\one\u{1b}[31mtwo\u{1b}_rex1;7;{\"type\":\"child_exited\",\"exit_code\":0}\u{1b}\\"
     for cut in 0..=whole.len() {
         let f = Filter.new(7)
         let a = feed_text(mut f, whole[0..cut])
         let b = feed_text(mut f, whole[cut..whole.len()])
-        assert "$a$b" == "one\u{1b}[31mtwo"
-        assert f.exited
+        assert "$a$b" == "[80x24]one\u{1b}[31mtwo[ended]"
     }
 }
 
 test "ignores look-alikes a program printed with the wrong nonce" {
     let f = Filter.new(7)
     let fake = "\u{1b}_rex1;8;{\"type\":\"child_exited\"}\u{1b}\\"
-    assert feed_text(mut f, "\u{1b}_rex1;7;{\"type\":\"resize\"}\u{1b}\\") == ""
+    assert feed_text(mut f, "\u{1b}_rex1;7;{\"type\":\"resize\",\"cols\":80,\"rows\":24}\u{1b}\\") == "[80x24]"
     assert feed_text(mut f, fake) == fake
-    assert !f.exited
 }
