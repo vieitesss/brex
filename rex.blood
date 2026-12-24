@@ -43,7 +43,7 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct SessionList { sessions: Option<Vec<Session>> }
 @derive(std.Json) priv struct Attached { view: SessionView }
 @derive(std.Json) priv struct SessionView { active_window_id: Option<str> = .None, windows: Option<Vec<Window>> = .None }
-@derive(std.Json) priv struct Window { window_id: str, focused_block_id: Option<str> = .None }
+@derive(std.Json) priv struct Window { window_id: str, label: str = "", focused_block_id: Option<str> = .None }
 @derive(std.Json, Copy) priv struct Nothing {}
 @derive(std.Json) priv struct Ticket { ticket: str }
 @derive(std.Json) priv struct Written { bytes_written: u64 }
@@ -78,14 +78,32 @@ pub fn Control.sessions(mut c: Control) -> Vec<Session> needs { std.sys.Net, std
     c.call<NoArgs, SessionList>("session.list", NoArgs {})?.sessions ?? []
 }
 
-/// Attaches to a session. Returns the block that has the focus, if any.
-pub fn Control.attach(mut c: Control, session_id: str) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { Error } {
+/// Attaches to a session. Returns the block that has the focus, if any, in the window that `window`
+/// names, or in the active one.
+pub fn Control.attach(mut c: Control, session_id: str, window: Option<str>) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { Error } {
     let view = c.call<AttachArgs, Attached>("session.attach", AttachArgs { session_id: session_id.clone() })?.view
+    let windows = view.windows ?? []
+    if window is .Some(name) { return windows[find_window(windows, name)?].focused_block_id.clone() }
     let active = view.active_window_id ?? return .None
-    for w in view.windows ?? [] {
+    for w in windows {
         if w.window_id == active { return w.focused_block_id.clone() }
     }
     .None
+}
+
+/// The index of the window that `name` means: its label, else its position from 1, else the
+/// beginning of just one label.
+fn find_window(windows: Vec<Window>, name: str) -> u64 fails { Error } {
+    for n in 0..windows.len() { if windows[n].label == name { return n } }
+    for n in 0..windows.len() { if "${n + 1}" == name { return n } }
+    let found: Vec<u64> = []
+    let labels = ""
+    for n in 0..windows.len() {
+        if windows[n].label.starts_with(name) { found.push(n) }
+        labels.push("\n  ${n + 1}  ${windows[n].label}")
+    }
+    if found.len() == 1 { return found[0] }
+    fail .Protocol("${if found.is_empty() { "no window" } else { "more than one window" }} named $name; there are:$labels")
 }
 
 /// A one-time ticket to open a `Stream` of the terminal's output.
@@ -197,5 +215,17 @@ test "the oldest part of a huge screen is left out, up to a whole line" {
             "{\"content\":\"oldest\",\"id\":3,\"total\":60000000}",
             "{\"data\":\"half a line\\r\\nrecent\",\"eof\":true}",
         ])? == "recent"
+    }
+}
+
+test "a window is found by label, position, or the beginning of one label" {
+    let windows: Vec<Window> = []
+    for label in ["subagent-build-1", "subagent-build-10", "review", "2"] { windows.push(Window { window_id: "w", label: label.clone() }) }
+    assert find_window(windows, "subagent-build-1")? == 0
+    assert find_window(windows, "3")? == 2
+    assert find_window(windows, "2")? == 3
+    assert find_window(windows, "rev")? == 2
+    for name in ["subagent", "nope", "9"] {
+        assert (try { find_window(windows, name)?; "found" } catch { Error.Protocol(_) => "refused", _ => "other" }) == "refused"
     }
 }
