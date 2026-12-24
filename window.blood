@@ -1,6 +1,9 @@
 /// A window that shows one live Rex terminal. The only file that knows about Blood's `ui`.
 namespace brex.window
 
+priv const FIRST: u64 = 65_536
+priv const MOST: u64 = 4_000_000
+priv const NEAR_TOP: u64 = 5 // screens
 priv const FONT_SIZE: f32 = 13.0
 priv const FRAME_NS: u64 = 8_000_000
 priv const RESIZE_NS: u64 = 50_000_000 // while the window's edge is dragged, resize this often
@@ -30,7 +33,7 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
     let win = ui.Window.open(800.0, 600.0, title, .Dark, .Standard { start_hidden: true, min_w_pt: 240.0, min_h_pt: 140.0 })
     if !win.is_open() { fail NoWindow {} }
     defer win.close()
-    let pane = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+    let pane = brex.older.new_pane(size.rows, size.cols)
     pane.set_metrics(cell_metrics(win), FONT_SIZE)
     if win.font(ui.FACE_USER, "monospace", 3) { pane.bold_face = ui.FACE_USER }
     let w = pane.metrics.cell_w * size.cols.to_f32() + pane.metrics.pad_x * 2.0
@@ -42,7 +45,9 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
 
     rex.own(session, block, true)?
 
-    if !load(mut pane, win, mut rex, mut stream, session, block)? { return }
+    let history: Option<brex.rex.History> = .None
+    if !load(mut pane, win, mut rex, mut stream, session, block, mut history)? { return }
+    let aged = brex.older.opened(pane)
 
     let wakes: Vec<ui.FdWake> = []
     defer { for n in 0..wakes.len() { wakes[n].close() } }
@@ -85,6 +90,21 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
         let typed = std.bytes.Bytes.new()
         if !input.handle(win, mut scene, mut pane, wait, mut typed) { return }
 
+        // Load older lines when the view is near the top of what we have.
+        if near_top(pane) && history is .Some(_) {
+            if std.mem.replace(mut history, .None) is .Some(found) {
+                let h = move found
+                if aged.valid(pane) {
+                    let bytes = older_bytes(h)
+                    if rex.older(session, block, mut h, bytes)? is .Some(text) {
+                        if aged.join(mut pane, text) is .Some(_) {
+                            if h.start > 0u64 { history = .Some(move h) }
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. Make the terminal fit the window, before the keys reach it.
         if input.window is .Some(window) { fit.window = .Some(size_in(pane.metrics, window)) }
         let ask = fit.next(input.used, std.sys.Clock.now())
@@ -99,7 +119,7 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
 /// The stream's own snapshot is in a format we can't read, so we ask for the screen instead. That
 /// already includes the output waiting in the stream, which we drop so as not to show it twice.
 /// What the program prints while Rex answers can still show twice.
-fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, session: str, block: str) -> bool
+fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, session: str, block: str, mut history: Option<brex.rex.History>) -> bool
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { brex.rex.Error } {
     let started = std.sys.Clock.now()
@@ -111,9 +131,21 @@ fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Contr
         }
         if std.sys.Clock.now() - started > MAX_DROP_NS { break } // it may never stop printing
     }
-    feed(mut pane, win, rex.screen(session, block, true)?, std.sys.Clock.now())
+    let (text, rest) = rex.latest(session, block, FIRST)?
+    history = move rest
+    feed(mut pane, win, text, std.sys.Clock.now())
     true
 }
+
+/// Whether the view is scrolled back within `NEAR_TOP` screens of the top of what the pane has.
+fn near_top(pane: ui.terminal.PaneState) -> bool {
+    if pane.term.is_alt_screen() || !(pane.drag is .None) { return false }
+    let offset = pane.term.viewport_offset()
+    offset > 0u64 && offset + NEAR_TOP * pane.term.rows() >= pane.term.scrollback_len()
+}
+
+/// As much again as the pane already has from this point, at most `MOST` bytes.
+fn older_bytes(h: brex.rex.History) -> u64 { std.num.min(MOST, h.total - h.start) }
 
 /// Decides when to ask Rex for the size that fits the window.
 priv struct Fit {
@@ -349,4 +381,31 @@ test "the pane follows the terminal's size, and keeps its text" {
     assert pane.term.size() == vt.GridSize.new(30, 100)
     assert pane.snap.rows.len() == 30
     assert pane.term.row_text(0).starts_with("hello")
+}
+
+
+test "loads older lines near the top, but not on the alternate screen or during a drag" {
+    let pane = brex.older.new_pane(4, 12)
+    for n in 0..30 { pane.term.feed_str("line $n\r\n") }
+    let sb = pane.term.scrollback_len()
+    assert sb > NEAR_TOP * 4u64
+    pane.term.scroll(vt.ScrollTarget.Delta((sb - NEAR_TOP * 4u64).to_i64()))
+    assert near_top(pane)
+    pane.term.scroll(vt.ScrollTarget.Delta(-1))
+    assert !near_top(pane)
+    pane.term.scroll(vt.ScrollTarget.Top)
+    assert near_top(pane)
+
+    pane.drag = .ForwardedMouse { button: vt.MouseButton.Left }
+    assert !near_top(pane)
+    pane.drag = .None
+
+    pane.term.feed_str("\u{1b}[?1049h")
+    assert pane.term.is_alt_screen()
+    assert !near_top(pane)
+}
+
+test "loads as much again as already loaded, at most 4 MB" {
+    assert older_bytes(brex.rex.History { id: 1, total: 10_000, start: 2_000, anchor: "" }) == 8_000
+    assert older_bytes(brex.rex.History { id: 1, total: 10_000_000, start: 1_000_000, anchor: "" }) == MOST
 }

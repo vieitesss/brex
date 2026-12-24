@@ -1,0 +1,233 @@
+/// Older lines loaded from Rex go above what a pane shows.
+///
+/// Joining parses only the older text, then copies the rows the pane already has below it and
+/// swaps the result in. The rows have high IDs, so older rows can take lower ones.
+namespace brex.older
+
+pub const LINES: u64 = 1_000_000
+priv const FIRST_ID: u64 = 1_099_511_627_777 // odd, as the main screen's IDs are; leaves room for older rows
+priv const ID_STEP: u64 = 4_294_967_296
+
+fn budget(rows: u64, cols: u64) -> u64 { vt.default_scrollback_bytes(rows, cols, LINES) }
+
+/// A pane whose rows have high IDs, leaving room for older ones above them.
+pub fn new_pane(rows: u64, cols: u64) -> ui.terminal.PaneState {
+    let pane = ui.terminal.PaneState.with_scrollback(rows, cols, .Dark, LINES, ui.terminal.HostPlatform.Other)
+    pane.term.primary = vt.Screen.new(rows, cols, budget(rows, cols), true, FIRST_ID)
+    pane.term.primary.evicted_rows = FIRST_ID // images are placed from here; joining lowers it
+    pane
+}
+
+/// What a pane must still look like for older lines to go above what it has, and how many groups
+/// have already gone in.
+@derive(Copy) pub struct Older {
+    evicted: u64,
+    top: vt.RowId,
+    joined: u64,
+}
+
+/// Starts watching a pane once its opening text is in. Stop when `valid` is false.
+pub fn opened(pane: ui.terminal.PaneState) -> Older {
+    Older {
+        evicted: pane.term.primary.evicted_rows,
+        top: pane.term.primary.row_meta(0).row_id(),
+        joined: 0,
+    }
+}
+
+/// False once the pane has dropped rows off its own top, or the program has cleared its
+/// scrollback or reset the terminal.
+pub fn Older.valid(o: Older, pane: ui.terminal.PaneState) -> bool {
+    o.evicted == pane.term.primary.evicted_rows
+        && pane.term.primary.row_meta(0).row_id() == o.top
+}
+
+/// Puts `text`, whole lines, above everything in `pane`. Returns how many rows that added, or
+/// none if older lines must no longer be added.
+pub fn Older.join(mut o: Older, mut pane: ui.terminal.PaneState, text: str) -> Option<u64> {
+    if !o.valid(pane) { return .None }
+    let rows = pane.term.primary.rows
+    let cols = pane.term.primary.cols
+    let old = vt.Terminal.new(rows, cols)
+    old.primary = vt.Screen.new(rows, cols, pane.term.primary.max_bytes, true, FIRST_ID - (o.joined + 1u64) * ID_STEP)
+    old.feed_str(text)
+    if old.primary.evicted_rows != 0u64 { return .None }
+    let added = old.primary.scrollback_len() + old.primary.cursor.row
+    let have = pane.term.primary.pages.total_rows
+    if !fits(pane, have, added) { return .None }
+    pane.term.decompress_all_scrollback()
+    for n in 0..have {
+        if added + n >= old.primary.pages.total_rows { let _ = old.primary.pages.append_blank_row(0) }
+        vt.copy_row_between(mut old.primary.pages, added + n, pane.term.primary.pages, n, cols, 0, false)
+    }
+    old.primary.pages.next_row_id = pane.term.primary.pages.next_row_id
+    std.mem.swap<vt.PageList>(mut pane.term.primary.pages, mut old.primary.pages)
+    pane.term.primary.evicted_rows = vt.wrap_sub_u64(pane.term.primary.evicted_rows, added)
+    pane.term.primary.invalidate_row_cache()
+    pane.term.primary.invalidate_style_cache()
+    if pane.term.primary.selection is .Some(s) { pane.term.primary.selection = .Some(down(s, added)) }
+    if pane.selection is .Some(s) { pane.selection = .Some(down(s, added)) }
+    pane.term.primary.all_dirty = false
+    pane.term.primary.mark_all_dirty()
+    pane.term.generation = vt.wrap_add_u64(pane.term.generation, 1u64)
+    pane.snap_dirty = true
+    pane.dirty = true
+    o.joined += 1u64
+    o.evicted = pane.term.primary.evicted_rows
+    o.top = pane.term.primary.row_meta(0).row_id()
+    .Some(added)
+}
+
+/// Whether `have + added` rows fit the pane's row and byte budgets.
+fn fits(pane: ui.terminal.PaneState, have: u64, added: u64) -> bool {
+    let pages = pane.term.primary.pages
+    let physical = pages.max_pages * pages.rows_cap
+    let row_cap = if pages.max_total_rows > 0u64 && pages.max_total_rows < physical { pages.max_total_rows } else { physical }
+    if added > row_cap || have > row_cap - added { return false }
+    let row_bytes = vt.row_budget_bytes(pane.term.primary.cols)
+    if have + added > pane.term.primary.max_bytes / row_bytes { return false }
+    true
+}
+
+fn down(s: vt.Selection, by: u64) -> vt.Selection {
+    vt.Selection {
+        anchor: vt.AbsPoint { abs_row: s.anchor.abs_row + by, ..s.anchor },
+        focus: vt.AbsPoint { abs_row: s.focus.abs_row + by, ..s.focus },
+        kind: s.kind,
+    }
+}
+
+priv fn sample(from: u64, to: u64) -> str {
+    let s = ""
+    for n in from..to {
+        if n % 7 == 0 { s.push("line $n \u{1b}[0m\u{1b}[1m\u{1b}[38;5;2mgreen\u{1b}[0m\r\n") }
+        else if n % 20 == 0 { s.push("line $n long long long long long long long long long long long long long long long long long long long long long long long\r\n") }
+        else { s.push("line $n plain text for the row\r\n") }
+    }
+    s
+}
+
+priv fn same(a: vt.Terminal, b: vt.Terminal) -> bool {
+    if a.total_rows() != b.total_rows() { return false }
+    a.format_vt(LINES) == b.format_vt(LINES)
+}
+
+test "joined rows match a parse in one go, after more output and a resize" {
+    let whole = new_pane(24, 80)
+    let live = new_pane(24, 80)
+    whole.term.feed_str(sample(0, 5000))
+    live.term.feed_str(sample(4000, 5000))
+    live.term.scroll(vt.ScrollTarget.Top)
+    let mark = opened(live)
+    let offset = live.term.viewport_offset()
+    let view = live.term.row_text(0)
+    let sel = vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 0, col: 0 },
+        focus: vt.AbsPoint { abs_row: 1, col: 4 },
+        kind: vt.SelectionKind.Char,
+    }
+    live.term.set_selection(sel)
+    live.selection = .Some(sel)
+    let selected = live.term.selected_text()
+
+    assert mark.join(mut live, sample(2500, 4000)) is .Some(_)
+    assert live.term.viewport_offset() == offset
+    assert live.term.row_text(0) == view
+    assert live.term.selection() == live.selection
+    assert live.term.selected_text() == selected
+    match live.selection {
+        .Some(s) => assert vt.selection_extract_text(live.term.primary, s) == selected,
+        .None => assert false,
+    }
+
+    assert mark.join(mut live, sample(0, 2500)) is .Some(_)
+    assert live.term.viewport_offset() == offset
+    assert live.term.row_text(0) == view
+    assert live.term.selection() == live.selection
+    assert live.term.selected_text() == selected
+    match live.selection {
+        .Some(s) => assert vt.selection_extract_text(live.term.primary, s) == selected,
+        .None => assert false,
+    }
+
+    live.term.clear_selection()
+    live.selection = .None
+    live.term.scroll(vt.ScrollTarget.Bottom)
+    assert same(whole.term, live.term)
+    whole.term.feed_str(sample(5000, 6000))
+    live.term.feed_str(sample(5000, 6000))
+    assert same(whole.term, live.term)
+    assert mark.valid(live)
+    whole.term.resize(30, 100)
+    live.term.resize(30, 100)
+    assert same(whole.term, live.term)
+    assert mark.valid(live)
+}
+
+test "join stops when the pane dropped rows off its top" {
+    let pane = new_pane(4, 20)
+    pane.term.feed_str(sample(0, 30))
+    let mark = opened(pane)
+    let total = pane.term.primary.pages.total_rows
+    pane.term.primary.pages.max_total_rows = total
+    pane.term.feed_str(sample(30, 36))
+    assert pane.term.primary.evicted_rows != mark.evicted
+    assert !mark.valid(pane)
+    let now = pane.term.primary.pages.total_rows
+    let top = pane.term.row_text(0)
+    assert mark.join(mut pane, "old line\r\n") is .None
+    assert pane.term.primary.pages.total_rows == now
+    assert pane.term.row_text(0) == top
+}
+
+test "join stops after the program clears scrollback" {
+    let pane = new_pane(4, 20)
+    pane.term.feed_str(sample(0, 30))
+    let mark = opened(pane)
+    pane.term.feed_str("\u{1b}[3J")
+    assert !mark.valid(pane)
+    let total = pane.term.primary.pages.total_rows
+    let top = pane.term.row_text(0)
+    assert mark.join(mut pane, "old line\r\n") is .None
+    assert pane.term.primary.pages.total_rows == total
+    assert pane.term.row_text(0) == top
+}
+
+test "join stops after the program resets the terminal" {
+    let pane = new_pane(4, 20)
+    pane.term.feed_str(sample(0, 30))
+    let mark = opened(pane)
+    pane.term.feed_str("\u{1b}c")
+    assert !mark.valid(pane)
+    let total = pane.term.primary.pages.total_rows
+    let top = pane.term.row_text(0)
+    assert mark.join(mut pane, "old line\r\n") is .None
+    assert pane.term.primary.pages.total_rows == total
+    assert pane.term.row_text(0) == top
+}
+
+test "join stops before exceeding the pane's row budget" {
+    let pane = new_pane(4, 20)
+    pane.term.feed_str(sample(0, 20))
+    let mark = opened(pane)
+    let total = pane.term.primary.pages.total_rows
+    pane.term.primary.pages.max_total_rows = total + 2u64
+    let top = pane.term.row_text(0)
+    assert mark.join(mut pane, "older a\r\nolder b\r\nolder c\r\n") is .None
+    assert pane.term.primary.pages.total_rows == total
+    assert pane.term.row_text(0) == top
+    assert mark.valid(pane)
+}
+
+test "join stops before exceeding the pane's byte budget" {
+    let pane = new_pane(4, 20)
+    pane.term.feed_str(sample(0, 20))
+    let mark = opened(pane)
+    let total = pane.term.primary.pages.total_rows
+    pane.term.primary.max_bytes = (total + 1u64) * vt.row_budget_bytes(20)
+    let top = pane.term.row_text(0)
+    assert mark.join(mut pane, "older a\r\nolder b\r\n") is .None
+    assert pane.term.primary.pages.total_rows == total
+    assert pane.term.row_text(0) == top
+    assert mark.valid(pane)
+}
