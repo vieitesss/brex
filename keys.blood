@@ -124,6 +124,9 @@ pub enum Outcome {
 }
 
 priv const FORWARD_ACTION: str = "client.key.forward"
+priv const NEXT_TAB_ACTION: str = "client.tab.next"
+priv const PREVIOUS_TAB_ACTION: str = "client.tab.previous"
+priv const FOCUS_PANE_ACTION: str = "pane.focus"
 
 priv struct Rule {
     keys: Vec<Parsed>,
@@ -138,6 +141,7 @@ pub struct Matcher {
     held_events: Vec<ui.engine.HostEvent>,
     held_keys: Vec<Parsed>,
     last_rule: Option<u64>,
+    last_key: Option<Parsed>,
 }
 
 /// Builds a matcher from resolved bindings and caller-available action names.
@@ -162,7 +166,14 @@ priv fn matcher_new(move bindings: Vec<Binding>, move available: Vec<str>) -> Ma
         }
         if parsed.len() > 0u64 { rules.push(Rule { keys: parsed, action, args }) }
     }
-    return Matcher { rules, available, held_events: [], held_keys: [], last_rule: .None }
+    return Matcher {
+        rules,
+        available,
+        held_events: [],
+        held_keys: [],
+        last_rule: .None,
+        last_key: .None,
+    }
 }
 
 priv fn parse_sequence(move keys: Vec<str>) -> Option<Vec<Parsed>> {
@@ -177,10 +188,12 @@ priv fn parse_sequence(move keys: Vec<str>) -> Option<Vec<Parsed>> {
 priv fn matcher_feed(mut m: Matcher, event: ui.engine.HostEvent) -> Outcome {
     let .Some(parsed) = parse_event(event) else {
         m.last_rule = .None
+        m.last_key = .None
         return replay(mut m, event)
     }
+    if parsed.repeat { return handle_repeat(mut m, parsed, event) }
     m.last_rule = .None
-    if parsed.repeat { return replay(mut m, event) }
+    m.last_key = .None
 
     let held = m.held_keys.len()
     if held > 0u64 {
@@ -198,6 +211,21 @@ priv fn matcher_feed(mut m: Matcher, event: ui.engine.HostEvent) -> Outcome {
     m.held_keys.push(parsed)
     m.held_events.push(event)
     return .Wait
+}
+
+priv fn handle_repeat(mut m: Matcher, parsed: Parsed, event: ui.engine.HostEvent) -> Outcome {
+    if !m.held_keys.is_empty() { return .Swallow }
+
+    let .Some(idx) = m.last_rule else { return single_forward(event) }
+    let .Some(ran) = m.last_key else { return single_forward(event) }
+    if !same_key(ran, parsed) { return single_forward(event) }
+
+    if repeatable_action(m.rules[idx].action) { return run_rule(mut m, idx, parsed) }
+    return .Swallow
+}
+
+priv fn repeatable_action(action: str) -> bool {
+    return action == NEXT_TAB_ACTION || action == PREVIOUS_TAB_ACTION || action == FOCUS_PANE_ACTION
 }
 
 priv fn first_root(m: Matcher, key: Parsed) -> Option<u64> {
@@ -241,6 +269,7 @@ priv fn run_rule(mut m: Matcher, idx: u64, last: Parsed) -> Outcome {
     for key in m.held_keys { prefix.push(event_key(key)) }
 
     m.last_rule = .Some(idx)
+    m.last_key = .Some(last)
     let _ = std.mem.take(mut m.held_events)
     let _ = std.mem.take(mut m.held_keys)
     return .Run { action, args, key: event_key(last), prefix }
@@ -944,4 +973,114 @@ test "Matcher exposes parsed key fields and binding args when a binding runs" {
     assert prefix.len() == 1u64
     assert prefix[0].name == "space"
     assert prefix[0].char is .None
+}
+
+test "Matcher swallows repeats while a sequence is held" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let chain = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+    let chain_repeat = key_event(8u32 | ui.engine.MOD_REPEAT, ui.engine.HOST_KEY_SPACE)
+
+    assert matcher_feed(mut m, chain) is .Wait
+    assert matcher_feed(mut m, chain_repeat) is .Swallow
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, chain))
+    assert action == "pane.focus"
+
+    let bindings: Vec<Binding> = [
+        Binding { keys: ["ctrl+space", "c", "c"], action: "tab.new" },
+    ]
+    let m = matcher_new(move bindings, ["tab.new"])
+    let c = text_event(0u32, cp('c'))
+    let c_repeat = text_event(ui.engine.MOD_REPEAT, cp('c'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    assert matcher_feed(mut m, c) is .Wait
+    assert matcher_feed(mut m, c_repeat) is .Swallow
+    let (action, _, _, prefix) = run_parts(matcher_feed(mut m, c))
+    assert action == "tab.new"
+    assert prefix.len() == 2u64
+}
+
+test "Matcher repeats only the repeatable run actions" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let chain = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+    let c = text_event(0u32, cp('c'))
+    let c_repeat = text_event(ui.engine.MOD_REPEAT, cp('c'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, c))
+    assert action == "tab.new"
+    assert matcher_feed(mut m, c_repeat) is .Swallow
+
+    let next = key_event(12u32, cp('1').to_i32())
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, next))
+    assert action == "client.tab.next"
+    let next_repeat = key_event(12u32 | ui.engine.MOD_REPEAT, cp('1').to_i32())
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, next_repeat))
+    assert action == "client.tab.next"
+    assert key.repeat
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let dash = text_event(0u32, cp('-'))
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, dash))
+    assert action == "client.tab.previous"
+    let dash_repeat = text_event(ui.engine.MOD_REPEAT, cp('-'))
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, dash_repeat))
+    assert action == "client.tab.previous"
+    assert key.repeat
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, chain))
+    assert action == "pane.focus"
+    let chain_repeat = key_event(8u32 | ui.engine.MOD_REPEAT, ui.engine.HOST_KEY_SPACE)
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, chain_repeat))
+    assert action == "pane.focus"
+    assert key.repeat
+}
+
+test "Matcher repeats never start or advance sequences, and plain repeats pass through" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let chain = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+    let chain_repeat = key_event(8u32 | ui.engine.MOD_REPEAT, ui.engine.HOST_KEY_SPACE)
+
+    let events = forward_events(matcher_feed(mut m, chain_repeat))
+    assert events.len() == 1u64 && same_event(events[0], chain_repeat)
+
+    let next_repeat = key_event(12u32 | ui.engine.MOD_REPEAT, cp('1').to_i32())
+    let events = forward_events(matcher_feed(mut m, next_repeat))
+    assert events.len() == 1u64 && same_event(events[0], next_repeat)
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let c_repeat = text_event(ui.engine.MOD_REPEAT, cp('c'))
+    assert matcher_feed(mut m, c_repeat) is .Swallow
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, text_event(0u32, cp('c'))))
+    assert action == "tab.new"
+
+    let x = text_event(0u32, cp('x'))
+    let events = forward_events(matcher_feed(mut m, x))
+    assert events.len() == 1u64 && same_event(events[0], x)
+    let x_repeat = text_event(ui.engine.MOD_REPEAT, cp('x'))
+    let events = forward_events(matcher_feed(mut m, x_repeat))
+    assert events.len() == 1u64 && same_event(events[0], x_repeat)
+
+    let plain = matcher_new([], [])
+    let a_repeat = text_event(ui.engine.MOD_REPEAT, cp('a'))
+    let events = forward_events(matcher_feed(mut plain, a_repeat))
+    assert events.len() == 1u64 && same_event(events[0], a_repeat)
+
+    let (action, _, _, _) = run_parts(matcher_feed(mut plain, key_event(12u32, cp('1').to_i32())))
+    assert action == ""
+    let events = forward_events(matcher_feed(mut plain, a_repeat))
+    assert events.len() == 1u64 && same_event(events[0], a_repeat)
+}
+
+test "Matcher repeats of a different key do not rerun a repeatable action" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let chain = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+    let p_repeat = text_event(4u32 | ui.engine.MOD_REPEAT, cp('p'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, chain))
+    assert action == "pane.focus"
+    let events = forward_events(matcher_feed(mut m, p_repeat))
+    assert events.len() == 1u64 && same_event(events[0], p_repeat)
 }
