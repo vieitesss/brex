@@ -59,8 +59,10 @@ priv struct Terminal {
 fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, session: str, block: str) -> Option<Terminal>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
+    let startup_title = startup_title(mut rex, session, block)?
+
     // Keep the stream's cleanup until it moves into the terminal; later errors close the terminal.
-    let (stream, pane, scroll, fit, program_title) = {
+    let (stream, pane, scroll, fit, loaded_title) = {
         let stream = brex.rex.Stream.open(path, rex.ticket(session, block)?)?
         errdefer stream.close()
 
@@ -79,7 +81,7 @@ fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, sessi
         rex.own(session, block, true)?
 
         let history: Option<brex.rex.History> = .None
-        let (loaded, program_title) = load(mut pane, win, mut rex, mut stream, session, block, mut history)?
+        let (loaded, loaded_title) = load(mut pane, win, mut rex, mut stream, session, block, mut history)?
         if !loaded {
             stream.close()
             return .None
@@ -88,7 +90,11 @@ fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, sessi
         let aged = brex.older.opened(pane)
         let scroll = Scrollback { aged, history, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
         let fit = Fit { terminal: pane.term.size() }
-        (move stream, pane, scroll, fit, program_title)
+        (move stream, pane, scroll, fit, loaded_title)
+    }
+    let program_title: Option<str> = match loaded_title {
+        .Some(title) => .Some(title),
+        .None => startup_title,
     }
 
     let t = Terminal {
@@ -173,6 +179,23 @@ priv fn after_end(mut rex: brex.rex.Control, session: str, current: str)
             (action, .Some(view))
         }
         .None => (.Close, .None),
+    }
+}
+
+/// The title a program set in the block when opening it. A refusal or an empty title means no
+/// title, so the window falls back to the tab's label.
+priv fn startup_title(mut rex: brex.rex.Control, session: str, block: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let title: Option<str> = try {
+        .Some(rex.terminal_title(session, block)?)
+    } catch {
+        brex.rex.Error.Refused { .. } => .None,
+        e => fail e,
+    }
+    match title {
+        .Some(text) if !text.is_empty() => .Some(text),
+        _ => .None,
     }
 }
 
@@ -1675,6 +1698,23 @@ test "a refused open rereads for not_found and conflict, but ends on other error
         }
         assert code == "permission_denied"
         assert c.next_id == 3u64
+    }
+}
+
+test "the title asked at open uses Rex's title, while an empty or refused one falls back" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"title\":\"vim\"}"),
+            ok(2, "{\"title\":\"\"}"),
+            failed(3, "method_not_found", "no title method"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        assert brex.window.startup_title(mut c, "s", "b")? is .Some(title) && title == "vim"
+        assert brex.window.startup_title(mut c, "s", "b")? is .None
+        assert brex.window.startup_title(mut c, "s", "b")? is .None
+        assert c.next_id == 4u64
     }
 }
 
