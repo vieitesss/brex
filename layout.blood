@@ -1,0 +1,167 @@
+/// What a session view means for the one-block window: the focused block, its tab and place.
+namespace brex.layout
+
+pub const TERMINAL: str = "com.superlogical.terminal"
+
+@derive(Eq, std.Show)
+pub struct Focus {
+    pub block_id: str,
+    pub creator_name: str,
+    pub tab_label: str,
+    pub tab_index: u64,
+    pub tab_count: u64,
+    pub block_index: u64,
+    pub block_count: u64,
+}
+
+pub fn Focus.is_terminal(f: Focus) -> bool {
+    f.creator_name == TERMINAL
+}
+
+/// Every block in a window, across all of its layers.
+fn blocks_in(window: brex.rex.Window) -> u64 {
+    let total = 0u64
+    if window.layers is .Some(layers) {
+        for layer in layers {
+            if layer.blocks is .Some(blocks) { total += blocks.len() }
+        }
+    }
+    total
+}
+
+/// Every block in the session, across every window and layer.
+pub fn total_blocks(view: brex.rex.SessionView) -> u64 {
+    let total = 0u64
+    if view.windows is .Some(windows) {
+        for window in windows { total += blocks_in(window) }
+    }
+    total
+}
+
+/// The focused block of the active tab, with its tab and block places and counts.
+pub fn focus(view: brex.rex.SessionView) -> Option<Focus> {
+    let active = view.active_window_id.clone() ?? return .None
+    let windows = view.windows ?? []
+    for n in 0..windows.len() {
+        let window = windows[n]
+        if window.window_id != active { continue }
+
+        let count = blocks_in(window)
+        let target = window.focused_block_id.clone() ?? return .None
+        let seen = 0u64
+        let position = 0u64
+        let creator = ""
+        if window.layers is .Some(layers) {
+            for layer in layers {
+                if layer.blocks is .Some(blocks) {
+                    for block in blocks {
+                        seen += 1u64
+                        if block.block_id is .Some(id) && id == target && position == 0u64 {
+                            position = seen
+                            creator = block.creator_name.clone()
+                        }
+                    }
+                }
+            }
+        }
+        if position == 0u64 { return .None }
+
+        return .Some(Focus {
+            block_id: target,
+            creator_name: creator,
+            tab_label: window.label.clone(),
+            tab_index: n + 1u64,
+            tab_count: windows.len(),
+            block_index: position,
+            block_count: count,
+        })
+    }
+    .None
+}
+
+/// The window title: the program's title if it set one, else the tab label.
+pub fn title(program_title: Option<str>, session: str, focused: Focus) -> str {
+    let name = match program_title {
+        .Some(text) => text,
+        .None => focused.tab_label,
+    }
+    "${name} — ${session} · tab ${focused.tab_index}/${focused.tab_count} · block ${focused.block_index}/${focused.block_count}"
+}
+
+priv fn block(id: str, creator: str) -> brex.rex.Block {
+    brex.rex.Block { block_id: .Some(id.clone()), creator_name: creator.clone() }
+}
+
+priv fn layer(kind: str, blocks: Vec<brex.rex.Block>) -> brex.rex.Layer {
+    brex.rex.Layer { kind: kind.clone(), blocks: .Some(blocks.clone()) }
+}
+
+test "focus picks the active tab's block and counts every layer" {
+    let tiled = layer("tiled", [block("a", TERMINAL), block("b", "other")])
+    let floating = layer("floating", [block("c", "other"), block("d", TERMINAL)])
+    let first = brex.rex.Window { window_id: "w1", label: "one", layers: .Some([layer("tiled", [block("x", TERMINAL)])]) }
+    let second = brex.rex.Window {
+        window_id: "w2",
+        label: "work",
+        focused_block_id: .Some("c"),
+        layers: .Some([tiled, floating]),
+    }
+    let view = brex.rex.SessionView {
+        active_window_id: .Some("w2"),
+        windows: .Some([first, second]),
+    }
+    let focused = focus(view) ?? fail_test()
+    assert focused.block_id == "c"
+    assert focused.creator_name == "other"
+    assert focused.tab_label == "work"
+    assert focused.tab_index == 2u64
+    assert focused.tab_count == 2u64
+    assert focused.block_index == 3u64
+    assert focused.block_count == 4u64
+    assert !focused.is_terminal()
+}
+
+test "no windows means no focus and no blocks" {
+    let view = brex.rex.SessionView { active_window_id: .None, windows: .None }
+    assert total_blocks(view) == 0u64
+    assert focus(view) is .None
+}
+
+test "blocks count in every window and layer" {
+    let one = brex.rex.Window { window_id: "w1", layers: .Some([layer("tiled", [block("a", TERMINAL)])]) }
+    let two = brex.rex.Window {
+        window_id: "w2",
+        layers: .Some([layer("tiled", [block("b", TERMINAL), block("c", TERMINAL)]), layer("floating", [block("d", TERMINAL)])]),
+    }
+    let view = brex.rex.SessionView { active_window_id: .Some("w1"), windows: .Some([one, two]) }
+    assert total_blocks(view) == 4u64
+}
+
+test "the title uses the program title, else the tab label" {
+    let focused = Focus {
+        block_id: "b",
+        creator_name: TERMINAL.clone(),
+        tab_label: "work",
+        tab_index: 2u64,
+        tab_count: 3u64,
+        block_index: 1u64,
+        block_count: 2u64,
+    }
+    let program: Option<str> = .Some("vim")
+    assert title(program, "dev", focused) == "vim — dev · tab 2/3 · block 1/2"
+    let none: Option<str> = .None
+    assert title(none, "dev", focused) == "work — dev · tab 2/3 · block 1/2"
+    assert focused.is_terminal()
+}
+
+priv fn fail_test() -> Focus {
+    Focus {
+        block_id: "",
+        creator_name: "",
+        tab_label: "",
+        tab_index: 0u64,
+        tab_count: 0u64,
+        block_index: 0u64,
+        block_count: 0u64,
+    }
+}
