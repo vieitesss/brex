@@ -21,6 +21,11 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct Request<T> { type: str = "request", id: str, method: str, payload: T }
 @derive(std.Json, Copy) priv struct NoArgs {}
 @derive(std.Json) priv struct AttachArgs { session_id: str }
+@derive(std.Json) priv struct DetachArgs { session_id: str }
+@derive(std.Json) priv struct AttachAllArgs { event_scope: str }
+@derive(std.Json) priv struct CreateWindow { layout: std.json.Value }
+@derive(std.Json) priv struct CreateArgs { label: str, initial_windows: Vec<CreateWindow> }
+@derive(std.Json) priv struct Created { session_id: str = "" }
 @derive(std.Json) priv struct ViewArgs { session_id: str }
 @derive(std.Json) priv struct FocusWindowArgs { session_id: str, window_id: Option<str> }
 @derive(std.Json, Copy) priv struct Revised { revision: u64 }
@@ -105,6 +110,7 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct EventSlot { type: str = "", payload: Option<EventBody> = .None }
 @derive(std.Json) priv struct EventBody {
     session_id: Option<str> = .None,
+    session: Option<Session> = .None,
     event: Option<EventDetail> = .None,
     call_id: Option<str> = .None,
     action: Option<str> = .None,
@@ -178,6 +184,7 @@ pub linear struct Control {
     session_id: str,
     events: Vec<SessionEvent>,
     keymap_changed: Option<str>,
+    sessions_changed: bool,
     performs: Vec<PerformRequest>,
 }
 
@@ -189,6 +196,7 @@ pub fn Control.open(path: str) -> Control needs { std.sys.Unix, std.sys.Net, std
         session_id: "",
         events: [],
         keymap_changed: .None,
+        sessions_changed: false,
         performs: [],
     }
     errdefer c.close()
@@ -208,11 +216,30 @@ pub fn Control.descriptor(c: Control) -> i32 {
 }
 
 pub fn Control.pending(c: Control) -> bool {
-    !c.events.is_empty() || !c.performs.is_empty() || c.keymap_changed is .Some(_)
+    !c.events.is_empty() || !c.performs.is_empty() || c.keymap_changed is .Some(_) || c.sessions_changed
 }
 
 pub fn Control.sessions(mut c: Control) -> Vec<Session> needs { std.sys.Net, std.sys.Random } fails { Error } {
     c.call<NoArgs, SessionList>("session.list", NoArgs {})?.sessions ?? []
+}
+
+/// Creates a session with one window in `layout`, unattached, and returns its ID.
+pub fn Control.create_session(mut c: Control, label: str, move layout: std.json.Value) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let windows: Vec<CreateWindow> = [CreateWindow { layout }]
+    let args = CreateArgs { label: label.clone(), initial_windows: move windows }
+    c.call<CreateArgs, Created>("session.create", args)?.session_id
+}
+
+/// Detaches this connection from `session_id`; succeeds when it is not attached.
+pub fn Control.detach(mut c: Control, session_id: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = DetachArgs { session_id: session_id.clone() }
+    let _ = c.call<DetachArgs, Nothing>("session.detach", args)?
+}
+
+/// Starts receiving whole-server session events and returns every session, in session.list order.
+pub fn Control.attach_all(mut c: Control) -> Vec<Session> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = AttachAllArgs { event_scope: "session" }
+    c.call<AttachAllArgs, SessionList>("session.attach_all", args)?.sessions ?? []
 }
 
 /// Attaches to a session. Returns the block that has the focus, if any, in the window that `window`
@@ -337,6 +364,13 @@ pub fn Control.take_keymap_changed(mut c: Control) -> Option<str> {
     let hash = c.keymap_changed.clone()
     c.keymap_changed = .None
     hash
+}
+
+/// Takes whether any session may have joined, left, or reordered the session list.
+pub fn Control.take_sessions_changed(mut c: Control) -> bool {
+    let changed = c.sessions_changed
+    c.sessions_changed = false
+    changed
 }
 
 /// Creates a window with one new shell block, using the focused block's directory when known.
@@ -766,6 +800,7 @@ priv const NO_CALLS: str = "brex cannot make calls for actions"
 priv enum IncomingEvent {
     ViewChanged { session_id: str, revision: u64 },
     SessionDestroyed { session_id: str },
+    SessionsChanged,
     KeymapChanged { hash: str },
     PromptRequested { call_id: str },
     CallRequested { call_id: str },
@@ -804,6 +839,16 @@ priv fn decode_event(msg: str) -> Option<IncomingEvent> fails { Error } {
             return .Some(.SessionDestroyed { session_id })
         }
         return .None
+    }
+
+    if slot.type == "session_created" {
+        if body.session is .None { return .None }
+        return .Some(.SessionsChanged)
+    }
+
+    if slot.type == "session_moved" {
+        if body.session_id is .None { return .None }
+        return .Some(.SessionsChanged)
     }
 
     if slot.type == "session_destroyed" {
@@ -861,7 +906,11 @@ fn Control.remember(mut c: Control, msg: str) -> () needs { std.sys.Net, std.sys
     }
     match event {
         .ViewChanged { session_id, revision } => c.remember_session(session_id, SessionEvent.ViewChanged { revision }),
-        .SessionDestroyed { session_id } => c.remember_session(session_id, SessionEvent.Destroyed),
+        .SessionDestroyed { session_id } => {
+            c.sessions_changed = true
+            c.remember_session(session_id, SessionEvent.Destroyed)
+        }
+        .SessionsChanged => c.sessions_changed = true,
         .KeymapChanged { hash } => c.keymap_changed = .Some(hash),
         .PromptRequested { call_id } => c.refuse(call_id, NO_PROMPTS)?,
         .CallRequested { call_id } => c.refuse(call_id, NO_CALLS)?,
@@ -943,7 +992,7 @@ test "a window is found by label, position, or the beginning of one label" {
 priv fn test_replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
     let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
     errdefer std.sys.Net.close_quiet(move server)
-    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1, session_id: "", events: [], keymap_changed: .None, performs: [] }
+    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1, session_id: "", events: [], keymap_changed: .None, sessions_changed: false, performs: [] }
     errdefer c.close()
     for n in 0..messages.len() {
         std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, messages[n], .None)) catch { e => fail .Io(e) }
@@ -1382,5 +1431,96 @@ test "control events of an unexpected shape are skipped" {
         for n in 0..5u64 {
             assert events[n] == SessionEvent.ViewChanged { revision: n + 1 }
         }
+    }
+}
+
+priv fn shell_layout_value() -> std.json.Value {
+    return std.json.decode<std.json.Value>("{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}") ?? std.json.Value.Null
+}
+
+test "session create, detach, and attach all send their exact requests" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{\"session_id\":\"s2\"}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        assert c.create_session("work", move shell_layout_value())? == "s2"
+        assert sent_at(server, "session.create", "{\"label\":\"work\",\"initial_windows\":[{\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}]}")
+    }
+
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        c.detach("s2")?
+        assert sent_at(server, "session.detach", "{\"session_id\":\"s2\"}")
+    }
+
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{\"sessions\":[{\"session_id\":\"a\",\"label\":\"one\"},{\"session_id\":\"b\",\"label\":\"two\"}]}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let sessions = c.attach_all()?
+        assert sent_at(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        assert sessions.len() == 2u64
+        assert sessions[0].session_id == "a" && sessions[1].session_id == "b"
+    }
+}
+
+test "session list events set the list flag while another session's view change is dropped" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"other\",\"event\":{\"type\":\"session_view_changed\",\"payload\":{\"revision\":2}}}}}",
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = ControlPoll.open(c)?
+        defer poll.close()
+
+        c.pull(mut poll)?
+        let events = c.events()?
+        assert events.is_empty()
+        assert !c.take_sessions_changed()
+    }
+
+    for event in [
+        "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"x\",\"label\":\"ex\"}}}}",
+        "{\"type\":\"event\",\"payload\":{\"type\":\"session_moved\",\"payload\":{\"session_id\":\"x\"}}}",
+        "{\"type\":\"event\",\"payload\":{\"type\":\"session_destroyed\",\"payload\":{\"session_id\":\"x\"}}}",
+    ] {
+        provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+            let (c, server) = test_replies([event.clone()])?
+            defer std.sys.Net.close_quiet(move server)
+            defer c.close()
+            c.watch("s")
+            let poll = ControlPoll.open(c)?
+            defer poll.close()
+
+            c.pull(mut poll)?
+            let events = c.events()?
+            assert events.is_empty()
+            assert c.take_sessions_changed()
+            assert !c.take_sessions_changed()
+        }
+    }
+
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":{\"type\":\"session_destroyed\",\"payload\":{}}}}}",
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = ControlPoll.open(c)?
+        defer poll.close()
+
+        c.pull(mut poll)?
+        let events = c.events()?
+        assert events.len() == 1u64 && events[0] == SessionEvent.Destroyed
+        assert c.take_sessions_changed()
+        assert !c.take_sessions_changed()
     }
 }
