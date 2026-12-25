@@ -5,5 +5,6 @@ Run every Blood command through `mise exec --`: a long-lived shell can keep an o
 
 Write code that reads easily. Group the lines that do one thing, and put a blank
 line between groups: a function longer than a few lines shouldn't be one solid
-block. Start a group with a short comment when the code doesn't show its purpose.
-Split a function that does several jobs, and name bare numbers: `ESC`, not `27`.
+block. Groups don't need a comment each: comment only what the code can't say,
+such as why it does something. Split a function that does several jobs, and name
+bare numbers: `ESC`, not `27`.
