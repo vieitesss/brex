@@ -1071,3 +1071,36 @@ test "a read that finds no line after 4 MB gives up" {
         assert rest is .None
     }
 }
+
+priv fn control_view_event(revision: u64) -> str {
+    "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":{\"type\":\"session_view_changed\",\"payload\":{\"revision\":${revision}}}}}}"
+}
+
+test "control events of an unexpected shape are skipped" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            "{\"type\":\"event\",\"payload\":\"unexpected-string\"}",
+            control_view_event(1),
+            "{\"type\":\"event\",\"payload\":{\"type\":\"custom_notice\",\"payload\":\"unexpected-string\"}}",
+            control_view_event(2),
+            "{\"type\":\"event\",\"payload\":[]}",
+            control_view_event(3),
+            "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":[]}}",
+            control_view_event(4),
+            "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":{\"type\":\"session_view_changed\",\"payload\":{\"revision\":\"five\"}}}}}",
+            control_view_event(5),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = ControlPoll.open(c)?
+        defer poll.close()
+
+        c.pull(mut poll)?
+        let events = c.events()?
+        assert events.len() == 5u64
+        for n in 0..5u64 {
+            assert events[n] == SessionEvent.ViewChanged { revision: n + 1 }
+        }
+    }
+}
