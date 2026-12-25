@@ -69,23 +69,29 @@ priv struct Drag {
 }
 
 @derive(Copy)
+priv enum Press {
+    Idle,
+    Dragging(Drag),
+    Cancelled,
+}
+
+@derive(Copy)
 pub struct Scrollbar {
     hover: bool,
-    drag: Option<Drag>,
-    held: bool, // a press on the bar has not had its release yet
+    press: Press,
 }
 
 pub fn Scrollbar.new() -> Scrollbar {
-    Scrollbar { hover: false, drag: .None, held: false }
+    Scrollbar { hover: false, press: .Idle }
 }
 
 pub fn Scrollbar.dragging(b: Scrollbar) -> bool {
-    b.drag is .Some(_)
+    b.press is .Dragging(_)
 }
 
 /// True from a press on the bar until its release, even after a cancel ended the drag.
 pub fn Scrollbar.captured(b: Scrollbar) -> bool {
-    b.held
+    !(b.press is .Idle)
 }
 
 pub fn Scrollbar.active(b: Scrollbar) -> bool {
@@ -93,18 +99,18 @@ pub fn Scrollbar.active(b: Scrollbar) -> bool {
 }
 
 pub fn Scrollbar.target(b: Scrollbar) -> Option<u64> {
-    match b.drag {
-        .Some(d) => .Some(d.target),
-        .None => .None,
+    match b.press {
+        .Dragging(d) => .Some(d.target),
+        _ => .None,
     }
 }
 
 /// Top of the thumb as drawn. While grabbed it stays under the pointer, even over rows that
 /// are not loaded yet or outside the window.
 pub fn Scrollbar.thumb_top(b: Scrollbar, g: Metrics) -> f32 {
-    match b.drag {
-        .Some(d) => clamp(d.top, g.track_top(), g.track_top() + g.travel()),
-        .None => g.thumb_top(),
+    match b.press {
+        .Dragging(d) => clamp(d.top, g.track_top(), g.track_top() + g.travel()),
+        _ => g.thumb_top(),
     }
 }
 
@@ -113,15 +119,14 @@ pub fn Scrollbar.set_hover(mut b: Scrollbar, over: bool) {
 }
 
 pub fn Scrollbar.release(mut b: Scrollbar) {
-    b.drag = .None
-    b.held = false
+    b.press = .Idle
 }
 
 /// Ends the drag without moving the view, as focus loss or the alternate screen does. The press
 /// stays captured until its release so the pane never sees half of a bar click.
 pub fn Scrollbar.cancel(mut b: Scrollbar) {
-    b.drag = .None
     b.hover = false
+    if b.dragging() { b.press = .Cancelled }
 }
 
 /// Printed output adds rows below the viewport while scrolled back, which shifts the pane's
@@ -129,19 +134,19 @@ pub fn Scrollbar.cancel(mut b: Scrollbar) {
 /// put; at the bottom (offset 0) the view follows new lines instead.
 pub fn Scrollbar.after_output(mut b: Scrollbar, before: u64, after: u64) {
     if before == 0u64 || after <= before { return }
-    let d = match b.drag {
-        .Some(d) => d,
-        .None => return,
+    let d = match b.press {
+        .Dragging(d) => d,
+        _ => return,
     }
     let added = after - before
     let printed = if d.follow { sat_add(d.printed, added) } else { d.printed }
-    b.drag = .Some(Drag { grab_dy: d.grab_dy, top: d.top, target: sat_add(d.target, added), follow: d.follow, printed })
+    b.press = .Dragging(Drag { grab_dy: d.grab_dy, top: d.top, target: sat_add(d.target, added), follow: d.follow, printed })
 }
 
 /// Whether anything the bar draws looks different between two states.
 pub fn Scrollbar.changed(before: Scrollbar, after: Scrollbar, g: Metrics) -> bool {
     before.hover != after.hover
-        || before.held != after.held
+        || before.captured() != after.captured()
         || before.dragging() != after.dragging()
         || !near(before.thumb_top(g), after.thumb_top(g))
 }
@@ -149,13 +154,13 @@ pub fn Scrollbar.changed(before: Scrollbar, after: Scrollbar, g: Metrics) -> boo
 /// Rereads the pointer's place on the track after older rows joined. Once the point it asks
 /// for is loaded, the target stays put until the pointer moves again.
 pub fn Scrollbar.refresh(mut b: Scrollbar, g: Metrics) {
-    let d = match b.drag {
-        .Some(d) => d,
-        .None => return,
+    let d = match b.press {
+        .Dragging(d) => d,
+        _ => return,
     }
     if !d.follow { return }
     let target = offset_after(g, d.top, d.printed)
-    b.drag = .Some(Drag { grab_dy: d.grab_dy, top: d.top, target, follow: target > g.loaded, printed: d.printed })
+    b.press = .Dragging(Drag { grab_dy: d.grab_dy, top: d.top, target, follow: target > g.loaded, printed: d.printed })
 }
 
 pub fn Metrics.scrollable(g: Metrics) -> u64 {
@@ -245,18 +250,16 @@ pub fn Metrics.alpha(active: bool) -> f32 {
 
 pub fn Scrollbar.press(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
     if !g.over(x, y) {
-        b.held = false
-        b.drag = .None
+        b.press = .Idle
         return Reply { consumed: false, move_to: .None }
     }
-    b.held = true
     b.hover = true
     let thumb_top = g.thumb_top()
     let thumb_h = g.thumb_height()
     if g.over_thumb(y) {
         // Grabbing the thumb leaves the view where it is.
         let target: u64 = std.num.min(g.offset, g.scrollable())
-        b.drag = .Some(Drag { grab_dy: y - thumb_top, top: thumb_top, target, follow: false, printed: 0u64 })
+        b.press = .Dragging(Drag { grab_dy: y - thumb_top, top: thumb_top, target, follow: false, printed: 0u64 })
         return Reply { consumed: true, move_to: .None }
     }
 
@@ -265,19 +268,19 @@ pub fn Scrollbar.press(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
     let bottom: f32 = g.track_top() + g.travel()
     let top: f32 = clamp(y - grab_dy, g.track_top(), bottom)
     let d = at_track(g, grab_dy, top)
-    b.drag = .Some(d)
+    b.press = .Dragging(d)
     Reply { consumed: true, move_to: .Some(d.target) }
 }
 
-pub fn Scrollbar.moved(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
-    let d = match b.drag {
-        .Some(d) => d,
-        .None => return Reply { consumed: false, move_to: .None },
+pub fn Scrollbar.moved(mut b: Scrollbar, g: Metrics, y: f32) -> Reply {
+    let d = match b.press {
+        .Dragging(d) => d,
+        _ => return Reply { consumed: false, move_to: .None },
     }
     let bottom: f32 = g.track_top() + g.travel()
     let top: f32 = clamp(y - d.grab_dy, g.track_top(), bottom)
     let next = at_track(g, d.grab_dy, top)
-    b.drag = .Some(next)
+    b.press = .Dragging(next)
     Reply { consumed: true, move_to: .Some(next.target) }
 }
 
@@ -468,12 +471,12 @@ test "dragging follows the pointer outside the window; ends show live or the fir
     let _ = b.press(g, 796.0, top + 2.0)
     assert b.dragging()
 
-    let above = b.moved(g, 796.0, -100.0)
+    let above = b.moved(g, -100.0)
     assert above.consumed && above.move_to == .Some(g.scrollable())
     assert near(b.thumb_top(g), g.track_top())
     assert near(Metrics { offset: g.scrollable(), ..g }.thumb_top(), g.track_top())
 
-    let below = b.moved(g, 796.0, g.window_h + 100.0)
+    let below = b.moved(g, g.window_h + 100.0)
     assert below.consumed && below.move_to == .Some(0u64)
     let bottom = Metrics { offset: 0, ..g }
     assert near(b.thumb_top(g) + bottom.thumb_height(), bottom.track_top() + bottom.track_height())
@@ -484,14 +487,14 @@ test "while grabbed the thumb stays under the pointer over unloaded rows" {
     let g = Metrics { loaded: 100, older: 900, offset: 100, viewport: 24, ..sample() }
     let b = Scrollbar.new()
     let _ = b.press(g, 796.0, g.thumb_top() + 2.0)
-    let _ = b.moved(g, 796.0, -50.0)
+    let _ = b.moved(g, -50.0)
     assert near(b.thumb_top(g), g.track_top())
 
     // Loading changes the estimate, but the grabbed thumb stays with the pointer.
     let loaded_more = Metrics { loaded: 200, older: 500, offset: 100, ..g }
     assert near(b.thumb_top(loaded_more), loaded_more.track_top())
     let middle_y: f32 = g.track_top() + g.travel() / 2.0
-    let _ = b.moved(g, 796.0, middle_y + 2.0)
+    let _ = b.moved(g, middle_y + 2.0)
     let corrected = Metrics { older: 500, loaded: 200, viewport: 24, ..g }
     assert near(b.thumb_top(corrected), middle_y)
 }
@@ -507,7 +510,7 @@ test "a different estimate while grabbed does not move the drag target" {
     let corrected = Metrics { older: 500, loaded: 100, ..g }
     assert b.target() == .Some(want)
     // The view still goes to the same offset; thumb follows when the pointer moves.
-    let moved = b.moved(corrected, 796.0, track_y)
+    let moved = b.moved(corrected, track_y)
     assert moved.move_to is .Some(_)
 }
 
@@ -550,7 +553,7 @@ test "moving the pointer back down stops further loading" {
     let far = b.target() ?? 0u64
     assert needed_rows(far, 40, 100) > 0u64
     let middle = g.track_top() + g.travel()
-    let r = b.moved(g, 796.0, middle)
+    let r = b.moved(g, middle)
     match r.move_to {
         .Some(near_live) => assert needed_rows(near_live, 40, 100) == 0u64
         .None => assert false
