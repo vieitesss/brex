@@ -492,17 +492,28 @@ priv fn open_window(session_label: str) -> ui.Window needs { ui.WindowHost } fai
     win
 }
 
+/// Opens a shell tab when a session that just opened has none, then returns its new view.
+priv fn open_first_tab(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> brex.rex.SessionView
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let windows = view.windows ?? []
+    if !windows.is_empty() { return view.clone() }
+    rex.new_window(session, brex.actions.shell_layout(.None))?
+    return rex.view(session)?
+}
+
 /// Opens the first terminal the view focuses, following it if it moved while opening.
-priv fn first_terminal(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control) -> Option<Terminal>
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+priv fn first_terminal(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> Option<Terminal>
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
+    state.view = open_first_tab(mut rex, state.session, state.view)?
     loop {
         let focused = match brex.layout.focus(state.view) {
             .Some(focused) => focused,
             .None => return .None,
         }
         if !focused.is_terminal() { return .None }
-        match move attempt_open(state.path, state.session, mut win, mut rex, focused.block_id) {
+        match move open(state.path, state.session, focused.block_id, mut rex, mut win) {
             .Opened(terminal) => return .Some(terminal),
             .Retry(seen) => { state.view = seen }
             .Gone => return .None,
@@ -551,7 +562,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         view: view.clone(),
         shown: "",
     }
-    let first = first_terminal(mut state, mut win, mut rex)?
+    let first = first_terminal(mut state, mut win, mut rex, open_rex)?
     let terminal = match first {
         .Some(terminal) => terminal,
         .None => return SessionEnd.Gone,
@@ -2056,11 +2067,91 @@ test "an empty session opens one tab and then its terminal" {
         let win = ui.Window.headless(.Dark)
         defer win.close()
 
-        let first = brex.window.first_terminal(mut state, mut win, mut c)?
+        let first = brex.window.first_terminal(mut state, mut win, mut c, test_open)?
         match first {
-            .Some(terminal) => terminal.close(),
+            .Some(terminal) => {
+                assert terminal.block == "b1"
+                terminal.close()
+            }
             .None => assert false,
         }
+        assert state.view.revision == 2u64
+        expect_sent(server, "session.new_window", "{\"session_id\":\"s\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+        assert c.next_id == 3u64
+    }
+}
+
+test "a refused first tab fails without looping" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([failed(1, "conflict", "too many sessions")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: SessionView { revision: 1u64, session_id: .Some("s"), label: "dev", active_window_id: .None, windows: .None },
+            shown: "",
+        }
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+
+        let code = try {
+            match brex.window.first_terminal(mut state, mut win, mut c, test_open)? {
+                .Some(terminal) => { terminal.close(); "returned" }
+                .None => "gone",
+            }
+        } catch {
+            brex.rex.Error.Refused { code, .. } => code,
+            _ => ?,
+        }
+        assert code == "conflict"
+        expect_sent(server, "session.new_window", "{\"session_id\":\"s\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}")
+        assert c.next_id == 2u64
+    }
+}
+
+test "closing the last tab opens nothing and ends the session" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let empty = SessionView { revision: 2u64, session_id: .Some("s"), label: "dev", active_window_id: .None, windows: .None }
+        let (c, server) = test_replies([
+            ok(1, "{\"revision\":2}"),
+            ok(2, std.json.encode(empty)),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let typed = std.bytes.Bytes.new()
+        let watches = brex.window.Watches { wakes: [] }
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        let live = brex.window.Live { state, terminal: t, watches }
+        defer win.close()
+        defer live.terminal.close()
+
+        let effect = brex.actions.perform(mut c, "s", live.state.view, shortcuts, "client.tab.close", .None)?
+        assert effect is .View
+        let ended = brex.window.apply_effect(mut live, mut win, mut input, shortcuts, mut c, mut typed, effect, 0u64,
+            test_open)?
+        assert ended is .Some(brex.window.SessionEnd.Gone)
+        expect_sent(server, "session.close_window", "{\"session_id\":\"s\",\"undoable\":true}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+        assert c.next_id == 3u64
     }
 }
 
