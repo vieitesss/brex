@@ -188,6 +188,14 @@ priv struct SessionState {
     shown: str,
 }
 
+/// The window, its view, terminal, and watches, followed together by the loop.
+priv struct Live {
+    state: SessionState,
+    win: ui.Window,
+    terminal: Terminal,
+    watches: Watches,
+}
+
 /// Updates the OS window title when the program, tab, or focus changed it.
 priv fn update_title(mut state: SessionState, mut win: ui.Window, terminal: Terminal) needs { ui.WindowHost } {
     let text = match title_text(state.label, state.view, terminal.program_title) {
@@ -287,31 +295,30 @@ priv fn sync_events(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
 /// Follows the view: closes with no blocks, swaps when another terminal takes focus, and keeps
 /// the current terminal for other blocks. Clears watches, closes the old stream, and watches the
 /// new one at each swap. Resets input use when it swaps. Returns false when the window should close.
-priv fn follow_view(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
-    mut terminal: Terminal, mut watches: Watches, mut input: Input,
+priv fn follow_view(mut live: Live, mut rex: brex.rex.Control, mut input: Input,
     open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> bool
     needs { ui.WindowHost, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     loop {
-        match follow(state.view, terminal.block) {
+        match follow(live.state.view, live.terminal.block) {
             .Close => return false,
             .Keep => {
-                update_title(mut state, mut win, terminal)
+                update_title(mut live.state, mut live.win, live.terminal)
                 return true
             }
             .Swap(block) => {
-                match move open(block, mut rex, mut win) {
+                match move open(block, mut rex, mut live.win) {
                     .Opened(new_terminal) => {
-                        watches.clear()
-                        let old = std.mem.replace(mut terminal, move new_terminal)
+                        live.watches.clear()
+                        let old = std.mem.replace(mut live.terminal, move new_terminal)
                         old.close()
-                        terminal.fit.window = .Some(size_in(terminal.pane.metrics, input.window))
-                        watches.replace(win, terminal.stream, rex)
+                        live.terminal.fit.window = .Some(size_in(live.terminal.pane.metrics, input.window))
+                        live.watches.replace(live.win, live.terminal.stream, rex)
                         input.used = false
-                        update_title(mut state, mut win, terminal)
+                        update_title(mut live.state, mut live.win, live.terminal)
                         return true
                     }
-                    .Retry(seen) => { state.view = seen }
+                    .Retry(seen) => { live.state.view = seen }
                     .Gone => return false,
                     .Failed(err) => fail err,
                 }
@@ -321,27 +328,25 @@ priv fn follow_view(mut state: SessionState, mut win: ui.Window, mut rex: brex.r
 }
 
 /// Follows the view with the real Rex opener.
-priv fn follow_current(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
-    mut terminal: Terminal, mut watches: Watches, mut input: Input) -> bool
+priv fn follow_current(mut live: Live, mut rex: brex.rex.Control, mut input: Input) -> bool
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
-    let path = state.path.clone()
-    let session = state.session.clone()
-    return follow_view(mut state, mut win, mut rex, mut terminal, mut watches, mut input,
+    let path = live.state.path.clone()
+    let session = live.state.session.clone()
+    return follow_view(mut live, mut rex, mut input,
         { block, mut open_rex, mut open_win => attempt_open(path, session, mut open_win, mut open_rex, block) })?
 }
 
 /// Pulls control events, rereads the view once when they are newer, and follows it.
-priv fn follow_control(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
-    mut poll: brex.rex.ControlPoll, mut terminal: Terminal, mut watches: Watches, mut input: Input) -> bool
+priv fn follow_control(mut live: Live, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll, mut input: Input) -> bool
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
     rex.pull(mut poll)?
-    state.view = match sync_events(mut rex, state.session, state.view)? {
+    live.state.view = match sync_events(mut rex, live.state.session, live.state.view)? {
         .Some(seen) => seen,
         .None => return false,
     }
-    follow_current(mut state, mut win, mut rex, mut terminal, mut watches, mut input)?
+    follow_current(mut live, mut rex, mut input)?
 }
 
 priv enum Step {
@@ -479,7 +484,6 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error, NoWindow } {
     let win = open_window(session_label)?
-    defer win.close()
 
     let state = SessionState {
         path: path.clone(),
@@ -488,63 +492,84 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         view: view.clone(),
         shown: "",
     }
-    let shortcuts = brex.actions.Shortcuts.load(mut rex)?
-    let terminal = match first_terminal(mut state, mut win, mut rex)? {
-        .Some(terminal) => terminal,
-        .None => return,
+    let shortcuts = try {
+        brex.actions.Shortcuts.load(mut rex)?
+    } catch {
+        e => {
+            win.close()
+            fail e
+        }
     }
-    defer terminal.close()
+    let first = try {
+        first_terminal(mut state, mut win, mut rex)?
+    } catch {
+        e => {
+            win.close()
+            fail e
+        }
+    }
+    let terminal = match first {
+        .Some(terminal) => terminal,
+        .None => {
+            win.close()
+            return
+        }
+    }
 
-    let (window, scene_size) = size_window(mut win, terminal)
+    let live = Live { state, win, terminal, watches: Watches { wakes: [] } }
+    defer live.win.close()
+    defer live.terminal.close()
+
+    let (window, scene_size) = size_window(mut live.win, live.terminal)
     let scene = ui.Scene.open<Nothing>(512, scene_size.0, scene_size.1)
     defer scene.close()
     scene.prefer(.Instant)
 
-    // Declared after the terminal, so its defer closes the wakes before the stream.
-    let watches = Watches { wakes: [] }
-    defer watches.clear()
-    watches.replace(win, terminal.stream, rex)
+    // Registered after the terminal, so its defer closes the wakes before the stream.
+    defer live.watches.clear()
+    live.watches.replace(live.win, live.terminal.stream, rex)
 
     let poll = brex.rex.ControlPoll.open(rex)?
     defer poll.close()
 
     let input = Input.new(window)
-    update_title(mut state, mut win, terminal)
-    win.set_visible(true)
+    update_title(mut live.state, mut live.win, live.terminal)
+    live.win.set_visible(true)
     let drawn_at: u64 = 0
     loop {
         // 1. Follow the session's view before doing anything with the terminal.
-        if !follow_control(mut state, mut win, mut rex, mut poll, mut terminal, mut watches, mut input)? { return }
+        if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
 
         // 2. What the program printed. Stop to draw now and then, even if it never stops printing.
-        let output = read_output(mut win, mut rex, mut terminal, mut state, mut watches, input.window)?
+        let output = read_output(mut live.win, mut rex, mut live.terminal, mut live.state, mut live.watches, input.window)?
         if output.ended {
-            terminal.ended = true
-            watches.control(win, rex)
-            state.view = match read_view(mut rex, state.session)? {
+            live.terminal.ended = true
+            live.watches.control(live.win, rex)
+            live.state.view = match read_view(mut rex, live.state.session)? {
                 .Some(seen) => seen,
                 .None => return,
             }
         }
         if output.ended || brex.rex.Control.pending(rex) {
-            if !follow_control(mut state, mut win, mut rex, mut poll, mut terminal, mut watches, mut input)? { return }
+            if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
         }
 
         // 3. Draw it.
         let now = std.sys.Clock.now()
-        let changed = terminal.pane.dirty || terminal.pane.has_pending_snapshot() || win.has_pending_submit()
+        let changed = live.terminal.pane.dirty || live.terminal.pane.has_pending_snapshot() || live.win.has_pending_submit()
         if changed && now - drawn_at >= FRAME_NS {
-            terminal = draw(mut win, mut scene, move terminal, input.window)
+            let next_terminal = draw(mut live.win, mut scene, move live.terminal, input.window)
+            live.terminal = move next_terminal
             drawn_at = now
             changed = false
         }
 
         // 4. Wait for keys, the mouse, more output, or the cursor's next blink.
-        let wait = show_wait(terminal, input.window, output.drained, changed, now)
-        if !terminal.ended && terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
-        input.poll(win, wait)
+        let wait = show_wait(live.terminal, input.window, output.drained, changed, now)
+        if !live.terminal.ended && live.terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
+        input.poll(live.win, wait)
         let typed = std.bytes.Bytes.new()
-        let driven = drive_events(mut input, mut shortcuts, mut win, mut scene, mut terminal, mut watches, mut rex, mut state, mut typed, std.sys.Clock.now(),
+        let driven = drive_events(mut live, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(),
             { block, mut open_rex, mut open_win =>
                 attempt_open(path, session, mut open_win, mut open_rex, block)
             })?
@@ -554,20 +579,20 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         }
 
         // 5. Follow any view change that arrived with the input before keys reach the terminal.
-        if !follow_control(mut state, mut win, mut rex, mut poll, mut terminal, mut watches, mut input)? { return }
-        if terminal.ended { continue }
+        if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
+        if live.terminal.ended { continue }
 
         // 6. Make the terminal fit the window, before the keys reach it.
-        match load_fit_and_type(mut terminal, mut rex, mut input, mut typed, std.sys.Clock.now())? {
+        match load_fit_and_type(mut live.terminal, mut rex, mut input, mut typed, std.sys.Clock.now())? {
             .Done => {}
             .Close => return,
             .Refresh(seen) => {
-                let before = terminal.block.clone()
-                state.view = seen
-                if !follow_current(mut state, mut win, mut rex, mut terminal, mut watches, mut input)? { return }
-                if terminal.block == before {
-                    let g = bar_metrics(terminal, input.window)
-                    bar_cancel(mut terminal, g)
+                let before = live.terminal.block.clone()
+                live.state.view = seen
+                if !follow_current(mut live, mut rex, mut input)? { return }
+                if live.terminal.block == before {
+                    let g = bar_metrics(live.terminal, input.window)
+                    bar_cancel(mut live.terminal, g)
                 }
             }
         }
@@ -1020,14 +1045,11 @@ fn Input.feed_pane(mut i: Input, win: ui.Window, mut t: Terminal, event: ui.engi
 /// Keys before a shortcut fit, own, and write to the terminal that had the focus; keys after
 /// reach the new one.
 fn drive_events(
+    mut live: Live,
     mut input: Input,
     mut shortcuts: brex.actions.Shortcuts,
-    mut win: ui.Window,
     mut scene: ui.Scene<Nothing>,
-    mut terminal: Terminal,
-    mut watches: Watches,
     mut rex: brex.rex.Control,
-    mut state: SessionState,
     mut typed: std.bytes.Bytes,
     now: u64,
     open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
@@ -1035,32 +1057,33 @@ fn drive_events(
     needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     loop {
-        match input.take(mut shortcuts, mut win, mut scene, mut terminal, mut typed, now) {
+        match input.take(mut shortcuts, mut live.win, mut scene, mut live.terminal, mut typed, now) {
             .Closed => return Driven.Closed,
             .Done => return Driven.Done,
             .Action { action, args } => {
-                match load_fit_and_type(mut terminal, mut rex, mut input, mut typed, now)? {
+                match load_fit_and_type(mut live.terminal, mut rex, mut input, mut typed, now)? {
                     .Done => {}
                     .Close => return Driven.Closed,
                     .Refresh(seen) => {
-                        state.view = seen
-                        if !follow_view(mut state, mut win, mut rex, mut terminal, mut watches, mut input, open)? {
+                        live.state.view = seen
+                        if !follow_view(mut live, mut rex, mut input, open)? {
                             return Driven.Closed
                         }
                     }
                 }
-                match brex.actions.perform(mut rex, state.session, state.view, action, args)? {
+
+                match brex.actions.perform(mut rex, live.state.session, live.state.view, action, args)? {
                     .None => {}
                     .Key(event) => {
                         let actions: Vec<ui.terminal.PaneAction> = []
-                        input.feed_pane(win, mut terminal, event, now, mut actions, mut typed)
+                        input.feed_pane(live.win, mut live.terminal, event, now, mut actions, mut typed)
                     }
                     .View => {
-                        match read_view(mut rex, state.session)? {
+                        match read_view(mut rex, live.state.session)? {
                             .None => return Driven.Closed,
                             .Some(seen) => {
-                                state.view = seen
-                                if !follow_view(mut state, mut win, mut rex, mut terminal, mut watches, mut input, open)? {
+                                live.state.view = seen
+                                if !follow_view(mut live, mut rex, mut input, open)? {
                                     return Driven.Closed
                                 }
                             }
@@ -2058,9 +2081,6 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
         let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
-        let t = test_terminal(move pane, move scroll)?
-        defer t.close()
-        t.block = "b1"
 
         let state = brex.window.SessionState {
             path: "/work",
@@ -2083,11 +2103,15 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
         defer c.close()
 
         let win = ui.Window.headless(.Dark)
-        defer win.close()
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let watches = brex.window.Watches { wakes: [] }
-        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        let live = brex.window.Live { state, win, terminal: t, watches }
+        defer live.win.close()
+        defer live.terminal.close()
+        let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
             { block, mut _open_rex, mut _open_win =>
                 match optional_test_terminal(block) {
                     .Some(next) => return brex.window.Attempt.Opened(move next),
@@ -2095,9 +2119,9 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
                 }
             })?
         assert driven is .Done
-        assert t.block == "b2"
+        assert live.terminal.block == "b2"
 
-        let step = brex.window.load_fit_and_type(mut t, mut c, mut input, mut typed, 0u64)?
+        let step = brex.window.load_fit_and_type(mut live.terminal, mut c, mut input, mut typed, 0u64)?
         assert step is .Done
         expect_sent(server, "session.own_block", "{\"session_id\":\"s\",\"block_ids\":[\"b1\"],\"mode\":\"take\"}")
         expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":8,\"cell_width_px\":8,\"cell_height_px\":18}}")
@@ -2133,8 +2157,6 @@ test "a shortcut alone does not take the terminal over" {
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
         let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
-        let t = test_terminal(move pane, move scroll)?
-        defer t.close()
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
@@ -2150,11 +2172,14 @@ test "a shortcut alone does not take the terminal over" {
         defer c.close()
 
         let win = ui.Window.headless(.Dark)
-        defer win.close()
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let watches = brex.window.Watches { wakes: [] }
-        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let t = test_terminal(move pane, move scroll)?
+        let live = brex.window.Live { state, win, terminal: t, watches }
+        defer live.win.close()
+        defer live.terminal.close()
+        let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
             { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
         assert driven is .Done
         assert !input.used
@@ -2186,9 +2211,6 @@ test "a refused write before a shortcut rereads the view and carries on" {
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
         let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
-        let t = test_terminal(move pane, move scroll)?
-        defer t.close()
-        t.block = "b1"
 
         let state = brex.window.SessionState {
             path: "/work",
@@ -2207,11 +2229,15 @@ test "a refused write before a shortcut rereads the view and carries on" {
         defer c.close()
 
         let win = ui.Window.headless(.Dark)
-        defer win.close()
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let watches = brex.window.Watches { wakes: [] }
-        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        let live = brex.window.Live { state, win, terminal: t, watches }
+        defer live.win.close()
+        defer live.terminal.close()
+        let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
             { block, mut _open_rex, mut _open_win =>
                 match optional_test_terminal(block) {
                     .Some(next) => return brex.window.Attempt.Opened(move next),
@@ -2219,7 +2245,7 @@ test "a refused write before a shortcut rereads the view and carries on" {
                 }
             })?
         assert driven is .Done
-        assert t.block == "b2"
+        assert live.terminal.block == "b2"
         assert typed.is_empty()
         expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
         expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
@@ -2253,9 +2279,6 @@ test "a session lost while flushing keys closes the window without an error" {
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
         let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
-        let t = test_terminal(move pane, move scroll)?
-        defer t.close()
-        t.block = "b1"
 
         let state = brex.window.SessionState {
             path: "/work",
@@ -2269,11 +2292,15 @@ test "a session lost while flushing keys closes the window without an error" {
         defer c.close()
 
         let win = ui.Window.headless(.Dark)
-        defer win.close()
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let watches = brex.window.Watches { wakes: [] }
-        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        let live = brex.window.Live { state, win, terminal: t, watches }
+        defer live.win.close()
+        defer live.terminal.close()
+        let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
             { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
         assert driven is .Closed
         expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
@@ -2284,11 +2311,9 @@ test "a session lost while flushing keys closes the window without an error" {
 test "a swap moves the window watches to the new stream" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let win = ui.Window.open(300.0, 160.0, "watches", .Dark, .Headless { scale: .Scale1x })
-        defer win.close()
         assert win.is_open()
 
         let watches = brex.window.Watches { wakes: [] }
-        defer watches.clear()
 
         let (extra, extra_peer) = std.sys.Unix.pair()?
         defer std.sys.Net.close_quiet(move extra)
@@ -2319,9 +2344,6 @@ test "a swap moves the window watches to the new stream" {
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
         let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
-        let t = test_terminal(move pane, move scroll)?
-        defer t.close()
-        t.block = "b1"
 
         let state = brex.window.SessionState {
             path: "/work",
@@ -2339,7 +2361,13 @@ test "a swap moves the window watches to the new stream" {
 
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
-        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        let live = brex.window.Live { state, win, terminal: t, watches }
+        defer live.win.close()
+        defer live.terminal.close()
+        defer live.watches.clear()
+        let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
             { block, mut _open_rex, mut _open_win =>
                 match optional_test_terminal(block) {
                     .Some(next) => return brex.window.Attempt.Opened(move next),
@@ -2347,8 +2375,8 @@ test "a swap moves the window watches to the new stream" {
                 }
             })?
         assert driven is .Done
-        assert t.block == "b2"
-        assert watches.wakes.len() == 2u64
+        assert live.terminal.block == "b2"
+        assert live.watches.wakes.len() == 2u64
     }
 }
 
