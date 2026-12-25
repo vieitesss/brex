@@ -15,6 +15,27 @@ priv const HOST_FIXED: f32 = 16.0 // host event coordinates are in sixteenths of
 /// The window couldn't open: there is no Wayland or X11 display, or no Vulkan driver.
 @derive(std.Show, Copy) pub struct NoWindow {}
 
+/// Watches the file descriptors the window waits on, closing old wakes before replacing them.
+priv struct Watches {
+    wakes: Vec<ui.FdWake>,
+}
+
+fn Watches.replace(mut w: Watches, win: ui.Window, stream: brex.rex.Stream, rex: brex.rex.Control) needs { ui.WindowHost } {
+    w.clear()
+    for fd in stream.descriptors(rex) {
+        if win.watch_fd(fd) is .Some(wake) { w.wakes.push(move wake) }
+    }
+}
+
+fn Watches.clear(mut w: Watches) needs { ui.WindowHost } {
+    let old = std.mem.replace(mut w.wakes, [])
+    for wake in move old { wake.close() }
+}
+
+fn Watches.rearm(w: Watches) needs { ui.WindowHost } {
+    for wake in w.wakes { let _ = wake.rearm() }
+}
+
 /// Opens a window titled `title` and returns once it closes, or the terminal's program exits.
 ///
 /// The terminal gets the window's size unless another client owns it. Then it keeps that client's
@@ -54,9 +75,9 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
     scroll.scale = opened_scale(pane, scroll.history)
     let bar = brex.scrollbar.Scrollbar.new()
 
-    let wakes: Vec<ui.FdWake> = []
-    defer { for wake in move wakes { wake.close() } }
-    for fd in stream.descriptors(rex) { if win.watch_fd(fd) is .Some(wake) { wakes.push(move wake) } }
+    let watches = Watches { wakes: [] }
+    defer watches.clear()
+    watches.replace(win, stream, rex)
 
     win.set_visible(true)
     let input = Input.new(window)
@@ -84,7 +105,7 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
             let g = bar_metrics(pane, scroll, input.window)
             bar_cancel(mut pane, mut bar, g)
         }
-        if drained { for wake in wakes { let _ = wake.rearm() } }
+        if drained { watches.rearm() }
 
         // 2. Draw it.
         let now = std.sys.Clock.now()
