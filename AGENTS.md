@@ -2,3 +2,8 @@ This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 After edits run `mise exec -- blood check`, `mise exec -- blood lint brex` and `mise exec -- blood test`; lint must report 0 findings.
 Run every Blood command through `mise exec --`: a long-lived shell can keep an older version on `PATH`.
+
+Write code that reads easily. Group the lines that do one thing, and put a blank
+line between groups: a function longer than a few lines shouldn't be one solid
+block. Start a group with a short comment when the code doesn't show its purpose.
+Split a function that does several jobs, and name bare numbers: `ESC`, not `27`.
