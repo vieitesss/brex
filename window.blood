@@ -2859,6 +2859,10 @@ priv fn scroll_event(a: i32, b: i32) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a, b, t_ns: 0u64 }
 }
 
+priv fn precise_scroll_event(a: i32, b: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: ui.engine.WHEEL_PRECISE, a, b, t_ns: 0u64 }
+}
+
 priv fn resize_event(width: f32, height: f32) -> ui.engine.HostEvent {
     let fixed: f32 = 16.0
     ui.engine.HostEvent {
@@ -2878,6 +2882,32 @@ priv fn tabs_view(revision: u64, active: str, ids: [str]) -> SessionView {
         windows.push(Window {
             window_id: id.clone(),
             label: "tab ${n + 1u64}",
+            focused_block_id: .Some(block_id.clone()),
+            layers: .Some([Layer {
+                layer_id: .Some("l1"),
+                kind: "tiled",
+                state: "normal",
+                blocks: .Some([Block { block_id: .Some(block_id), creator_name: brex.layout.TERMINAL }]),
+            }]),
+        })
+    }
+    SessionView {
+        revision,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: .Some(active.clone()),
+        windows: .Some(move windows),
+    }
+}
+
+priv fn tabs_view_labels(revision: u64, active: str, ids: [str], labels: [str]) -> SessionView {
+    let windows: Vec<Window> = []
+    for n in 0u64..ids.len() {
+        let id = ids[n]
+        let block_id = "b${n + 1u64}"
+        windows.push(Window {
+            window_id: id.clone(),
+            label: labels[n].clone(),
             focused_block_id: .Some(block_id.clone()),
             layers: .Some([Layer {
                 layer_id: .Some("l1"),
@@ -3486,5 +3516,165 @@ test "clicking a missing tab refreshes the view and continues without errors" {
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":6,\"cell_width_px\":8,\"cell_height_px\":18}}")
         expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+    }
+}
+
+test "following the view keeps the scrolled tab strip until the active tab changes" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let labels: [str; 6] = ["tab 1", "tab 2", "tab 3", "tab 4", "tab 5", "tab 6"]
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        t.tabs = brex.layout.tabs(tabs_view_labels(1u64, "w1", ids, labels))
+        t.tabs_bar = brex.tabbar.State.new()
+        assert brex.tabbar.State.scroll(mut t.tabs_bar, t.tabs, 300.0, 2i64)
+        assert t.tabs_bar.first == 2u64
+
+        let win = ui.Window.headless(.Dark)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: tabs_view_labels(1u64, "w1", ids, labels),
+            shown: "",
+        }
+        let live = brex.window.Live { state, win, terminal: t, watches: brex.window.Watches { wakes: [] } }
+        defer live.win.close()
+        defer live.terminal.close()
+
+        assert brex.window.follow_view(mut live, mut c, mut input, test_open)?
+        assert live.terminal.tabs_bar.first == 2u64
+        assert brex.window.follow_view(mut live, mut c, mut input, test_open)?
+        assert live.terminal.tabs_bar.first == 2u64
+
+        let relabeled: [str; 6] = ["renamed", "tab 2", "tab 3", "tab 4", "tab 5", "tab 6"]
+        live.state.view = tabs_view_labels(2u64, "w1", ids, relabeled)
+        assert brex.window.follow_view(mut live, mut c, mut input, test_open)?
+        assert live.terminal.tabs_bar.first == 2u64
+
+        live.state.view = tabs_view_labels(3u64, "w6", ids, labels)
+        assert brex.window.follow_view(mut live, mut c, mut input, test_open)?
+        assert live.terminal.tabs_bar.first == 3u64
+    }
+}
+
+test "precise wheel scrolling accumulates per tab width and drops the remainder on reverse" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        t.tabs = brex.layout.tabs(tabs_view(1u64, "w1", ids))
+        let y = brex.tabbar.HEIGHT / 2.0
+        t.tabs_bar = brex.tabbar.State { first: 2u64, pointer: .Some((150.0, y)) }
+
+        let _ = take_pointer(mut t, (300.0, 160.0), [precise_scroll_event(-800, 0)])
+        assert t.tabs_bar.first == 2u64
+        let _ = take_pointer(mut t, (300.0, 160.0), [precise_scroll_event(640, 0)])
+        assert t.tabs_bar.first == 2u64
+        let _ = take_pointer(mut t, (300.0, 160.0), [precise_scroll_event(640, 0)])
+        assert t.tabs_bar.first == 1u64
+        let _ = take_pointer(mut t, (300.0, 160.0), [precise_scroll_event(-576, 0)])
+        assert t.tabs_bar.first == 1u64
+        let _ = take_pointer(mut t, (300.0, 160.0), [precise_scroll_event(-576, 0)])
+        assert t.tabs_bar.first == 2u64
+        let _ = take_pointer(mut t, (300.0, 160.0), [scroll_event(0, -640)])
+        assert t.tabs_bar.first == 3u64
+    }
+}
+
+test "swapping terminals keeps the tab bar scroll and pointer highlight" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let labels: [str; 6] = ["tab 1", "tab 2", "tab 3", "tab 4", "tab 5", "tab 6"]
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let windows: Vec<Window> = []
+        for n in 0u64..6u64 {
+            let id = ids[n]
+            let label = labels[n]
+            if n == 0u64 {
+                windows.push(Window {
+                    window_id: id.clone(),
+                    label: label.clone(),
+                    focused_block_id: .Some("b2"),
+                    layers: .Some([Layer {
+                        layer_id: .Some("l1"),
+                        kind: "tiled",
+                        state: "normal",
+                        blocks: .Some([
+                            Block { block_id: .Some("b1"), creator_name: brex.layout.TERMINAL },
+                            Block { block_id: .Some("b2"), creator_name: brex.layout.TERMINAL },
+                        ]),
+                    }]),
+                })
+            } else {
+                let block_id = "b${n + 2u64}"
+                windows.push(Window {
+                    window_id: id.clone(),
+                    label: label.clone(),
+                    focused_block_id: .Some(block_id.clone()),
+                    layers: .Some([Layer {
+                        layer_id: .Some("l1"),
+                        kind: "tiled",
+                        state: "normal",
+                        blocks: .Some([Block { block_id: .Some(block_id), creator_name: brex.layout.TERMINAL }]),
+                    }]),
+                })
+            }
+        }
+        let swapped = SessionView {
+            revision: 2u64,
+            session_id: .Some("s"),
+            label: "dev",
+            active_window_id: .Some("w1"),
+            windows: .Some(move windows),
+        }
+
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        t.tabs = brex.layout.tabs(tabs_view_labels(1u64, "w1", ids, labels))
+        let x: f32 = 150.0
+        let y: f32 = brex.tabbar.HEIGHT / 2.0
+        t.tabs_bar = brex.tabbar.State { first: 2u64, pointer: .Some((x, y)) }
+
+        let win = ui.Window.headless(.Dark)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState { path: "/work", session: "s", label: "dev", view: swapped, shown: "" }
+        let live = brex.window.Live { state, win, terminal: t, watches: brex.window.Watches { wakes: [] } }
+        defer live.win.close()
+        defer live.terminal.close()
+
+        assert brex.window.follow_view(mut live, mut c, mut input, test_open)?
+        assert live.terminal.block == "b2"
+        assert live.terminal.tabs.len() == 6u64
+        assert live.terminal.tabs_bar.first == 2u64
+        match live.terminal.tabs_bar.pointer {
+            .Some((px, py)) => {
+                assert px == x
+                assert py == y
+            }
+            .None => assert false,
+        }
+        let target = brex.tabbar.State.hover(live.terminal.tabs_bar, live.terminal.tabs, 300.0)
+        match target {
+            .Tab { index } => assert index == 4u64,
+            _ => assert false,
+        }
     }
 }
