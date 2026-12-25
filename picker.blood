@@ -1,0 +1,817 @@
+/// The session picker: the text being typed, the rows below it, and how they draw.
+/// The window runs the loop and opens sessions; this module only holds state and drawing.
+namespace brex.picker
+
+pub const PAD: f32 = 12.0
+pub const ROW_HEIGHT: f32 = 28.0
+pub const INPUT_HEIGHT: f32 = 34.0
+pub const MESSAGE_HEIGHT: f32 = 24.0
+pub const EMPTY_HINT: str = "Type a name to create a session."
+
+priv const ROW_PAD_X: f32 = 8.0
+priv const BAR_TINT: f32 = 0.06
+priv const INPUT_TINT: f32 = 0.08
+priv const ACTIVE_TINT: f32 = 0.16
+priv const QUIET_MIX: f32 = 0.55
+priv const CREATE_PREFIX: str = "Create “"
+priv const CREATE_SUFFIX: str = "”"
+
+/// One row of the picker: a session, or the offer to create the typed name.
+@derive(Eq)
+pub enum Row {
+    Session { session_id: str, label: str },
+    Create { name: str },
+}
+
+/// Which row is highlighted.
+@derive(Eq)
+pub enum Chosen {
+    Session { session_id: str },
+    Create,
+}
+
+/// What the picker knows: the typed text, Rex's sessions in order, the highlight, scroll, and
+/// the last refusal message.
+pub struct State {
+    pub text: str,
+    sessions: Vec<brex.rex.Session>,
+    pub chosen: Option<Chosen>,
+    pub first: u64,
+    pub carry: f32 = 0.0,
+    pub message: str = "",
+}
+
+pub fn State.new() -> State {
+    State { text: "", sessions: [], chosen: .None, first: 0u64, carry: 0.0, message: "" }
+}
+
+/// The visible rows for the current text: matches in Rex's order, then the create row.
+pub fn rows(s: State) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for ix in 0..s.sessions.len() {
+        let session = s.sessions[ix]
+        if contains_ignore_case(session.label, s.text) {
+            out.push(Row.Session { session_id: session.session_id.clone(), label: session.label.clone() })
+        }
+    }
+    if !s.text.is_empty() && !has_exact(s.sessions, s.text) {
+        out.push(Row.Create { name: s.text.clone() })
+    }
+    out
+}
+
+/// Replaces Rex's sessions, keeping the highlight when its row still exists.
+pub fn State.set_sessions(mut s: State, move sessions: Vec<brex.rex.Session>) -> bool {
+    if same_sessions(s.sessions, sessions) { return false }
+    s.sessions = move sessions
+    let visible = rows(s)
+    if chosen_index(visible, s.chosen) is .None {
+        s.chosen = default_chosen(s)
+    }
+    true
+}
+
+/// Replaces the typed text and chooses the exact session, or the first matched.
+pub fn State.set_text(mut s: State, text: str) -> bool {
+    if s.text == text { return false }
+    s.text = text.clone()
+    s.chosen = default_chosen(s)
+    s.carry = 0.0
+    true
+}
+
+/// Appends typed text and chooses the exact session, or the first matched.
+pub fn State.insert(mut s: State, text: str) -> bool {
+    if text.is_empty() { return false }
+    s.text.push(text)
+    s.chosen = default_chosen(s)
+    s.carry = 0.0
+    true
+}
+
+/// Deletes the last whole character. Empty text stays empty.
+pub fn State.backspace(mut s: State) -> bool {
+    if s.text.is_empty() { return false }
+    let cut = std.text.floor_char_boundary(s.text, s.text.len() - 1u64)
+    s.text = s.text[0..cut].clone()
+    s.chosen = default_chosen(s)
+    s.carry = 0.0
+    true
+}
+
+/// Moves the highlight by `delta` rows, stopping at both ends.
+pub fn State.move_by(mut s: State, delta: i64) -> bool {
+    let visible = rows(s)
+    if visible.is_empty() { return false }
+    let at = match chosen_index(visible, s.chosen) {
+        .Some(ix) => ix,
+        .None => 0u64,
+    }
+    let len = visible.len().to_i64()
+    let want = at.to_i64() + delta
+    if want < 0i64 { want = 0i64 }
+    if want >= len { want = len - 1i64 }
+    let next = want.to_u64()
+    if chosen_index(visible, s.chosen) is .Some(at) {
+        if at == next { return false }
+    }
+    s.chosen = .Some(chosen_for(visible[next]))
+    true
+}
+
+/// Highlights the session with `session_id`, if it has a visible row.
+pub fn State.select_session(mut s: State, session_id: str) -> bool {
+    let visible = rows(s)
+    for ix in 0..visible.len() {
+        match visible[ix] {
+            .Session { session_id: id, .. } => {
+                if id == session_id {
+                    let already = match s.chosen {
+                        .Some(Chosen.Session { session_id: current }) => current == session_id,
+                        _ => false,
+                    }
+                    if already { return false }
+                    s.chosen = .Some(Chosen.Session { session_id: session_id.clone() })
+                    return true
+                }
+            }
+            .Create { .. } => {}
+        }
+    }
+    false
+}
+
+/// The highlighted row, with the current session labels and typed name.
+pub fn State.selected(s: State) -> Option<Row> {
+    let visible = rows(s)
+    match chosen_index(visible, s.chosen) {
+        .Some(ix) => .Some(clone_row(visible[ix])),
+        .None => .None,
+    }
+}
+
+/// How many rows fit in the list area of a window `window_h` points tall.
+pub fn capacity(window_h: f32) -> u64 {
+    let list_h = window_h - PAD * 2.0 - INPUT_HEIGHT - MESSAGE_HEIGHT
+    if list_h < ROW_HEIGHT { return 0u64 }
+    (list_h / ROW_HEIGHT).to_u64()
+}
+
+/// Keeps the highlighted row in view and clamps the scroll position.
+pub fn State.reveal(mut s: State, window_h: f32) -> bool {
+    let before = s.first
+    let visible = rows(s)
+    let cap = capacity(window_h)
+    if cap == 0u64 {
+        s.first = 0u64
+        return s.first != before
+    }
+    let max_first = if visible.len() > cap { visible.len() - cap } else { 0u64 }
+    let first = std.num.min(s.first, max_first)
+    if chosen_index(visible, s.chosen) is .Some(ix) {
+        if ix < first { first = ix }
+        if ix >= first + cap { first = ix - cap + 1u64 }
+    }
+    s.first = std.num.min(first, max_first)
+    s.first != before
+}
+
+/// Scrolls the list by `delta` rows without moving the highlight.
+pub fn State.scroll(mut s: State, window_h: f32, delta: i64) -> bool {
+    if delta == 0i64 { return false }
+    let before = s.first
+    let visible = rows(s)
+    let cap = capacity(window_h)
+    let max_first = if visible.len() > cap { visible.len() - cap } else { 0u64 }
+    let at = std.num.min(s.first, max_first)
+    if delta > 0i64 {
+        let step = delta.to_u64()
+        s.first = if step >= max_first - at { max_first } else { at + step }
+    } else {
+        let step = (0i64 - delta).to_u64()
+        s.first = if step >= at { 0u64 } else { at - step }
+    }
+    s.first != before
+}
+
+/// Accumulates a precise wheel delta in points, moving whole rows and keeping the remainder.
+pub fn State.track(mut s: State, window_h: f32, delta_pt: f32) -> bool {
+    if delta_pt == 0.0 { return false }
+    if s.carry != 0.0 && (s.carry > 0.0) != (delta_pt > 0.0) { s.carry = 0.0 }
+    s.carry += delta_pt
+    let steps = if s.carry >= ROW_HEIGHT {
+        (s.carry / ROW_HEIGHT).to_i64()
+    } else if s.carry <= 0.0 - ROW_HEIGHT {
+        0i64 - ((0.0 - s.carry) / ROW_HEIGHT).to_i64()
+    } else {
+        0i64
+    }
+    if steps == 0i64 { return false }
+    s.carry -= steps.to_f32() * ROW_HEIGHT
+    State.scroll(mut s, window_h, steps)
+}
+
+/// The row under a window-local point, using the same geometry as drawing.
+pub fn State.hit(s: State, x: f32, y: f32, window_w: f32, window_h: f32) -> Option<Row> {
+    let visible = rows(s)
+    let cap = capacity(window_h)
+    if cap == 0u64 || visible.is_empty() { return .None }
+    if x < PAD || x >= window_w - PAD { return .None }
+    let top = PAD + INPUT_HEIGHT
+    if y < top { return .None }
+    let offset = y - top
+    if offset < 0.0 { return .None }
+    let row_at = (offset / ROW_HEIGHT).to_u64()
+    if row_at >= cap { return .None }
+    let index = s.first + row_at
+    if index >= visible.len() { return .None }
+    .Some(clone_row(visible[index]))
+}
+
+/// Highlights the clicked row and returns it.
+pub fn State.click(mut s: State, x: f32, y: f32, window_w: f32, window_h: f32) -> Option<Row> {
+    let row = match State.hit(s, x, y, window_w, window_h) {
+        .Some(row) => row,
+        .None => return .None,
+    }
+    s.chosen = .Some(chosen_for(row))
+    .Some(row)
+}
+
+/// Whether the empty-state hint belongs below the text line.
+pub fn State.needs_hint(s: State) -> bool {
+    s.sessions.is_empty() && s.text.is_empty()
+}
+
+/// Replaces the one-line refusal message, flattening line breaks to spaces.
+pub fn State.set_message(mut s: State, text: str) -> bool {
+    let line = one_line(text)
+    if s.message == line { return false }
+    s.message = line
+    true
+}
+
+/// Clears the refusal message; returns whether there was one.
+pub fn State.clear_message(mut s: State) -> bool {
+    if s.message.is_empty() { return false }
+    s.message = ""
+    true
+}
+
+/// The text of the create row for `name`.
+pub fn create_label(name: str) -> str { "${CREATE_PREFIX}${name}${CREATE_SUFFIX}" }
+
+/// Draws the text line, the visible rows or hint, and the refusal message.
+pub fn draw<Msg>(state: State, window_w: f32, window_h: f32, font_size: f32,
+    fg: ui.Color, bg: ui.Color, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(font_size, ui.FACE_MONO)
+    let bar_bg = ui.Color.over_srgb(bg, fg, BAR_TINT)
+    let input_bg = ui.Color.over_srgb(bg, fg, INPUT_TINT)
+    let active_bg = ui.Color.over_srgb(bar_bg, fg, ACTIVE_TINT)
+    let quiet_fg = ui.Color.over_srgb(bg, fg, QUIET_MIX)
+
+    let root_style = v.style(ui.Style.plain().with_bg(bg))
+    let input_style = v.style(ui.Style.plain().with_bg(input_bg))
+    let list_style = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+    let row_base = ui.Style.plain().with_pad_xy(ROW_PAD_X, 0.0)
+    let row_style = v.style(ui.Style { clip_children: true, ..row_base })
+    let chosen_style = v.style(ui.Style { clip_children: true, ..row_base.with_bg(active_bg) })
+    let line_style = v.style(ui.Style {
+        clip_children: true,
+        ..ui.Style.plain().with_pad_xy(ROW_PAD_X, 0.0)
+    })
+    let input_text = v.style(ui.Style.plain().with_color(fg).with_font(font))
+    let quiet_text = v.style(ui.Style.plain().with_color(quiet_fg).with_font(font))
+    let chosen_text = v.style(ui.Style.plain().with_color(fg).with_font(font))
+
+    let visible = rows(state)
+    let cap = capacity(window_h)
+    let inner = std.num.max(0.0, window_w - (PAD + ROW_PAD_X) * 2.0)
+
+    v.col("brex_picker", ui.Box {
+        style: root_style,
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Fill,
+        pad: ui.Insets.all(PAD),
+    }, { mut v =>
+        v.row("brex_picker_input", ui.Box {
+            style: input_style,
+            w: ui.Sizing.Fill,
+            h: ui.Sizing.Fixed { pt: INPUT_HEIGHT },
+            align: ui.Align.Center,
+            pad: ui.Insets.xy(ROW_PAD_X, 0.0),
+        }, { mut v =>
+            let text = fit_label(mut v, state.text, inner, font)
+            v.text("brex_picker_text", text, input_text)
+        })
+
+        v.col("brex_picker_list", ui.Box {
+            style: list_style,
+            w: ui.Sizing.Fill,
+            h: ui.Sizing.Fill,
+        }, { mut v =>
+            if State.needs_hint(state) {
+                v.row("brex_picker_hint_row", ui.Box {
+                    style: row_style,
+                    w: ui.Sizing.Fill,
+                    h: ui.Sizing.Fixed { pt: ROW_HEIGHT },
+                    align: ui.Align.Center,
+                }, { mut v =>
+                    let text = fit_label(mut v, EMPTY_HINT, inner, font)
+                    v.text("brex_picker_hint", text, quiet_text)
+                })
+            } else {
+                let end = std.num.min(visible.len(), state.first + cap)
+                for ix in state.first..end {
+                    let row = visible[ix]
+                    let chosen = row_is_selected(state, row)
+                    let is_create = row_is_create(row)
+                    let bg_style = if chosen { chosen_style } else { row_style }
+                    let text_style = if is_create && !chosen { quiet_text } else { chosen_text }
+                    v.row_ix(ix, ui.Box {
+                        style: bg_style,
+                        w: ui.Sizing.Fill,
+                        h: ui.Sizing.Fixed { pt: ROW_HEIGHT },
+                        align: ui.Align.Center,
+                    }, { mut v =>
+                        let text = fit_label(mut v, row_text_of(row), inner, font)
+                        v.text("brex_picker_row_label", text, text_style)
+                    })
+                }
+            }
+        })
+
+        v.row("brex_picker_message", ui.Box {
+            style: line_style,
+            w: ui.Sizing.Fill,
+            h: ui.Sizing.Fixed { pt: MESSAGE_HEIGHT },
+            align: ui.Align.Center,
+        }, { mut v =>
+            if !state.message.is_empty() {
+                let text = fit_label(mut v, state.message, inner, font)
+                v.text("brex_picker_message_text", text, quiet_text)
+            }
+        })
+    })
+}
+
+priv fn clone_row(row: Row) -> Row {
+    match row {
+        .Session { session_id, label } => Row.Session { session_id: session_id.clone(), label: label.clone() },
+        .Create { name } => Row.Create { name: name.clone() },
+    }
+}
+
+priv fn row_text_of(row: Row) -> str {
+    match row {
+        .Session { label, .. } => label.clone(),
+        .Create { name } => create_label(name),
+    }
+}
+
+priv fn row_is_create(row: Row) -> bool {
+    match row {
+        .Create { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn chosen_for(row: Row) -> Chosen {
+    match row {
+        .Session { session_id, .. } => Chosen.Session { session_id: session_id.clone() },
+        .Create { .. } => Chosen.Create,
+    }
+}
+
+priv fn row_is_selected(state: State, row: Row) -> bool {
+    let chosen = match state.chosen {
+        .Some(chosen) => chosen,
+        .None => return false,
+    }
+    match chosen {
+        .Session { session_id: chosen_id } => {
+            match row {
+                .Session { session_id, .. } => session_id == chosen_id,
+                .Create { .. } => false,
+            }
+        }
+        .Create => row_is_create(row),
+    }
+}
+
+priv fn chosen_index(visible: [Row], chosen: Option<Chosen>) -> Option<u64> {
+    let target = match chosen {
+        .Some(target) => target,
+        .None => return .None,
+    }
+    for ix in 0..visible.len() {
+        match target {
+            .Session { session_id: chosen_id } => {
+                match visible[ix] {
+                    .Session { session_id, .. } => {
+                        if session_id == chosen_id { return .Some(ix) }
+                    }
+                    .Create { .. } => {}
+                }
+            }
+            .Create => {
+                match visible[ix] {
+                    .Create { .. } => return .Some(ix),
+                    .Session { .. } => {}
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn default_chosen(s: State) -> Option<Chosen> {
+    let visible = rows(s)
+    if visible.is_empty() { return .None }
+    if !s.text.is_empty() {
+        for row in visible {
+            match row {
+                .Session { session_id, label } => {
+                    if label == s.text {
+                        return .Some(Chosen.Session { session_id: session_id.clone() })
+                    }
+                }
+                .Create { .. } => {}
+            }
+        }
+    }
+    .Some(chosen_for(visible[0]))
+}
+
+priv fn same_sessions(a: [brex.rex.Session], b: [brex.rex.Session]) -> bool {
+    if a.len() != b.len() { return false }
+    for ix in 0..a.len() {
+        if a[ix].session_id != b[ix].session_id || a[ix].label != b[ix].label {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_exact(sessions: [brex.rex.Session], name: str) -> bool {
+    for session in sessions {
+        if session.label == name { return true }
+    }
+    false
+}
+
+priv fn contains_ignore_case(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let last = haystack.len() - needle.len()
+    let at = 0u64
+    while at <= last {
+        let matched = true
+        let ix = 0u64
+        while ix < needle.len() {
+            if fold(haystack.byte(at + ix)) != fold(needle.byte(ix)) {
+                matched = false
+                break
+            }
+            ix = ix + 1u64
+        }
+        if matched { return true }
+        at = at + 1u64
+    }
+    false
+}
+
+priv fn fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn one_line(text: str) -> str {
+    text.replace("\r", " ").replace("\n", " ")
+}
+
+/// The longest prefix of `text` that fits in `width` points, with an ellipsis when it is cut.
+priv fn fit_label<Msg>(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) -> str {
+    if width <= 0.0 || text.len() == 0u64 { return "" }
+    if v.measure_text(text, font) <= width { return text.clone() }
+
+    let dots = "…"
+    let dots_w = v.measure_text(dots, font)
+    if dots_w > width { return "" }
+
+    let at = 0u64
+    let fit = 0u64
+    let len = text.len()
+    while at < len {
+        let decoded = std.text.decode_char(text, at)
+        let next = at + decoded.len
+        if v.measure_text(text[0..next], font) + dots_w > width { break }
+        fit = next
+        at = next
+    }
+
+    let out: str = std.text.with_capacity(fit + dots.len())
+    out.push(text[0..fit])
+    out.push(dots)
+    out
+}
+
+priv fn row_id(row: Row) -> str {
+    match row {
+        .Session { session_id, .. } => session_id.clone(),
+        .Create { .. } => "",
+    }
+}
+
+priv fn row_ids(rows: [Row]) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows { out.push(row_id(row)) }
+    out
+}
+
+priv fn row_label(row: Row) -> str { row_text_of(row) }
+
+priv fn sessions_of(pairs: [[str; 2]]) -> Vec<brex.rex.Session> {
+    let out: Vec<brex.rex.Session> = []
+    for pair in pairs {
+        out.push(brex.rex.Session { session_id: pair[0].clone(), label: pair[1].clone() })
+    }
+    out
+}
+
+test "typing filters by case-insensitive substring and keeps Rex's order" {
+    let state = State.new()
+    let sessions = sessions_of([
+        ["s1", "Alpha"],
+        ["s2", "beta"],
+        ["s3", "ALPINE"],
+        ["s4", "foo"],
+    ])
+    assert State.set_sessions(mut state, move sessions)
+    assert !State.set_sessions(mut state, sessions_of([
+        ["s1", "Alpha"],
+        ["s2", "beta"],
+        ["s3", "ALPINE"],
+        ["s4", "foo"],
+    ]))
+    let all = rows(state)
+    assert all.len() == 4u64
+    assert State.set_text(mut state, "al")
+    let filtered = rows(state)
+    assert filtered.len() == 3u64
+    assert row_ids(filtered) == ["s1", "s3", ""]
+    assert filtered[2u64] is .Create { name: "al" }
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+    assert State.set_text(mut state, "ALP")
+    assert row_ids(rows(state)) == ["s1", "s3", ""]
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+}
+
+test "the highlight chooses the exact typed name, else the first matched" {
+    let state = State.new()
+    let sessions = sessions_of([
+        ["s1", "foobar"],
+        ["s2", "foo"],
+    ])
+    assert State.set_sessions(mut state, move sessions)
+    assert State.set_text(mut state, "fo")
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+    assert State.set_text(mut state, "foo")
+    assert State.selected(state) is .Some(.Session { session_id: "s2", .. })
+    assert rows(state).len() == 2u64
+    assert State.move_by(mut state, -1i64)
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+    assert !State.move_by(mut state, -1i64)
+    assert State.move_by(mut state, 2i64)
+    assert State.selected(state) is .Some(.Session { session_id: "s2", .. })
+    assert !State.move_by(mut state, 1i64)
+}
+
+test "the create row is last and appears only without an exact name" {
+    let state = State.new()
+    assert State.needs_hint(state)
+    assert rows(state).is_empty()
+    let sessions = sessions_of([["s1", "foo"], ["s2", "foobar"]])
+    assert State.set_sessions(mut state, move sessions)
+    assert !State.needs_hint(state)
+
+    assert State.set_text(mut state, "foo")
+    assert rows(state).len() == 2u64
+    assert row_ids(rows(state)) == ["s1", "s2"]
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+
+    assert State.set_text(mut state, "Foo")
+    let found = rows(state)
+    assert found.len() == 3u64
+    assert found[2u64] is .Create { name: "Foo" }
+    assert row_label(found[2u64]) == create_label("Foo")
+    assert row_label(found[2u64]) == "Create “Foo”"
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+
+    assert State.set_text(mut state, "bar")
+    let found = rows(state)
+    assert found[0u64] is .Session { session_id: "s2", .. }
+    assert found[1u64] is .Create { name: "bar" }
+    assert State.selected(state) is .Some(.Session { session_id: "s2", .. })
+    assert State.move_by(mut state, 1i64)
+    assert State.selected(state) is .Some(.Create { name: "bar" })
+
+    assert State.set_text(mut state, "nope")
+    let found = rows(state)
+    assert found.len() == 1u64 && row_is_create(found[0u64])
+    assert State.selected(state) is .Some(.Create { name: "nope" })
+}
+
+test "backspace deletes a whole character, including a multibyte one" {
+    let state = State.new()
+    assert !State.backspace(mut state)
+    assert State.insert(mut state, "Caf")
+    assert State.insert(mut state, "é")
+    assert state.text == "Café"
+    assert State.backspace(mut state)
+    assert state.text == "Caf"
+    assert State.backspace(mut state)
+    assert state.text == "Ca"
+    assert State.set_text(mut state, "é")
+    assert State.backspace(mut state)
+    assert state.text == ""
+}
+
+test "rows stand for session IDs, so same names are separate rows" {
+    let state = State.new()
+    let sessions = sessions_of([
+        ["s1", "work"],
+        ["s2", "work"],
+    ])
+    assert State.set_sessions(mut state, move sessions)
+    let found = rows(state)
+    assert found.len() == 2u64
+    assert found[0u64] is .Session { session_id: "s1", label: "work" }
+    assert found[1u64] is .Session { session_id: "s2", label: "work" }
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+
+    assert State.set_text(mut state, "work")
+    assert rows(state).len() == 2u64
+    assert State.move_by(mut state, 1i64)
+    assert State.selected(state) is .Some(.Session { session_id: "s2", .. })
+
+    assert State.set_sessions(mut state, sessions_of([["s2", "work"]]))
+    assert rows(state).len() == 1u64
+    assert State.selected(state) is .Some(.Session { session_id: "s2", .. })
+    assert State.set_sessions(mut state, sessions_of([]))
+    assert State.selected(state) is .Some(.Create { name: "work" })
+    assert State.set_text(mut state, "")
+    assert rows(state).is_empty()
+    assert State.selected(state) is .None
+}
+
+test "list refresh keeps the text and the highlight while its session exists" {
+    let state = State.new()
+    let sessions = sessions_of([
+        ["s1", "alpha"],
+        ["s2", "beta"],
+    ])
+    assert State.set_sessions(mut state, move sessions)
+    assert State.set_text(mut state, "al")
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+
+    assert State.set_sessions(mut state, sessions_of([
+        ["s3", "alpine"],
+        ["s2", "beta"],
+        ["s1", "alpha"],
+    ]))
+    assert state.text == "al"
+    assert row_ids(rows(state)) == ["s3", "s1", ""]
+    assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
+
+    assert State.set_sessions(mut state, sessions_of([
+        ["s3", "alpine"],
+        ["s2", "beta"],
+    ]))
+    assert state.text == "al"
+    assert State.selected(state) is .Some(.Session { session_id: "s3", .. })
+
+    assert State.set_text(mut state, "new")
+    assert State.selected(state) is .Some(.Create { name: "new" })
+    assert State.set_sessions(mut state, sessions_of([["s4", "new"]]))
+    assert State.selected(state) is .Some(.Session { session_id: "s4", .. })
+    assert rows(state).len() == 1u64
+}
+
+test "scrolling keeps the highlighted row in view and the wheel scrolls rows" {
+    let state = State.new()
+    let many = sessions_of([
+        ["s0", "one"], ["s1", "two"], ["s2", "three"], ["s3", "four"],
+        ["s4", "five"], ["s5", "six"], ["s6", "seven"], ["s7", "eight"],
+    ])
+    assert State.set_sessions(mut state, move many)
+    let window_h = PAD * 2.0 + INPUT_HEIGHT + MESSAGE_HEIGHT + ROW_HEIGHT * 3.0
+    assert capacity(window_h) == 3u64
+
+    assert !State.reveal(mut state, window_h)
+    assert state.first == 0u64
+    assert State.move_by(mut state, 5i64)
+    assert state.first == 0u64
+    assert State.reveal(mut state, window_h)
+    assert state.first == 3u64
+    assert State.move_by(mut state, -5i64)
+    assert State.reveal(mut state, window_h)
+    assert state.first == 0u64
+
+    assert State.scroll(mut state, window_h, 2i64)
+    assert state.first == 2u64
+    assert State.scroll(mut state, window_h, 100i64)
+    assert state.first == 5u64
+    assert !State.scroll(mut state, window_h, 1i64)
+    assert State.scroll(mut state, window_h, -100i64)
+    assert state.first == 0u64
+
+    assert !State.track(mut state, window_h, ROW_HEIGHT / 2.0)
+    assert State.track(mut state, window_h, ROW_HEIGHT)
+    assert state.first == 1u64
+    assert state.carry == ROW_HEIGHT / 2.0
+}
+
+test "a click picks the row under the same geometry as drawing" {
+    let state = State.new()
+    let sessions = sessions_of([["s1", "one"], ["s2", "two"], ["s3", "three"]])
+    assert State.set_sessions(mut state, move sessions)
+    let window_w = 320.0
+    let window_h = PAD * 2.0 + INPUT_HEIGHT + MESSAGE_HEIGHT + ROW_HEIGHT * 3.0
+    let x = PAD + 4.0
+    let y = PAD + INPUT_HEIGHT + ROW_HEIGHT * 1.5
+
+    assert State.hit(state, x, y, window_w, window_h) is .Some(.Session { session_id: "s2", .. })
+    assert State.hit(state, x, PAD + ROW_HEIGHT * 0.5, window_w, window_h) == .None
+    assert State.hit(state, window_w - 1.0, y, window_w, window_h) == .None
+    assert State.click(mut state, x, y, window_w, window_h) is .Some(.Session { session_id: "s2", .. })
+    assert State.selected(state) is .Some(.Session { session_id: "s2", .. })
+}
+
+test "a refusal message is flattened to one line and can be cleared" {
+    let state = State.new()
+    assert State.set_message(mut state, "bad\nnews\rhere")
+    assert state.message == "bad news here"
+    assert !State.set_message(mut state, "bad news here")
+    assert State.clear_message(mut state)
+    assert state.message == ""
+    assert !State.clear_message(mut state)
+}
+
+@derive(Copy) priv enum DrawMsg { Never }
+
+priv const DRAW_SIZE: f32 = 13.0
+
+priv const DRAW_FG: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+priv const DRAW_BG: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+
+@derive(Copy) priv struct DrawApp {}
+
+test "picker draws the typed text, rows, create row, and hint" {
+    provide { ui.WindowHost } {
+        assert !ui.host_capabilities().is_empty()
+        let state = State.new()
+        assert State.set_sessions(mut state, sessions_of([["s1", "alpha"]]))
+        assert State.set_text(mut state, "alph")
+        let window_w = 320.0
+        let window_h = 240.0
+        let win = ui.Window.open(window_w, window_h, "picker-draw", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert win.is_open()
+        defer win.close()
+        let scene = ui.Scene.open<DrawMsg>(64u64, window_w, window_h)
+        defer scene.close()
+        let _ = scene.step_host_text_with(DrawApp {}, mut win, win.host_text(), {
+            |_app: DrawApp, mut v: ui.View<DrawMsg>| {
+                brex.picker.draw(state, window_w, window_h, DRAW_SIZE, DRAW_FG, DRAW_BG, mut v)
+            }
+        })
+
+        let root = ui.Id.root().child("brex_picker")
+        assert scene.rect_of(root.child("brex_picker_input").child("brex_picker_text")) is .Some
+        let list = root.child("brex_picker_list")
+        assert scene.rect_of(list.index(0u64).child("brex_picker_row_label")) is .Some
+        assert scene.rect_of(list.index(1u64).child("brex_picker_row_label")) is .Some
+
+        let fb = ui.engine.FrameBuffers.new()
+        fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+        ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+        let bytes = scene.slab.v.decl.bytes.view_of()
+        let seen_typed = false
+        let seen_create = false
+        for run in fb.runs {
+            let text = std.text.from_utf8_lossy(bytes[run.byte_off.to_u64() .. run.byte_off.to_u64() + run.byte_len.to_u64()])
+            if text == "alph" { seen_typed = true }
+            if text == "Create “alph”" { seen_create = true }
+        }
+        assert seen_typed && seen_create
+
+        let empty = State.new()
+        let empty_scene = ui.Scene.open<DrawMsg>(64u64, window_w, window_h)
+        defer empty_scene.close()
+        let _ = empty_scene.step_host_text_with(DrawApp {}, mut win, win.host_text(), {
+            |_app: DrawApp, mut v: ui.View<DrawMsg>| {
+                brex.picker.draw(empty, window_w, window_h, DRAW_SIZE, DRAW_FG, DRAW_BG, mut v)
+            }
+        })
+        assert empty_scene.rect_of(root.child("brex_picker_list").child("brex_picker_hint_row").child("brex_picker_hint")) is .Some
+    }
+}
