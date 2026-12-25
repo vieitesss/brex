@@ -21,11 +21,15 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct Request<T> { type: str = "request", id: str, method: str, payload: T }
 @derive(std.Json, Copy) priv struct NoArgs {}
 @derive(std.Json) priv struct AttachArgs { session_id: str }
+@derive(std.Json) priv struct ViewArgs { session_id: str }
+@derive(std.Json) priv struct FocusWindowArgs { session_id: str, window_id: Option<str> }
+@derive(std.Json, Copy) priv struct Revised { revision: u64 }
 @derive(std.Json) priv struct ConnectArgs { session_id: str, block_id: str, data_ref_id: str, subprotocol: str }
 @derive(std.Json) priv struct WriteArgs { session_id: str, block_id: str, args: WriteText }
 @derive(std.Json) priv struct WriteText { data: str }
 @derive(std.Json) priv struct OwnArgs { session_id: str, block_ids: Vec<str>, mode: str }
 @derive(std.Json) priv struct ResizeArgs { session_id: str, block_id: str, args: Size }
+@derive(std.Json) priv struct TitleArgs { session_id: str, block_id: str }
 @derive(std.Json) priv struct FormatArgs { session_id: str, block_id: str, args: FormatOptions }
 @derive(std.Json) priv struct FormatOptions { format: str, extra_cursor: bool, extra_style: bool,
     extra_modes: bool, extra_keyboard: bool, extra_kitty_keyboard: bool, extra_scrolling_region: bool, extra_tabstops: bool, extra_charsets: bool,
@@ -38,15 +42,45 @@ priv const HELLO: str = """
 
 // What we receive. Decoding skips JSON fields we don't declare, so these list only what we use.
 @derive(std.Json) priv struct Envelope { type: str, id: Option<str> = .None, error: Option<Failure> = .None }
+@derive(std.Json, Copy) priv struct Payload<T> { payload: T }
+@derive(std.Json) priv struct EventSlot { type: str = "", payload: Option<EventBody> = .None }
+@derive(std.Json) priv struct EventBody { session_id: Option<str> = .None, event: Option<EventDetail> = .None }
+@derive(std.Json) priv struct EventDetail { type: str = "", payload: Option<Revision> = .None }
+@derive(std.Json, Copy) priv struct Revision { revision: u64 = 0 }
 @derive(std.Json) priv struct Failure { code: str, message: str }
 @derive(std.Json, Copy) priv struct Response<T> { payload: T }
 @derive(std.Json) priv struct SessionList { sessions: Option<Vec<Session>> }
 @derive(std.Json) priv struct Attached { view: SessionView }
-@derive(std.Json) priv struct SessionView { active_window_id: Option<str> = .None, windows: Option<Vec<Window>> = .None }
-@derive(std.Json) priv struct Window { window_id: str, label: str = "", focused_block_id: Option<str> = .None }
+@derive(std.Json) pub struct SessionView {
+    pub revision: u64 = 0,
+    pub session_id: Option<str> = .None,
+    pub label: str = "",
+    pub active_window_id: Option<str> = .None,
+    pub windows: Option<Vec<Window>> = .None,
+}
+@derive(std.Json) pub struct Window {
+    pub window_id: str = "",
+    pub label: str = "",
+    pub focused_block_id: Option<str> = .None,
+    pub zoomed_block_id: Option<str> = .None,
+    pub tiled_zoomed_block_id: Option<str> = .None,
+    pub layers: Option<Vec<Layer>> = .None,
+}
+@derive(std.Json) pub struct Layer {
+    pub layer_id: Option<str> = .None,
+    pub kind: str = "",
+    pub state: str = "",
+    pub blocks: Option<Vec<Block>> = .None,
+}
+@derive(std.Json) pub struct Block {
+    pub block_id: Option<str> = .None,
+    pub label: str = "",
+    pub creator_name: str = "",
+}
 @derive(std.Json, Copy) priv struct Nothing {}
 @derive(std.Json) priv struct Ticket { ticket: str }
 @derive(std.Json, Copy) priv struct Written { bytes_written: u64 }
+@derive(std.Json) priv struct TitleReply { title: str = "" }
 @derive(std.Json) priv struct Screen { content: str, id: Option<u64> = .None, total: u64 = 0 }
 @derive(std.Json) priv struct Part { data: str, eof: bool }
 
@@ -56,15 +90,22 @@ priv const RECENT: u64 = MOST
 priv const ANCHOR: u64 = 400
 priv const MAX_SKIPS: u64 = 3 // stray bytes skipped when a read starts inside a character
 
+@derive(Copy, Eq, std.Show) pub enum SessionEvent {
+    ViewChanged { revision: u64 },
+    Destroyed,
+}
+
 /// An open control connection.
 pub linear struct Control {
     socket: Socket,
     next_id: u64,
+    session_id: str,
+    events: Vec<SessionEvent>,
 }
 
 /// Connects to the server at `path` and introduces ourselves.
 pub fn Control.open(path: str) -> Control needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
-    let c = Control { socket: Socket.open(path, "/api/control", "rex.control.v1")?, next_id: 1 }
+    let c = Control { socket: Socket.open(path, "/api/control", "rex.control.v1")?, next_id: 1, session_id: "", events: [] }
     errdefer c.close()
     c.socket.send(http.WS_OPCODE_TEXT, HELLO)?
     let welcome = c.receive()?
@@ -77,6 +118,14 @@ pub fn Control.close(move c: Control) needs { std.sys.Net, std.sys.Random } {
     socket.close()
 }
 
+pub fn Control.descriptor(c: Control) -> i32 {
+    c.socket.fd.borrow().raw_fd()
+}
+
+pub fn Control.pending(c: Control) -> bool {
+    !c.events.is_empty()
+}
+
 pub fn Control.sessions(mut c: Control) -> Vec<Session> needs { std.sys.Net, std.sys.Random } fails { Error } {
     c.call<NoArgs, SessionList>("session.list", NoArgs {})?.sessions ?? []
 }
@@ -84,7 +133,7 @@ pub fn Control.sessions(mut c: Control) -> Vec<Session> needs { std.sys.Net, std
 /// Attaches to a session. Returns the block that has the focus, if any, in the window that `window`
 /// names, or in the active one.
 pub fn Control.attach(mut c: Control, session_id: str, window: Option<str>) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { Error } {
-    let view = c.call<AttachArgs, Attached>("session.attach", AttachArgs { session_id: session_id.clone() })?.view
+    let view = c.attach_view(session_id)?
     let windows = view.windows ?? []
     if window is .Some(name) { return windows[find_window(windows, name)?].focused_block_id.clone() }
     let active = view.active_window_id ?? return .None
@@ -92,6 +141,37 @@ pub fn Control.attach(mut c: Control, session_id: str, window: Option<str>) -> O
         if w.window_id == active { return w.focused_block_id.clone() }
     }
     .None
+}
+
+/// Attaches to a session and returns the view Rex sends with the attachment.
+pub fn Control.attach_view(mut c: Control, session_id: str) -> SessionView needs { std.sys.Net, std.sys.Random } fails { Error } {
+    c.watch(session_id)
+    let args = AttachArgs { session_id: session_id.clone() }
+    c.call<AttachArgs, Attached>("session.attach", args)?.view
+}
+
+/// Reads the session's windows, layers, blocks, and focus.
+pub fn Control.view(mut c: Control, session_id: str) -> SessionView needs { std.sys.Net, std.sys.Random } fails { Error } {
+    c.watch(session_id)
+    let args = ViewArgs { session_id: session_id.clone() }
+    c.call<ViewArgs, SessionView>("session.view", args)?
+}
+
+/// Makes `window_id` the session's active window; focus goes to the block it last focused.
+pub fn Control.focus_window(mut c: Control, session_id: str, window_id: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = FocusWindowArgs { session_id: session_id.clone(), window_id: .Some(window_id.clone()) }
+    let _ = c.call<FocusWindowArgs, Revised>("session.focus_window", args)?
+}
+
+/// The window named `name` in `view`, by label, position, or unique leading label.
+pub fn window_named(view: SessionView, name: str) -> Option<Window> needs {} fails { Error } {
+    let windows = view.windows ?? []
+    let at = find_window(windows, name)?
+    .Some(windows[at].clone())
+}
+
+fn Control.watch(mut c: Control, session_id: str) {
+    c.session_id = session_id.clone()
 }
 
 /// The index of the window that `name` means: its label, else its position from 1, else the
@@ -405,6 +485,12 @@ pub fn Control.own(mut c: Control, session_id: str, block_id: str, polite: bool)
     let _ = c.call<OwnArgs, Nothing>("session.own_block", args)?
 }
 
+/// The title a program last set in the terminal, or empty if there is none.
+pub fn Control.terminal_title(mut c: Control, session_id: str, block_id: str) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = TitleArgs { session_id: session_id.clone(), block_id: block_id.clone() }
+    c.call<TitleArgs, TitleReply>("com.superlogical.terminal.title", args)?.title
+}
+
 /// Types `data` into the terminal. Waits for the answer, which keeps the keys in order.
 pub fn Control.write(mut c: Control, session_id: str, block_id: str, data: str) needs { std.sys.Net, std.sys.Random } fails { Error } {
     let args = WriteArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: WriteText { data: data.clone() } }
@@ -419,15 +505,116 @@ fn Control.call<A: std.Json, R: std.Json>(mut c: Control, method: str, move payl
     loop {
         let msg = c.receive()?
         let head = decode<Envelope>(msg)?
-        // Events can arrive before our response. Nothing uses them yet.
+        if head.type == "event" {
+            c.remember(msg)?
+            continue
+        }
         if head.type != "response" || (head.id ?? "") != id { continue }
         if head.error is .Some(e) { fail .Refused { code: e.code, message: e.message } }
         return decode<Response<R>>(msg)?.payload
     }
 }
 
+/// All session events buffered since the last call.
+pub fn Control.events(mut c: Control) -> Vec<SessionEvent> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    while c.socket.take()? is .Some(bytes) {
+        c.accept(bytes)?
+    }
+    std.mem.replace(mut c.events, [])
+}
+
+/// A poller that watches one control connection for readability.
+pub struct ControlPoll {
+    poller: std.sys.Poller,
+}
+
+pub fn ControlPoll.open(c: Control) -> ControlPoll needs { std.sys.Poll } fails { Error } {
+    let poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, c.socket.fd.borrow(), std.sys.Token { raw: 0 }, read) catch { e => {
+        std.sys.Poll.close(mut poller) ?? ()
+        fail .Io(e)
+    } }
+    ControlPoll { poller }
+}
+
+pub fn ControlPoll.close(mut p: ControlPoll) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p.poller) ?? ()
+}
+
+pub fn ControlPoll.ready(mut p: ControlPoll) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p.poller, mut events, .Some(0)) catch { e => fail .Io(e) }
+    events.any { e => e.token.raw == 0 }
+}
+
+/// Reads anything already waiting on the control socket and buffers its session events.
+pub fn Control.pull(mut c: Control, mut poll: ControlPoll) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    loop {
+        while c.socket.take()? is .Some(bytes) { c.accept(bytes)? }
+        if !poll.ready()? { break }
+        c.socket.read_more()?
+    }
+}
+
+/// Keeps the events we follow and skips every other one, including one with an unexpected shape.
+fn Control.remember(mut c: Control, msg: str) -> () fails { Error } {
+    if c.session_id.is_empty() { return }
+
+    let envelope = decode<Payload<EventSlot>>(msg) catch {
+        Error.Json(_) => return,
+        e => fail e,
+    }
+    let slot = envelope.payload
+    let body = match slot.payload {
+        .Some(body) => body,
+        .None => return,
+    }
+
+    if slot.type == "session_event" {
+        let session_id = match body.session_id {
+            .Some(id) => id,
+            .None => return,
+        }
+        if session_id != c.session_id { return }
+
+        let event = match body.event {
+            .Some(event) => event,
+            .None => return,
+        }
+        if event.type == "session_view_changed" {
+            let revision = match event.payload {
+                .Some(rev) => rev.revision,
+                .None => return,
+            }
+            c.events.push(SessionEvent.ViewChanged { revision })
+        } else if event.type == "session_destroyed" {
+            c.events.push(SessionEvent.Destroyed)
+        }
+        return
+    }
+
+    if slot.type == "session_destroyed" {
+        match body.session_id {
+            .Some(id) if id == c.session_id => c.events.push(SessionEvent.Destroyed),
+            _ => {}
+        }
+    }
+}
+
+/// Buffers a control message read while a stream was being polled.
+fn Control.accept(mut c: Control, bytes: std.bytes.Bytes) -> () fails { Error } {
+    let msg = text(bytes)?
+    let head = decode<Envelope>(msg)?
+    if head.type == "event" { c.remember(msg)? }
+}
+
 fn Control.receive(mut c: Control) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
-    c.socket.receive()?.to_str() catch { std.Malformed { .. } => fail .Protocol("message is not UTF-8"), _ => ? }
+    text(c.socket.receive()?)?
+}
+
+fn text(bytes: std.bytes.Bytes) -> str fails { Error } {
+    bytes.to_str() catch { std.Malformed { .. } => fail .Protocol("message is not UTF-8") }
 }
 
 fn decode<T: std.Json>(msg: str) -> T fails { Error } {
@@ -480,7 +667,7 @@ test "a window is found by label, position, or the beginning of one label" {
 priv fn replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
     let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
     errdefer std.sys.Net.close_quiet(move server)
-    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1 }
+    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1, session_id: "", events: [] }
     errdefer c.close()
     for n in 0..messages.len() {
         std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, messages[n], .None)) catch { e => fail .Io(e) }
@@ -522,6 +709,20 @@ test "latest opens with all the text, or the last part from the start of a line"
             }
             .None => assert false
         }
+    }
+}
+
+test "terminal title reads the block's title" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            ok(1, "{\"title\":\"vim\"}"),
+            ok(2, "{\"title\":\"\"}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        assert c.terminal_title("s", "b")? == "vim"
+        assert c.terminal_title("s", "b")? == ""
     }
 }
 
@@ -872,5 +1073,38 @@ test "a read that finds no line after 4 MB gives up" {
         let (text, rest) = c.latest("s", "b", 4_000_000)?
         assert text == "no\n"
         assert rest is .None
+    }
+}
+
+priv fn control_view_event(revision: u64) -> str {
+    "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":{\"type\":\"session_view_changed\",\"payload\":{\"revision\":${revision}}}}}}"
+}
+
+test "control events of an unexpected shape are skipped" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let (c, server) = replies([
+            "{\"type\":\"event\",\"payload\":\"unexpected-string\"}",
+            control_view_event(1),
+            "{\"type\":\"event\",\"payload\":{\"type\":\"custom_notice\",\"payload\":\"unexpected-string\"}}",
+            control_view_event(2),
+            "{\"type\":\"event\",\"payload\":[]}",
+            control_view_event(3),
+            "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":[]}}",
+            control_view_event(4),
+            "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":{\"type\":\"session_view_changed\",\"payload\":{\"revision\":\"five\"}}}}}",
+            control_view_event(5),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = ControlPoll.open(c)?
+        defer poll.close()
+
+        c.pull(mut poll)?
+        let events = c.events()?
+        assert events.len() == 5u64
+        for n in 0..5u64 {
+            assert events[n] == SessionEvent.ViewChanged { revision: n + 1 }
+        }
     }
 }
