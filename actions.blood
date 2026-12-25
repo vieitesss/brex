@@ -661,3 +661,50 @@ test "send key types ctrl+space and alt+a into the terminal as if typed" {
     }
 }
 
+test "send key shifts characters and uses key events for ctrl chords" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        let shift = brex.keys.Mods { super: false, shift: true, alt: false, ctrl: false }
+        let ctrl_shift = brex.keys.Mods { super: false, shift: true, alt: false, ctrl: true }
+        let alt_shift = brex.keys.Mods { super: false, shift: true, alt: true, ctrl: false }
+
+        let .Some(shifted_a) = send_key_event(mut c, view, "shift+a")? else { assert false; return }
+        assert shifted_a.kind == ui.engine.EV_TEXT
+        assert shifted_a.mods == shift.host_bits()
+        assert shifted_a.a == 0i32 && shifted_a.b == scalar('A')
+        assert pane_bytes(shifted_a) == "A"
+
+        let .Some(shifted_dash) = send_key_event(mut c, view, "shift+-")? else { assert false; return }
+        assert shifted_dash.kind == ui.engine.EV_TEXT
+        assert shifted_dash.mods == shift.host_bits()
+        assert shifted_dash.a == 0i32 && shifted_dash.b == scalar('_')
+        assert pane_bytes(shifted_dash) == "_"
+
+        let .Some(chord) = send_key_event(mut c, view, "ctrl+shift+a")? else { assert false; return }
+        assert chord.kind == ui.engine.EV_KEY
+        assert chord.mods == ctrl_shift.host_bits()
+        assert chord.a == scalar('a') && chord.b == 0i32
+        assert pane_bytes(chord) == "\u{1}"
+
+        let .Some(alt) = send_key_event(mut c, view, "alt+shift+a")? else { assert false; return }
+        assert alt.kind == ui.engine.EV_TEXT
+        assert alt.mods == alt_shift.host_bits()
+        assert alt.a == 0i32 && alt.b == scalar('A')
+        assert pane_bytes(alt) == "\u{1b}A"
+    }
+}
+
+priv fn scalar(c: u8) -> i32 { return c.to_i32() }
+
+priv fn send_key_event(mut c: brex.rex.Control, view: brex.rex.SessionView, spelling: str) -> Option<ui.engine.HostEvent>
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let effect = brex.actions.perform(mut c, "s", view, "pane.send_key", args_of("key", "\"${spelling}\""))?
+    return match effect {
+        .Key(event) => .Some(event),
+        _ => .None,
+    }
+}
+
