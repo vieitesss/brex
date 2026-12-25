@@ -37,8 +37,8 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
     if win.font(ui.FACE_USER, "monospace", 3) { pane.bold_face = ui.FACE_USER }
     let w = pane.metrics.cell_w * size.cols.to_f32() + pane.metrics.pad_x * 2.0
     let h = pane.metrics.cell_h * size.rows.to_f32() + pane.metrics.pad_y * 2.0
-    let shown_size: (f32, f32) = (std.f32.ceil(w), std.f32.ceil(h))
-    win.set_logical_size(shown_size.0.to_u32(), shown_size.1.to_u32())
+    let window: (f32, f32) = (std.f32.ceil(w), std.f32.ceil(h))
+    win.set_logical_size(window.0.to_u32(), window.1.to_u32())
     let scene = ui.Scene.open<Nothing>(512, w, h)
     defer scene.close()
     scene.prefer(.Instant)
@@ -57,7 +57,7 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
     for fd in stream.descriptors(rex) { if win.watch_fd(fd) is .Some(wake) { wakes.push(move wake) } }
 
     win.set_visible(true)
-    let input = Input.new()
+    let input = Input.new(window)
     let drawn_at: u64 = 0
     let fit = Fit { terminal: pane.term.size() }
     loop {
@@ -79,7 +79,7 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
         }
         bar.after_output(offset_before, pane.term.viewport_offset())
         if pane.term.is_alt_screen() {
-            let g = bar_metrics(pane, aged, history, scale, input.window ?? shown_size)
+            let g = bar_metrics(pane, aged, history, scale, input.window)
             bar_cancel(mut pane, mut bar, g)
         }
         if drained { for wake in wakes { let _ = wake.rearm() } }
@@ -88,21 +88,21 @@ pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, 
         let now = std.sys.Clock.now()
         let changed = pane.dirty || pane.has_pending_snapshot() || win.has_pending_submit()
         if changed && now - drawn_at >= FRAME_NS {
-            pane = draw(mut win, mut scene, move pane, bar, aged, history, scale, input.window ?? shown_size)
+            pane = draw(mut win, mut scene, move pane, bar, aged, history, scale, input.window)
             drawn_at = now
             changed = false
         }
 
         // 3. Wait for keys, the mouse, more output, or the cursor's next blink.
-        let wait = show_wait(pane, bar, aged, history, scale, input.window ?? shown_size, drained, changed, now)
+        let wait = show_wait(pane, bar, aged, history, scale, input.window, drained, changed, now)
         if fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
         let typed = std.bytes.Bytes.new()
-        if !input.handle(win, mut scene, mut pane, mut bar, aged, history, scale, shown_size, wait, mut typed) { return }
+        if !input.handle(win, mut scene, mut pane, mut bar, aged, history, scale, wait, mut typed) { return }
 
-        load_pass(mut pane, mut aged, mut rex, session, block, mut history, mut scale, mut bar, input.window ?? shown_size)?
+        load_pass(mut pane, mut aged, mut rex, session, block, mut history, mut scale, mut bar, input.window)?
 
         // 4. Make the terminal fit the window, before the keys reach it.
-        if input.window is .Some(window) { fit.window = .Some(size_in(pane.metrics, window)) }
+        if input.window_reported { fit.window = .Some(size_in(pane.metrics, input.window)) }
         let ask = fit.next(input.used, std.sys.Clock.now())
         if ask.own { rex.own(session, block, false)? }
         if ask.size is .Some(size) { rex.resize(session, block, size)? }
@@ -445,25 +445,27 @@ priv struct Input {
     composed: buf<u8>,
     tracker: ui.terminal.InputTracker,
     pointer: (f32, f32),
-    window: Option<(f32, f32)>, // its size, once we know it
-    used: bool,                 // the last `handle` had a key or a click
+    window: (f32, f32),       // its size
+    window_reported: bool,    // the window has told us its size
+    used: bool,               // the last `handle` had a key or a click
 }
 
-fn Input.new() -> Input {
+fn Input.new(window: (f32, f32)) -> Input {
     let none = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
     Input {
         events: std.buf.filled<ui.engine.HostEvent>(MAX_EVENTS, none),
         composed: std.buf.filled<u8>(MAX_COMPOSED, 0),
         tracker: ui.terminal.InputTracker.new(),
         pointer: (0.0, 0.0),
-        window: .None,
+        window,
+        window_reported: false,
         used: false,
     }
 }
 
 /// Waits up to `wait` ms for events and gives them to the pane. Adds what they type to `typed`.
 /// Returns false when the window should close.
-fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut pane: ui.terminal.PaneState, mut bar: brex.scrollbar.Scrollbar, aged: brex.older.Older, history: Option<brex.rex.History>, scale: brex.scrollbar.Scale, fallback: (f32, f32), wait: u64, mut typed: std.bytes.Bytes) -> bool
+fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut pane: ui.terminal.PaneState, mut bar: brex.scrollbar.Scrollbar, aged: brex.older.Older, history: Option<brex.rex.History>, scale: brex.scrollbar.Scale, wait: u64, mut typed: std.bytes.Bytes) -> bool
     needs { ui.WindowHost, std.sys.Clock } {
     let count = {
         let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut i.events, 0, MAX_EVENTS)
@@ -478,18 +480,19 @@ fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut 
         if event.kind == ui.engine.EV_RESIZE {
             // Only the drawing area changes here. The terminal follows once Rex has resized it.
             let (width, height) = (event.a.to_f32() / 16.0, event.b.to_f32() / 16.0)
-            i.window = .Some((width, height))
+            i.window = (width, height)
+            i.window_reported = true
             scene.input_with(mut pane, ui.Input.Resize { width, height }, draw_pane, on_nothing)
             pane.dirty = true
             continue
         }
         if event.kind == ui.engine.EV_BLUR {
-            let g = bar_metrics(pane, aged, history, scale, i.window ?? fallback)
+            let g = bar_metrics(pane, aged, history, scale, i.window)
             bar_cancel(mut pane, mut bar, g)
         }
         if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
             i.pointer = (event.a.to_f32() / 16.0, event.b.to_f32() / 16.0)
-            let g = bar_metrics(pane, aged, history, scale, i.window ?? fallback)
+            let g = bar_metrics(pane, aged, history, scale, i.window)
             let (px, py) = i.pointer
             if bar_pointer(mut pane, mut bar, g, event.kind, px, py) { continue }
         }
