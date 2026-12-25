@@ -1,0 +1,385 @@
+/// Matches resolved Rex key bindings against host key events.
+namespace brex.keys
+
+priv const BIT_SUPER: u32 = 1u32
+priv const BIT_SHIFT: u32 = 2u32
+priv const BIT_ALT: u32 = 4u32
+priv const BIT_CTRL: u32 = 8u32
+
+/// Key modifiers, without the separate auto-repeat flag.
+@derive(Copy, Eq)
+pub struct Mods {
+    pub super: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+/// One parsed key: its modifiers, unshifted character when known, and key name.
+@derive(Eq)
+pub struct Key {
+    pub mods: Mods,
+    pub char: Option<u32>,
+    pub name: str,
+    pub repeat: bool,
+}
+
+@derive(Copy, Eq)
+priv struct ShiftPair {
+    base: u32,
+    upper: u32,
+}
+
+priv const US_SHIFT: [ShiftPair; 21] = [
+    ShiftPair { base: 0x60u32, upper: 0x7Eu32 }, // ` ~
+    ShiftPair { base: 0x31u32, upper: 0x21u32 }, // 1 !
+    ShiftPair { base: 0x32u32, upper: 0x40u32 }, // 2 @
+    ShiftPair { base: 0x33u32, upper: 0x23u32 }, // 3 #
+    ShiftPair { base: 0x34u32, upper: 0x24u32 }, // 4 $
+    ShiftPair { base: 0x35u32, upper: 0x25u32 }, // 5 %
+    ShiftPair { base: 0x36u32, upper: 0x5Eu32 }, // 6 ^
+    ShiftPair { base: 0x37u32, upper: 0x26u32 }, // 7 &
+    ShiftPair { base: 0x38u32, upper: 0x2Au32 }, // 8 *
+    ShiftPair { base: 0x39u32, upper: 0x28u32 }, // 9 (
+    ShiftPair { base: 0x30u32, upper: 0x29u32 }, // 0 )
+    ShiftPair { base: 0x2Du32, upper: 0x5Fu32 }, // - _
+    ShiftPair { base: 0x3Du32, upper: 0x2Bu32 }, // = +
+    ShiftPair { base: 0x5Bu32, upper: 0x7Bu32 }, // [ {
+    ShiftPair { base: 0x5Du32, upper: 0x7Du32 }, // ] }
+    ShiftPair { base: 0x5Cu32, upper: 0x7Cu32 }, // \ |
+    ShiftPair { base: 0x3Bu32, upper: 0x3Au32 }, // ; :
+    ShiftPair { base: 0x27u32, upper: 0x22u32 }, // ' "
+    ShiftPair { base: 0x2Cu32, upper: 0x3Cu32 }, // , <
+    ShiftPair { base: 0x2Eu32, upper: 0x3Eu32 }, // . >
+    ShiftPair { base: 0x2Fu32, upper: 0x3Fu32 }, // / ?
+]
+
+@derive(Copy, Eq)
+priv enum Token {
+    Named(i32),
+    Char(u32),
+}
+
+@derive(Copy)
+priv struct Parsed {
+    mods: Mods,
+    token: Token,
+    repeat: bool,
+}
+
+/// Parses a key spelling such as `ctrl+space`, `shift+-`, `ctrl++`, or `cmd+[KeyD]`.
+pub fn Key.parse(text: str) -> Option<Key> { parse_binding_key(text) }
+
+/// Parses the key action and character from a host key or text event.
+pub fn Key.from_event(ev: ui.engine.HostEvent) -> Option<Key> { event_key_from(ev) }
+
+priv fn parse_binding_key(text: str) -> Option<Key> {
+    let .Some((mods, token)) = split_key(text) else { return .None }
+    return .Some(binding_key(mods, token))
+}
+
+priv fn event_key_from(ev: ui.engine.HostEvent) -> Option<Key> {
+    let .Some(parsed) = parse_event(ev) else { return .None }
+    return .Some(event_key(parsed))
+}
+
+priv fn binding_key(mods: Mods, token: Token) -> Key {
+    match token {
+        .Named(code) => Key { mods, char: .None, name: named_name(code), repeat: false },
+        .Char(c) => Key { mods, char: .Some(c), name: std.text.from_scalar(c), repeat: false },
+    }
+}
+
+priv fn event_key(p: Parsed) -> Key {
+    match p.token {
+        .Named(code) => Key { mods: p.mods, char: .None, name: named_name(code), repeat: p.repeat },
+        .Char(c) => Key {
+            mods: p.mods,
+            char: unshifted_char(p.mods.shift, c),
+            name: std.text.from_scalar(c),
+            repeat: p.repeat,
+        },
+    }
+}
+
+priv fn split_key(text: str) -> Option<(Mods, Token)> {
+    let at: u64 = 0
+    let mods: Mods = Mods { super: false, shift: false, alt: false, ctrl: false }
+
+    loop {
+        if std.text.matches_at(text, at, "super+") {
+            mods.super = true
+            at += 6u64
+        } else if std.text.matches_at(text, at, "cmd+") {
+            mods.super = true
+            at += 4u64
+        } else if std.text.matches_at(text, at, "shift+") {
+            mods.shift = true
+            at += 6u64
+        } else if std.text.matches_at(text, at, "alt+") {
+            mods.alt = true
+            at += 4u64
+        } else if std.text.matches_at(text, at, "ctrl+") {
+            mods.ctrl = true
+            at += 5u64
+        } else {
+            break
+        }
+    }
+
+    let token: str = text[at..].clone()
+    if token.len() == 0u64 { return .None }
+
+    match named_key(token) {
+        .Some(code) => .Some((mods, Token.Named(code))),
+        .None => match one_scalar(token) {
+            .Some(c) => .Some((mods, Token.Char(c))),
+            .None => .None,
+        },
+    }
+}
+
+priv fn parse_event(ev: ui.engine.HostEvent) -> Option<Parsed> {
+    let mods: Mods = Mods {
+        super: (ev.mods & BIT_SUPER) != 0u32,
+        shift: (ev.mods & BIT_SHIFT) != 0u32,
+        alt: (ev.mods & BIT_ALT) != 0u32,
+        ctrl: (ev.mods & BIT_CTRL) != 0u32,
+    }
+    let repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+
+    if ev.kind == ui.engine.EV_KEY {
+        if named_code_from_key(ev.a) is .Some(code) {
+            return .Some(Parsed { mods, token: .Named(code), repeat })
+        }
+        if ev.a > 0 && valid_scalar(ev.a.to_u32()) {
+            return .Some(Parsed { mods, token: .Char(ev.a.to_u32()), repeat })
+        }
+        return .None
+    }
+
+    if ev.kind == ui.engine.EV_TEXT && ev.b > 0 && valid_scalar(ev.b.to_u32()) {
+        return .Some(Parsed { mods, token: .Char(ev.b.to_u32()), repeat })
+    }
+
+    .None
+}
+
+priv fn valid_scalar(c: u32) -> bool {
+    c <= 0x10FFFFu32 && (c < 0xD800u32 || c > 0xDFFFu32)
+}
+
+priv fn one_scalar(s: str) -> Option<u32> {
+    let count: u64 = 0
+    let scalar: u32 = 0
+    for c: u32 in s.chars() {
+        count += 1u64
+        scalar = c
+    }
+    if count == 1u64 { .Some(scalar) } else { .None }
+}
+
+priv fn is_ascii_lower(c: u32) -> bool { c >= 0x61u32 && c <= 0x7Au32 }
+
+priv fn is_ascii_upper(c: u32) -> bool { c >= 0x41u32 && c <= 0x5Au32 }
+
+priv fn ascii_lower(c: u32) -> u32 { if is_ascii_upper(c) { c + 0x20u32 } else { c } }
+
+priv fn unshifted_in_table(c: u32) -> Option<u32> {
+    for i in 0u64..US_SHIFT.len() {
+        let pair = US_SHIFT[i]
+        if pair.upper == c { return .Some(pair.base) }
+    }
+    .None
+}
+
+priv fn unshifted_char(shift: bool, c: u32) -> Option<u32> {
+    if is_ascii_lower(c) || is_ascii_upper(c) {
+        return .Some(ascii_lower(c))
+    }
+    if shift { return unshifted_in_table(c) }
+    .Some(c)
+}
+
+priv fn named_name(code: i32) -> str {
+    if code == ui.engine.HOST_KEY_TAB { return "tab" }
+    if code == ui.engine.HOST_KEY_ENTER { return "enter" }
+    if code == ui.engine.HOST_KEY_ESCAPE { return "escape" }
+    if code == ui.engine.HOST_KEY_SPACE { return "space" }
+    if code == ui.engine.HOST_KEY_BACKSPACE { return "backspace" }
+    if code == ui.engine.HOST_KEY_UP { return "up" }
+    if code == ui.engine.HOST_KEY_DOWN { return "down" }
+    if code == ui.engine.HOST_KEY_LEFT { return "left" }
+    if code == ui.engine.HOST_KEY_RIGHT { return "right" }
+    if code == ui.engine.HOST_KEY_F1 { return "f1" }
+    if code == ui.engine.HOST_KEY_F2 { return "f2" }
+    if code == ui.engine.HOST_KEY_F3 { return "f3" }
+    if code == ui.engine.HOST_KEY_F4 { return "f4" }
+    if code == ui.engine.HOST_KEY_F5 { return "f5" }
+    if code == ui.engine.HOST_KEY_F6 { return "f6" }
+    if code == ui.engine.HOST_KEY_F7 { return "f7" }
+    if code == ui.engine.HOST_KEY_F8 { return "f8" }
+    if code == ui.engine.HOST_KEY_F9 { return "f9" }
+    if code == ui.engine.HOST_KEY_F10 { return "f10" }
+    if code == ui.engine.HOST_KEY_F11 { return "f11" }
+    if code == ui.engine.HOST_KEY_F12 { return "f12" }
+    if code == ui.engine.HOST_KEY_DELETE { return "delete" }
+    if code == ui.engine.HOST_KEY_HOME { return "home" }
+    if code == ui.engine.HOST_KEY_END { return "end" }
+    if code == ui.engine.HOST_KEY_PAGE_UP { return "pageup" }
+    if code == ui.engine.HOST_KEY_PAGE_DOWN { return "pagedown" }
+    ""
+}
+
+priv fn named_key(token: str) -> Option<i32> {
+    if token == "tab" { return .Some(ui.engine.HOST_KEY_TAB) }
+    if token == "enter" || token == "return" { return .Some(ui.engine.HOST_KEY_ENTER) }
+    if token == "escape" || token == "esc" { return .Some(ui.engine.HOST_KEY_ESCAPE) }
+    if token == "space" { return .Some(ui.engine.HOST_KEY_SPACE) }
+    if token == "backspace" { return .Some(ui.engine.HOST_KEY_BACKSPACE) }
+    if token == "up" { return .Some(ui.engine.HOST_KEY_UP) }
+    if token == "down" { return .Some(ui.engine.HOST_KEY_DOWN) }
+    if token == "left" { return .Some(ui.engine.HOST_KEY_LEFT) }
+    if token == "right" { return .Some(ui.engine.HOST_KEY_RIGHT) }
+    if token == "f1" { return .Some(ui.engine.HOST_KEY_F1) }
+    if token == "f2" { return .Some(ui.engine.HOST_KEY_F2) }
+    if token == "f3" { return .Some(ui.engine.HOST_KEY_F3) }
+    if token == "f4" { return .Some(ui.engine.HOST_KEY_F4) }
+    if token == "f5" { return .Some(ui.engine.HOST_KEY_F5) }
+    if token == "f6" { return .Some(ui.engine.HOST_KEY_F6) }
+    if token == "f7" { return .Some(ui.engine.HOST_KEY_F7) }
+    if token == "f8" { return .Some(ui.engine.HOST_KEY_F8) }
+    if token == "f9" { return .Some(ui.engine.HOST_KEY_F9) }
+    if token == "f10" { return .Some(ui.engine.HOST_KEY_F10) }
+    if token == "f11" { return .Some(ui.engine.HOST_KEY_F11) }
+    if token == "f12" { return .Some(ui.engine.HOST_KEY_F12) }
+    if token == "delete" || token == "del" { return .Some(ui.engine.HOST_KEY_DELETE) }
+    if token == "home" { return .Some(ui.engine.HOST_KEY_HOME) }
+    if token == "end" { return .Some(ui.engine.HOST_KEY_END) }
+    if token == "pageup" || token == "page_up" || token == "page-up" { return .Some(ui.engine.HOST_KEY_PAGE_UP) }
+    if token == "pagedown" || token == "page_down" || token == "page-down" { return .Some(ui.engine.HOST_KEY_PAGE_DOWN) }
+    .None
+}
+
+priv fn named_code_from_key(a: i32) -> Option<i32> {
+    if named_name(a).len() > 0u64 { .Some(a) } else { .None }
+}
+
+priv fn cp(c: u8) -> u32 { c.to_u32() }
+
+priv fn text_event(mods: u32, ch: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: mods, a: 0, b: ch.to_i32(), t_ns: 1u64 }
+}
+
+priv fn key_event(mods: u32, code: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: mods, a: code, b: 0, t_ns: 1u64 }
+}
+
+test "Key.parse splits modifiers, names, and character spellings" {
+    let .Some(space) = parse_binding_key("ctrl+space") else { assert false; return }
+    assert space.mods == Mods { super: false, shift: false, alt: false, ctrl: true }
+    assert space.name == "space"
+    assert space.char is .None
+    assert !space.repeat
+
+    let .Some(plus) = parse_binding_key("ctrl++") else { assert false; return }
+    assert plus.mods.ctrl
+    assert plus.name == "+"
+    assert plus.char == .Some(cp('+'))
+
+    let .Some(dash) = parse_binding_key("ctrl+shift+-") else { assert false; return }
+    assert dash.mods == Mods { super: false, shift: true, alt: false, ctrl: true }
+    assert dash.name == "-"
+    assert dash.char == .Some(cp('-'))
+
+    let .Some(letter) = parse_binding_key("shift+a") else { assert false; return }
+    assert letter.mods.shift
+    assert letter.name == "a"
+    assert letter.char == .Some(cp('a'))
+
+    let .Some(cmd) = parse_binding_key("cmd+tab") else { assert false; return }
+    assert cmd.mods.super && !cmd.mods.ctrl
+    assert cmd.name == "tab"
+
+    let .Some(super) = parse_binding_key("super+alt+p") else { assert false; return }
+    assert super.mods.super && super.mods.alt && !super.mods.shift
+    assert super.name == "p"
+    assert super.char == .Some(cp('p'))
+
+    let .Some(exact) = parse_binding_key("_") else { assert false; return }
+    assert exact.mods == Mods { super: false, shift: false, alt: false, ctrl: false }
+    assert exact.name == "_"
+    assert exact.char == .Some(cp('_'))
+
+    let .Some(question) = parse_binding_key("?") else { assert false; return }
+    assert question.name == "?"
+    assert question.char == .Some(cp('?'))
+}
+
+test "Key.parse rejects unreadable bindings and physical keys" {
+    assert parse_binding_key("") is .None
+    assert parse_binding_key("ctrl+") is .None
+    assert parse_binding_key("ctrl+shift+") is .None
+    assert parse_binding_key("hyper+a") is .None
+    assert parse_binding_key("[KeyD]") is .None
+    assert parse_binding_key("cmd+[KeyD]") is .None
+    assert parse_binding_key("super+[KeyD]") is .None
+    assert parse_binding_key("ctrl+[KeyD]") is .None
+    assert parse_binding_key("ctrl+ab") is .None
+    assert parse_binding_key("f13") is .None
+    assert parse_binding_key("bogus") is .None
+    assert parse_binding_key("ctrl+space+") is .None
+}
+
+test "Key.parse reads every named host key" {
+    let names: [str; 26] = [
+        "tab", "enter", "escape", "space", "backspace", "up", "down", "left", "right",
+        "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+        "delete", "home", "end", "pageup", "pagedown",
+    ]
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let .Some(k) = parse_binding_key(name) else { assert false; return }
+        assert k.name == name
+        assert k.char is .None
+    }
+    let .Some(esc) = parse_binding_key("esc") else { assert false; return }
+    assert esc.name == "escape"
+    let .Some(ret) = parse_binding_key("return") else { assert false; return }
+    assert ret.name == "enter"
+}
+
+test "Key.from_event exposes modifiers, unshifted characters, and names" {
+    let .Some(upper) = event_key_from(text_event(2u32, cp('A'))) else { assert false; return }
+    assert upper.mods.shift
+    assert upper.char == .Some(cp('a'))
+    assert upper.name == "A"
+    assert !upper.repeat
+
+    let .Some(underscore) = event_key_from(text_event(2u32, cp('_'))) else { assert false; return }
+    assert underscore.mods.shift
+    assert underscore.char == .Some(cp('-'))
+    assert underscore.name == "_"
+
+    let .Some(question) = event_key_from(text_event(2u32, cp('?'))) else { assert false; return }
+    assert question.char == .Some(cp('/'))
+    assert question.name == "?"
+
+    let .Some(space) = event_key_from(key_event(8u32 | 16u32, ui.engine.HOST_KEY_SPACE)) else { assert false; return }
+    assert space.mods == Mods { super: false, shift: false, alt: false, ctrl: true }
+    assert space.char is .None
+    assert space.name == "space"
+    assert space.repeat
+
+    let .Some(letter) = event_key_from(key_event(8u32, cp('k').to_i32())) else { assert false; return }
+    assert letter.mods.ctrl
+    assert letter.char == .Some(cp('k'))
+    assert letter.name == "k"
+
+    let .Some(super) = event_key_from(key_event(1u32 | 2u32, ui.engine.HOST_KEY_TAB)) else { assert false; return }
+    assert super.mods.super && super.mods.shift
+    assert super.name == "tab"
+
+    assert event_key_from(key_event(0u32, 0)) is .None
+    assert event_key_from(ui.engine.HostEvent { kind: 99u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) is .None
+}
