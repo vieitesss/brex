@@ -296,17 +296,37 @@ priv enum Step {
 }
 
 /// Makes one loading pass, fits the terminal, then sends the keys.
+///
+/// A block can close between following the view and these requests. When Rex refuses with
+/// not_found or conflict, reread the view so the caller can follow it. Keys are dropped.
 priv fn step_six(mut t: Terminal, mut rex: brex.rex.Control, mut input: Input, move typed: std.bytes.Bytes, now: u64) -> Step
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
-    load_pass(mut t, mut rex, input.window)?
+    let result = try {
+        load_pass(mut t, mut rex, input.window)?
 
-    if input.window_reported { t.fit.window = .Some(size_in(t.pane.metrics, input.window)) }
-    let ask = t.fit.next(input.used, now)
-    if ask.own { rex.own(t.session, t.block, false)? }
-    if ask.size is .Some(size) { rex.resize(t.session, t.block, size)? }
-    if typed.len() > 0 && (try typed.to_str()) is .Ok(keys) { rex.write(t.session, t.block, keys)? }
-    .Done
+        if input.window_reported { t.fit.window = .Some(size_in(t.pane.metrics, input.window)) }
+        let ask = t.fit.next(input.used, now)
+        if ask.own { rex.own(t.session, t.block, false)? }
+        if ask.size is .Some(size) { rex.resize(t.session, t.block, size)? }
+        if typed.len() > 0 && (try typed.to_str()) is .Ok(keys) { rex.write(t.session, t.block, keys)? }
+        .Done
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            if code == "not_found" || code == "conflict" {
+                match read_view(mut rex, t.session)? {
+                    .Some(view) => .Refresh(view),
+                    .None => .Close,
+                }
+            } else if code == "session_not_found" {
+                .Close
+            } else {
+                fail brex.rex.Error.Refused { code, message }
+            }
+        }
+        e => fail e,
+    }
+    result
 }
 
 /// Opens a window for the session and follows its focused block as focus, tabs, and blocks change.
@@ -447,7 +467,12 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         match step_six(mut terminal, mut rex, mut input, move typed, std.sys.Clock.now())? {
             .Done => {}
             .Close => return,
-            .Refresh(seen) => { view = seen }
+            .Refresh(seen) => {
+                view = seen
+                let before = terminal.block.clone()
+                if !settle(path, mut win, mut rex, session, session_label, mut view, mut terminal, mut watches, input.window, mut shown)? { return }
+                if terminal.block != before { input.used = false }
+            }
         }
     }
 }
