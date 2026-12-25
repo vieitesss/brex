@@ -15,101 +15,175 @@ priv const HOST_FIXED: f32 = 16.0 // host event coordinates are in sixteenths of
 /// The window couldn't open: there is no Wayland or X11 display, or no Vulkan driver.
 @derive(std.Show, Copy) pub struct NoWindow {}
 
+/// Watches the file descriptors the window waits on, closing old wakes before replacing them.
+priv struct Watches {
+    wakes: Vec<ui.FdWake>,
+}
+
+fn Watches.replace(mut w: Watches, win: ui.Window, stream: brex.rex.Stream, rex: brex.rex.Control) needs { ui.WindowHost } {
+    w.clear()
+    for fd in stream.descriptors(rex) {
+        if win.watch_fd(fd) is .Some(wake) { w.wakes.push(move wake) }
+    }
+}
+
+fn Watches.clear(mut w: Watches) needs { ui.WindowHost } {
+    let old = std.mem.replace(mut w.wakes, [])
+    for wake in move old { wake.close() }
+}
+
+fn Watches.rearm(w: Watches) needs { ui.WindowHost } {
+    for wake in w.wakes { let _ = wake.rearm() }
+}
+
+/// One live terminal: its identity and stream, with the pane, scrollback, bar, and fit that follow it.
+priv struct Terminal {
+    session: str,
+    block: str,
+    stream: brex.rex.Stream,
+    pane: ui.terminal.PaneState,
+    scroll: Scrollback,
+    bar: brex.scrollbar.Scrollbar,
+    fit: Fit,
+}
+
+/// Opens a terminal's stream and loads its screen, scrollback, and first size.
+/// Returns none if the program exits before the window can show it.
+fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, session: str, block: str) -> Option<Terminal>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+    fails { brex.rex.Error } {
+    // Keep the stream's cleanup until it moves into the terminal; later errors close the terminal.
+    let (stream, pane, scroll, fit) = {
+        let stream = brex.rex.Stream.open(path, rex.ticket(session, block)?)?
+        errdefer stream.close()
+
+        let size = loop {
+            match stream.next(mut rex, .None)? {
+                .Resized { cols, rows } => break vt.GridSize.new(rows, cols)
+                .Ended => { stream.close(); return .None }
+                .Output(_) | .Keyboard => {}
+            }
+        }
+
+        let pane = brex.older.new_pane(size.rows, size.cols)
+        pane.set_metrics(cell_metrics(win), FONT_SIZE)
+        if win.font(ui.FACE_USER, "monospace", 3) { pane.bold_face = ui.FACE_USER }
+
+        rex.own(session, block, true)?
+
+        let history: Option<brex.rex.History> = .None
+        if !load(mut pane, win, mut rex, mut stream, session, block, mut history)? {
+            stream.close()
+            return .None
+        }
+
+        let aged = brex.older.opened(pane)
+        let scroll = Scrollback { aged, history, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let fit = Fit { terminal: pane.term.size() }
+        (move stream, pane, scroll, fit)
+    }
+
+    let t = Terminal {
+        session: session.clone(),
+        block: block.clone(),
+        stream: move stream,
+        pane,
+        scroll,
+        bar: brex.scrollbar.Scrollbar.new(),
+        fit,
+    }
+    errdefer t.close()
+
+    load_until_scrollback(mut t, mut rex)?
+    t.scroll.scale = opened_scale(t.pane, t.scroll.history)
+    return .Some(t)
+}
+
+/// Closes the terminal's stream, after the window stops watching its descriptors.
+fn Terminal.close(move t: Terminal) needs { std.sys.Net, std.sys.Random } {
+    let Terminal { stream, .. } = move t
+    stream.close()
+}
+
 /// Opens a window titled `title` and returns once it closes, or the terminal's program exits.
 ///
 /// The terminal gets the window's size unless another client owns it. Then it keeps that client's
 /// size until something is typed or clicked here.
-pub fn show(title: str, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, session: str, block: str)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+pub fn show(title: str, path: str, mut rex: brex.rex.Control, session: str, block: str)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error, NoWindow } {
-    let size = loop {
-        match stream.next(mut rex, .None)? {
-            .Resized { cols, rows } => break vt.GridSize.new(rows, cols)
-            .Ended => return
-            .Output(_) | .Keyboard => {}
-        }
-    }
-
     let win = ui.Window.open(800.0, 600.0, title, .Dark, .Standard { start_hidden: true, min_w_pt: 240.0, min_h_pt: 140.0 })
     if !win.is_open() { fail NoWindow {} }
     defer win.close()
-    let pane = brex.older.new_pane(size.rows, size.cols)
-    pane.set_metrics(cell_metrics(win), FONT_SIZE)
-    if win.font(ui.FACE_USER, "monospace", 3) { pane.bold_face = ui.FACE_USER }
-    let w = pane.metrics.cell_w * size.cols.to_f32() + pane.metrics.pad_x * 2.0
-    let h = pane.metrics.cell_h * size.rows.to_f32() + pane.metrics.pad_y * 2.0
+
+    let terminal = Terminal.open(path, mut win, mut rex, session, block)? ?? return
+    defer terminal.close()
+
+    let size = terminal.pane.term.size()
+    let w = terminal.pane.metrics.cell_w * size.cols.to_f32() + terminal.pane.metrics.pad_x * 2.0
+    let h = terminal.pane.metrics.cell_h * size.rows.to_f32() + terminal.pane.metrics.pad_y * 2.0
     let window: (f32, f32) = (std.f32.ceil(w), std.f32.ceil(h))
     win.set_logical_size(window.0.to_u32(), window.1.to_u32())
     let scene = ui.Scene.open<Nothing>(512, w, h)
     defer scene.close()
     scene.prefer(.Instant)
 
-    rex.own(session, block, true)?
-
-    let history: Option<brex.rex.History> = .None
-    if !load(mut pane, win, mut rex, mut stream, session, block, mut history)? { return }
-    let aged = brex.older.opened(pane)
-    let scroll = Scrollback { aged, history, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
-    load_until_scrollback(mut pane, mut rex, session, block, mut scroll)?
-    scroll.scale = opened_scale(pane, scroll.history)
-    let bar = brex.scrollbar.Scrollbar.new()
-
-    let wakes: Vec<ui.FdWake> = []
-    defer { for wake in move wakes { wake.close() } }
-    for fd in stream.descriptors(rex) { if win.watch_fd(fd) is .Some(wake) { wakes.push(move wake) } }
+    // Declared after the terminal, so its defer closes the wakes before the stream.
+    let watches = Watches { wakes: [] }
+    defer watches.clear()
+    watches.replace(win, terminal.stream, rex)
 
     win.set_visible(true)
     let input = Input.new(window)
     let drawn_at: u64 = 0
-    let fit = Fit { terminal: pane.term.size() }
     loop {
         // 1. What the program printed. Stop to draw now and then, even if it never stops printing.
         let started = std.sys.Clock.now()
-        let offset_before = pane.term.viewport_offset()
+        let offset_before = terminal.pane.term.viewport_offset()
         let drained = loop {
-            match stream.poll(mut rex)? {
+            match terminal.stream.poll(mut rex)? {
                 .None => break true
-                .Some(.Output(bytes)) => feed(mut pane, win, bytes, started)
+                .Some(.Output(bytes)) => feed(mut terminal.pane, win, bytes, started)
                 .Some(.Resized { cols, rows }) => {
-                    resize(mut pane, cols, rows)
-                    fit.resized(pane.term.size())
+                    resize(mut terminal.pane, cols, rows)
+                    terminal.fit.resized(terminal.pane.term.size())
                 }
                 .Some(.Ended) => return
                 .Some(.Keyboard) => {}
             }
             if std.sys.Clock.now() - started > FRAME_NS { break false }
         }
-        bar.after_output(offset_before, pane.term.viewport_offset())
-        if pane.term.is_alt_screen() {
-            let g = bar_metrics(pane, scroll, input.window)
-            bar_cancel(mut pane, mut bar, g)
+        terminal.bar.after_output(offset_before, terminal.pane.term.viewport_offset())
+        if terminal.pane.term.is_alt_screen() {
+            let g = bar_metrics(terminal, input.window)
+            bar_cancel(mut terminal, g)
         }
-        if drained { for wake in wakes { let _ = wake.rearm() } }
+        if drained { watches.rearm() }
 
         // 2. Draw it.
         let now = std.sys.Clock.now()
-        let changed = pane.dirty || pane.has_pending_snapshot() || win.has_pending_submit()
+        let changed = terminal.pane.dirty || terminal.pane.has_pending_snapshot() || win.has_pending_submit()
         if changed && now - drawn_at >= FRAME_NS {
-            pane = draw(mut win, mut scene, move pane, bar, scroll, input.window)
+            terminal = draw(mut win, mut scene, move terminal, input.window)
             drawn_at = now
             changed = false
         }
 
         // 3. Wait for keys, the mouse, more output, or the cursor's next blink.
-        let wait = show_wait(pane, bar, scroll, input.window, drained, changed, now)
-        if fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
+        let wait = show_wait(terminal, input.window, drained, changed, now)
+        if terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
         let typed = std.bytes.Bytes.new()
-        if !input.handle(win, mut scene, mut pane, mut bar, scroll, wait, mut typed) { return }
+        if !input.handle(win, mut scene, mut terminal, wait, mut typed) { return }
 
-        load_pass(mut pane, mut rex, session, block, mut scroll, mut bar, input.window)?
+        load_pass(mut terminal, mut rex, input.window)?
 
         // 4. Make the terminal fit the window, before the keys reach it.
-        if input.window_reported { fit.window = .Some(size_in(pane.metrics, input.window)) }
-        let ask = fit.next(input.used, std.sys.Clock.now())
-        if ask.own { rex.own(session, block, false)? }
-        if ask.size is .Some(size) { rex.resize(session, block, size)? }
+        if input.window_reported { terminal.fit.window = .Some(size_in(terminal.pane.metrics, input.window)) }
+        let ask = terminal.fit.next(input.used, std.sys.Clock.now())
+        if ask.own { rex.own(terminal.session, terminal.block, false)? }
+        if ask.size is .Some(size) { rex.resize(terminal.session, terminal.block, size)? }
         // Rex takes only text, so input that is not UTF-8 cannot be sent.
-        if typed.len() > 0 && (try typed.to_str()) is .Ok(keys) { rex.write(session, block, keys)? }
+        if typed.len() > 0 && (try typed.to_str()) is .Ok(keys) { rex.write(terminal.session, terminal.block, keys)? }
     }
 }
 
@@ -138,11 +212,11 @@ fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Contr
 }
 
 /// Loads older lines until the pane has scrollback to show above its screen.
-fn load_until_scrollback(mut pane: ui.terminal.PaneState, mut rex: brex.rex.Control, session: str, block: str, mut scroll: Scrollback)
+fn load_until_scrollback(mut t: Terminal, mut rex: brex.rex.Control)
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
-    while pane.term.scrollback_len() == 0u64 && scroll.history is .Some(_) {
-        let _ = load_older(mut pane, mut rex, session, block, mut scroll, .None)?
+    while t.pane.term.scrollback_len() == 0u64 && t.scroll.history is .Some(_) {
+        let _ = load_older(mut t, mut rex, .None)?
     }
 }
 
@@ -177,31 +251,31 @@ priv struct Scrollback {
 }
 
 /// Estimated rows of older text still in Rex. None when loading has stopped for good.
-fn unloaded_rows(pane: ui.terminal.PaneState, scroll: Scrollback) -> u64 {
-    if !scroll.aged.valid(pane) { return 0u64 }
-    let h = match scroll.history {
+fn unloaded_rows(t: Terminal) -> u64 {
+    if !t.scroll.aged.valid(t.pane) { return 0u64 }
+    let h = match t.scroll.history {
         .Some(h) => h,
         .None => return 0u64,
     }
     if h.start == 0u64 { return 0u64 }
-    scroll.scale.estimate(h.start)
+    t.scroll.scale.estimate(h.start)
 }
 
-fn bar_metrics(pane: ui.terminal.PaneState, scroll: Scrollback, window: (f32, f32)) -> brex.scrollbar.Metrics {
+fn bar_metrics(t: Terminal, window: (f32, f32)) -> brex.scrollbar.Metrics {
     let (window_w, window_h) = window
-    let size = pane.term.size()
+    let size = t.pane.term.size()
     brex.scrollbar.Metrics {
         window_w,
         window_h,
-        pad_x: pane.metrics.pad_x,
-        pad_y: pane.metrics.pad_y,
-        cell_w: pane.metrics.cell_w,
+        pad_x: t.pane.metrics.pad_x,
+        pad_y: t.pane.metrics.pad_y,
+        cell_w: t.pane.metrics.cell_w,
         cols: size.cols,
-        viewport: pane.term.rows(),
-        loaded: pane.term.scrollback_len(),
-        older: unloaded_rows(pane, scroll),
-        offset: pane.term.viewport_offset(),
-        alt: pane.term.is_alt_screen(),
+        viewport: t.pane.term.rows(),
+        loaded: t.pane.term.scrollback_len(),
+        older: unloaded_rows(t),
+        offset: t.pane.term.viewport_offset(),
+        alt: t.pane.term.is_alt_screen(),
     }
 }
 
@@ -218,47 +292,47 @@ fn scroll_view(mut pane: ui.terminal.PaneState, offset: u64) {
 
 /// Ends a drag on focus loss or the alternate screen, asking for a redraw if the bar looked
 /// different before.
-fn bar_cancel(mut pane: ui.terminal.PaneState, mut bar: brex.scrollbar.Scrollbar, g: brex.scrollbar.Metrics) {
-    let before = bar
-    bar.cancel()
-    note_bar(mut pane, before, bar, g)
+fn bar_cancel(mut t: Terminal, g: brex.scrollbar.Metrics) {
+    let before = t.bar
+    t.bar.cancel()
+    note_bar(mut t, before, t.bar, g)
 }
 
 /// Asks for a redraw when the bar's hover, grab, release, or thumb place changed.
-fn note_bar(mut pane: ui.terminal.PaneState, before: brex.scrollbar.Scrollbar, after: brex.scrollbar.Scrollbar, g: brex.scrollbar.Metrics) {
-    if brex.scrollbar.Scrollbar.changed(before, after, g) { pane.dirty = true }
+fn note_bar(mut t: Terminal, before: brex.scrollbar.Scrollbar, after: brex.scrollbar.Scrollbar, g: brex.scrollbar.Metrics) {
+    if brex.scrollbar.Scrollbar.changed(before, after, g) { t.pane.dirty = true }
 }
 
 /// Gives one pointer event to the bar. True means the bar took it and the pane never sees it.
-fn bar_pointer(mut pane: ui.terminal.PaneState, mut bar: brex.scrollbar.Scrollbar, g: brex.scrollbar.Metrics, kind: u32, x: f32, y: f32) -> bool {
-    let before = bar
+fn bar_pointer(mut t: Terminal, g: brex.scrollbar.Metrics, kind: u32, x: f32, y: f32) -> bool {
+    let before = t.bar
     let consumed = match kind {
-        ui.engine.EV_DOWN => bar_down(mut pane, mut bar, g, x, y),
-        ui.engine.EV_MOVE => bar_move(mut pane, mut bar, g, x, y),
-        ui.engine.EV_UP => bar_up(mut bar, g, x, y),
+        ui.engine.EV_DOWN => bar_down(mut t, g, x, y),
+        ui.engine.EV_MOVE => bar_move(mut t, g, x, y),
+        ui.engine.EV_UP => bar_up(mut t.bar, g, x, y),
         _ => return false,
     }
-    note_bar(mut pane, before, bar, g)
+    note_bar(mut t, before, t.bar, g)
     consumed
 }
 
-fn bar_down(mut pane: ui.terminal.PaneState, mut bar: brex.scrollbar.Scrollbar, g: brex.scrollbar.Metrics, x: f32, y: f32) -> bool {
-    let r = bar.press(g, x, y)
-    if !r.consumed { bar.set_hover(g.over(x, y)); return false }
-    pane.drag = .None
-    if r.move_to is .Some(offset) { scroll_view(mut pane, offset) }
+fn bar_down(mut t: Terminal, g: brex.scrollbar.Metrics, x: f32, y: f32) -> bool {
+    let r = t.bar.press(g, x, y)
+    if !r.consumed { t.bar.set_hover(g.over(x, y)); return false }
+    t.pane.drag = .None
+    if r.move_to is .Some(offset) { scroll_view(mut t.pane, offset) }
     true
 }
 
-fn bar_move(mut pane: ui.terminal.PaneState, mut bar: brex.scrollbar.Scrollbar, g: brex.scrollbar.Metrics, x: f32, y: f32) -> bool {
-    if bar.dragging() {
-        let r = bar.moved(g, y)
-        if r.move_to is .Some(offset) { scroll_view(mut pane, offset) }
+fn bar_move(mut t: Terminal, g: brex.scrollbar.Metrics, x: f32, y: f32) -> bool {
+    if t.bar.dragging() {
+        let r = t.bar.moved(g, y)
+        if r.move_to is .Some(offset) { scroll_view(mut t.pane, offset) }
         return true
     }
     let over = g.over(x, y)
-    bar.set_hover(over)
-    over && pane.drag is .None
+    t.bar.set_hover(over)
+    over && t.pane.drag is .None
 }
 
 fn bar_up(mut bar: brex.scrollbar.Scrollbar, g: brex.scrollbar.Metrics, x: f32, y: f32) -> bool {
@@ -272,63 +346,63 @@ fn bar_up(mut bar: brex.scrollbar.Scrollbar, g: brex.scrollbar.Metrics, x: f32, 
 /// Loads one group of older lines above the pane, keeping `history` while Rex has more.
 /// `need` is how many rows the drag wants, or none when loading just because the view is near
 /// the top. Returns whether any rows joined.
-fn load_older(mut pane: ui.terminal.PaneState, mut rex: brex.rex.Control, session: str, block: str, mut scroll: Scrollback, need: Option<u64>) -> bool
+fn load_older(mut t: Terminal, mut rex: brex.rex.Control, need: Option<u64>) -> bool
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
-    let h = match std.mem.replace(mut scroll.history, .None) {
+    let h = match std.mem.replace(mut t.scroll.history, .None) {
         .Some(h) => h,
         .None => return false,
     }
-    if !scroll.aged.valid(pane) { return false }
+    if !t.scroll.aged.valid(t.pane) { return false }
 
     let base: u64 = older_bytes(h)
     let bytes: u64 = match need {
-        .Some(rows) => brex.scrollbar.request_bytes(scroll.scale, rows, base, brex.rex.MOST),
+        .Some(rows) => brex.scrollbar.request_bytes(t.scroll.scale, rows, base, brex.rex.MOST),
         .None => base,
     }
-    let text = match rex.older(session, block, mut h, bytes)? {
+    let text = match rex.older(t.session, t.block, mut h, bytes)? {
         .Some(text) => text,
         .None => return false,
     }
     let size = text.len()
-    let rows = match scroll.aged.join(mut pane, text) {
+    let rows = match t.scroll.aged.join(mut t.pane, text) {
         .Some(rows) => rows,
         .None => return false,
     }
-    scroll.scale.add(rows, size)
-    if h.start > 0u64 { scroll.history = .Some(move h) }
+    t.scroll.scale.add(rows, size)
+    if h.start > 0u64 { t.scroll.history = .Some(move h) }
     true
 }
 
 /// Makes one loading pass: while a drag is active only load toward its target; otherwise load
 /// one group when near the top.
-fn load_pass(mut pane: ui.terminal.PaneState, mut rex: brex.rex.Control, session: str, block: str, mut scroll: Scrollback, mut bar: brex.scrollbar.Scrollbar, window: (f32, f32))
+fn load_pass(mut t: Terminal, mut rex: brex.rex.Control, window: (f32, f32))
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
-    if bar.dragging() { drag_load(mut pane, mut rex, session, block, mut scroll, mut bar, window)? }
-    else { near_top_load(mut pane, mut rex, session, block, mut scroll)? }
+    if t.bar.dragging() { drag_load(mut t, mut rex, window)? }
+    else { near_top_load(mut t, mut rex)? }
 }
 
-fn drag_load(mut pane: ui.terminal.PaneState, mut rex: brex.rex.Control, session: str, block: str, mut scroll: Scrollback, mut bar: brex.scrollbar.Scrollbar, window: (f32, f32))
+fn drag_load(mut t: Terminal, mut rex: brex.rex.Control, window: (f32, f32))
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
-    let g = bar_metrics(pane, scroll, window)
-    let target = bar.target() ?? 0u64
+    let g = bar_metrics(t, window)
+    let target = t.bar.target() ?? 0u64
     if target <= g.loaded || g.older == 0u64 { return }
     let need = std.num.min(target - g.loaded, g.older)
 
-    if !load_older(mut pane, mut rex, session, block, mut scroll, .Some(need))? { return }
-    let g2 = bar_metrics(pane, scroll, window)
-    bar.refresh(g2)
-    let target2 = bar.target() ?? 0u64
-    scroll_view(mut pane, std.num.min(target2, g2.scrollable()))
+    if !load_older(mut t, mut rex, .Some(need))? { return }
+    let g2 = bar_metrics(t, window)
+    t.bar.refresh(g2)
+    let target2 = t.bar.target() ?? 0u64
+    scroll_view(mut t.pane, std.num.min(target2, g2.scrollable()))
 }
 
-fn near_top_load(mut pane: ui.terminal.PaneState, mut rex: brex.rex.Control, session: str, block: str, mut scroll: Scrollback)
+fn near_top_load(mut t: Terminal, mut rex: brex.rex.Control)
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
-    if !near_top(pane) || scroll.history is .None { return }
-    let _ = load_older(mut pane, mut rex, session, block, mut scroll, .None)?
+    if !near_top(t.pane) || t.scroll.history is .None { return }
+    let _ = load_older(mut t, mut rex, .None)?
 }
 
 /// Decides when to ask Rex for the size that fits the window.
@@ -398,26 +472,27 @@ priv fn draw_screen(screen: Screen, mut v: ui.View<Nothing>) {
     }
 }
 
-fn draw(mut win: ui.Window, mut scene: ui.Scene<Nothing>, move pane: ui.terminal.PaneState, bar: brex.scrollbar.Scrollbar, scroll: Scrollback, window: (f32, f32)) -> ui.terminal.PaneState needs { ui.WindowHost } {
-    pane.flush_snapshot()
-    if pane.has_pending_media_sync() { pane.sync_gpu_media(mut win) }
-    pane.dirty = false
+fn draw(mut win: ui.Window, mut scene: ui.Scene<Nothing>, move t: Terminal, window: (f32, f32)) -> Terminal needs { ui.WindowHost } {
+    t.pane.flush_snapshot()
+    if t.pane.has_pending_media_sync() { t.pane.sync_gpu_media(mut win) }
+    t.pane.dirty = false
     scene.invalidate()
 
     // Hide Blood's own bar while we draw ours over the same snapshot.
-    let saved_rows = pane.snap.scroll.viewport_rows
-    pane.snap.scroll.viewport_rows = 0u64
-    let g = bar_metrics(pane, scroll, window)
-    let fg = ui.terminal.srgb_to_ui(pane.snap_theme.fg, 1.0)
+    let saved_rows = t.pane.snap.scroll.viewport_rows
+    t.pane.snap.scroll.viewport_rows = 0u64
+    let g = bar_metrics(t, window)
+    let fg = ui.terminal.srgb_to_ui(t.pane.snap_theme.fg, 1.0)
 
+    let Terminal { session, block, stream, pane, scroll, bar, fit } = move t
     let screen = Screen { pane: move pane, bar, g, fg }
     let kind = scene.step_host_with(screen, mut win, draw_screen)
-    let Screen { pane: restored, .. } = move screen
+    let Screen { pane: restored, bar: restored_bar, .. } = move screen
     restored.snap.scroll.viewport_rows = saved_rows
 
     let _ = win.present(mut scene, kind, scene.wants_frame())
     restored.mark_presented()
-    restored
+    Terminal { session, block, stream, pane: restored, scroll, bar: restored_bar, fit }
 }
 
 /// Shows output. The pane also answers questions that programs ask the terminal, such as where
@@ -472,7 +547,7 @@ fn Input.new(window: (f32, f32)) -> Input {
 
 /// Waits up to `wait` ms for events and gives them to the pane. Adds what they type to `typed`.
 /// Returns false when the window should close.
-fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut pane: ui.terminal.PaneState, mut bar: brex.scrollbar.Scrollbar, scroll: Scrollback, wait: u64, mut typed: std.bytes.Bytes) -> bool
+fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut t: Terminal, wait: u64, mut typed: std.bytes.Bytes) -> bool
     needs { ui.WindowHost, std.sys.Clock } {
     let count = {
         let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut i.events, 0, MAX_EVENTS)
@@ -489,31 +564,31 @@ fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut 
             let (width, height) = (event.a.to_f32() / HOST_FIXED, event.b.to_f32() / HOST_FIXED)
             i.window = (width, height)
             i.window_reported = true
-            scene.input_with(mut pane, ui.Input.Resize { width, height }, draw_pane, on_nothing)
-            pane.dirty = true
+            scene.input_with(mut t.pane, ui.Input.Resize { width, height }, draw_pane, on_nothing)
+            t.pane.dirty = true
             continue
         }
         if event.kind == ui.engine.EV_BLUR {
-            let g = bar_metrics(pane, scroll, i.window)
-            bar_cancel(mut pane, mut bar, g)
+            let g = bar_metrics(t, i.window)
+            bar_cancel(mut t, g)
         }
         if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
             i.pointer = (event.a.to_f32() / HOST_FIXED, event.b.to_f32() / HOST_FIXED)
-            let g = bar_metrics(pane, scroll, i.window)
+            let g = bar_metrics(t, i.window)
             let (px, py) = i.pointer
-            if bar_pointer(mut pane, mut bar, g, event.kind, px, py) { continue }
+            if bar_pointer(mut t, g, event.kind, px, py) { continue }
         }
-        let context = ui.terminal.InputContext { overlay_open: !(pane.overlay is .None), has_selection: pane.selection is .Some(_) }
+        let context = ui.terminal.InputContext { overlay_open: !(t.pane.overlay is .None), has_selection: t.pane.selection is .Some(_) }
         let text = i.composed_text(win, event.kind)
         let (x, y) = i.pointer
-        if ui.terminal.translate_host_event(event, pane.metrics, pane.term.size(), x, y, context, text, mut i.tracker) is .Some(what) {
+        if ui.terminal.translate_host_event(event, t.pane.metrics, t.pane.term.size(), x, y, context, text, mut i.tracker) is .Some(what) {
             if (what is .Key(key) && !(key.action is .Release)) || what is .Commit { .. } || what is .PointerDown { .. } || what is .Paste(_) { i.used = true }
-            pane.handle_input(what, now, mut actions)
+            t.pane.handle_input(what, now, mut actions)
         }
-        act(mut pane, win, now, mut actions, mut typed)
+        act(mut t.pane, win, now, mut actions, mut typed)
     }
-    pane.tick(now, mut actions)
-    act(mut pane, win, now, mut actions, mut typed)
+    t.pane.tick(now, mut actions)
+    act(mut t.pane, win, now, mut actions, mut typed)
     true
 }
 
@@ -556,20 +631,20 @@ fn cell_metrics(win: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost
 }
 
 /// Whether a drag still asks for rows that can be loaded.
-fn drag_loads(pane: ui.terminal.PaneState, bar: brex.scrollbar.Scrollbar, scroll: Scrollback, window: (f32, f32)) -> bool {
-    if !bar.dragging() { return false }
-    let g = bar_metrics(pane, scroll, window)
-    let target = bar.target() ?? 0u64
+fn drag_loads(t: Terminal, window: (f32, f32)) -> bool {
+    if !t.bar.dragging() { return false }
+    let g = bar_metrics(t, window)
+    let target = t.bar.target() ?? 0u64
     target > g.loaded && g.older > 0u64
 }
 
 /// How long the main loop may wait for input before its next pass. A drag that still has rows
 /// to load doesn't wait, so loading doesn't pause behind the cursor's blink.
-priv fn show_wait(pane: ui.terminal.PaneState, bar: brex.scrollbar.Scrollbar, scroll: Scrollback, window: (f32, f32), drained: bool, changed: bool, now: u64) -> u64 {
+priv fn show_wait(t: Terminal, window: (f32, f32), drained: bool, changed: bool, now: u64) -> u64 {
     if !drained { return 0 }
-    if drag_loads(pane, bar, scroll, window) { return 0 }
+    if drag_loads(t, window) { return 0 }
     if changed { return 1 }
-    wait_ms(pane.next_tick_deadline_ns(now), now)
+    wait_ms(t.pane.next_tick_deadline_ns(now), now)
 }
 
 fn wait_ms(deadline: Option<u64>, now: u64) -> u64 {
@@ -585,27 +660,32 @@ test "waits until the deadline, but never too long" {
 }
 
 test "a drag that can still load does not wait, and one that cannot waits normally" {
-    let pane = brex.older.new_pane(4, 12)
-    for n in 0..30 { pane.term.feed_str("line $n\r\n") }
-    let aged = brex.older.opened(pane)
-    let history: Option<brex.rex.History> = .Some(brex.rex.History { id: 7, total: 2_100, start: 2_000, anchor: "a" })
-    let scale = opened_scale(pane, history)
-    let scroll = Scrollback { aged, history, scale }
-    let window: (f32, f32) = (300.0, 160.0)
-    let g = bar_metrics(pane, scroll, window)
-    let bar = brex.scrollbar.Scrollbar.new()
-    let _ = bar.press(g, g.zone_left() + 1.0, g.track_top())
-    assert bar.dragging()
-    assert show_wait(pane, bar, scroll, window, true, false, 0) == 0u64
-    assert show_wait(pane, bar, scroll, window, true, true, 0) == 0u64
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        for n in 0..30 { pane.term.feed_str("line $n\r\n") }
+        let aged = brex.older.opened(pane)
+        let history: Option<brex.rex.History> = .Some(brex.rex.History { id: 7, total: 2_100, start: 2_000, anchor: "a" })
+        let scale = opened_scale(pane, history)
+        let scroll = Scrollback { aged, history, scale }
+        let window: (f32, f32) = (300.0, 160.0)
+        let t = brex.rex.test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move t)
+        let g = bar_metrics(t, window)
+        let _ = t.bar.press(g, g.zone_left() + 1.0, g.track_top())
+        assert t.bar.dragging()
+        assert show_wait(t, window, true, false, 0) == 0u64
+        assert show_wait(t, window, true, true, 0) == 0u64
 
-    let stopped = Scrollback { aged, history: .None, scale }
-    assert show_wait(pane, bar, stopped, window, true, false, 0) > 0u64
-    pane.term.feed_str("\u{1b}[3J")
-    assert !aged.valid(pane)
-    assert show_wait(pane, bar, scroll, window, true, false, 0) > 0u64
+        let history = std.mem.replace(mut t.scroll.history, .None)
+        assert show_wait(t, window, true, false, 0) > 0u64
+        t.scroll.history = history
+        t.pane.term.feed_str("\u{1b}[3J")
+        assert !aged.valid(t.pane)
+        assert show_wait(t, window, true, false, 0) > 0u64
 
-    assert show_wait(pane, brex.scrollbar.Scrollbar.new(), scroll, window, true, false, 0) > 0u64
+        t.bar = brex.scrollbar.Scrollbar.new()
+        assert show_wait(t, window, true, false, 0) > 0u64
+    }
 }
 
 priv fn size_of(columns: u64, rows: u64) -> brex.rex.Size { brex.rex.Size { columns, rows, cell_width_px: 8, cell_height_px: 16 } }
@@ -675,82 +755,123 @@ test "loads as much again as already loaded, at most 4 MB" {
 }
 
 test "bar shows loaded or estimated lines above, and output does not change the estimate" {
-    let window: (f32, f32) = (400.0, 160.0)
-    let loaded = brex.older.new_pane(4, 12)
-    for n in 0..20 { loaded.term.feed_str("line $n\r\n") }
-    let loaded_aged = brex.older.opened(loaded)
-    let loaded_scroll = Scrollback { aged: loaded_aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
-    let exact = bar_metrics(loaded, loaded_scroll, window)
-    assert exact.loaded > 0u64 && exact.older == 0u64 && exact.visible()
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let window: (f32, f32) = (400.0, 160.0)
+        let loaded = brex.older.new_pane(4, 12)
+        for n in 0..20 { loaded.term.feed_str("line $n\r\n") }
+        let loaded_aged = brex.older.opened(loaded)
+        let loaded_scroll = Scrollback { aged: loaded_aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let exact_t = brex.rex.test_terminal(move loaded, move loaded_scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move exact_t)
+        let exact = bar_metrics(exact_t, window)
+        assert exact.loaded > 0u64 && exact.older == 0u64 && exact.visible()
 
-    let pane = brex.older.new_pane(4, 12)
-    pane.term.feed_str("line 1\r\nline 2\r\n")
-    let aged = brex.older.opened(pane)
-    // 500 bytes are loaded and 1,500 older bytes remain in Rex.
-    let history: Option<brex.rex.History> = .Some(brex.rex.History { id: 1, total: 2_000, start: 1_500, anchor: "" })
-    let scale = opened_scale(pane, history)
-    let scroll = Scrollback { aged, history, scale }
-    let estimate = bar_metrics(pane, scroll, window)
-    assert estimate.loaded == 0u64 && estimate.older == 12u64 && estimate.visible()
-    assert estimate.scrollable() == estimate.older
+        let pane = brex.older.new_pane(4, 12)
+        pane.term.feed_str("line 1\r\nline 2\r\n")
+        let aged = brex.older.opened(pane)
+        // 500 bytes are loaded and 1,500 older bytes remain in Rex.
+        let history: Option<brex.rex.History> = .Some(brex.rex.History { id: 1, total: 2_000, start: 1_500, anchor: "" })
+        let scale = opened_scale(pane, history)
+        let scroll = Scrollback { aged, history, scale }
+        let t = brex.rex.test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move t)
+        let estimate = bar_metrics(t, window)
+        assert estimate.loaded == 0u64 && estimate.older == 12u64 && estimate.visible()
+        assert estimate.scrollable() == estimate.older
 
-    for n in 0..20 { pane.term.feed_str("more $n\r\n") }
-    let after_output = bar_metrics(pane, scroll, window)
-    assert after_output.loaded > estimate.loaded
-    assert after_output.older == estimate.older
+        for n in 0..20 { t.pane.term.feed_str("more $n\r\n") }
+        let after_output = bar_metrics(t, window)
+        assert after_output.loaded > estimate.loaded
+        assert after_output.older == estimate.older
 
-    pane.term.feed_str("\u{1b}[?1049h")
-    let alt = bar_metrics(pane, scroll, window)
-    assert alt.alt && !alt.visible()
+        t.pane.term.feed_str("\u{1b}[?1049h")
+        let alt = bar_metrics(t, window)
+        assert alt.alt && !alt.visible()
+    }
 }
 
 test "the unloaded part counts zero once loading stopped for good" {
-    let pane = brex.older.new_pane(4, 12)
-    for n in 0..20 { pane.term.feed_str("line $n\r\n") }
-    let aged = brex.older.opened(pane)
-    let history: Option<brex.rex.History> = .Some(brex.rex.History { id: 1, total: 2_000, start: 1_500, anchor: "" })
-    let scale = opened_scale(pane, history)
-    let scroll = Scrollback { aged, history, scale }
-    let window: (f32, f32) = (400.0, 160.0)
-    assert bar_metrics(pane, scroll, window).older > 0u64
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        for n in 0..20 { pane.term.feed_str("line $n\r\n") }
+        let aged = brex.older.opened(pane)
+        let history: Option<brex.rex.History> = .Some(brex.rex.History { id: 1, total: 2_000, start: 1_500, anchor: "" })
+        let scale = opened_scale(pane, history)
+        let scroll = Scrollback { aged, history, scale }
+        let window: (f32, f32) = (400.0, 160.0)
+        let t = brex.rex.test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move t)
+        assert bar_metrics(t, window).older > 0u64
 
-    pane.term.feed_str("\u{1b}[3J")
-    assert !aged.valid(pane)
-    let stopped = bar_metrics(pane, scroll, window)
-    assert stopped.older == 0u64 && stopped.scrollable() == stopped.loaded
+        t.pane.term.feed_str("\u{1b}[3J")
+        assert !aged.valid(t.pane)
+        let stopped = bar_metrics(t, window)
+        assert stopped.older == 0u64 && stopped.scrollable() == stopped.loaded
 
-    let done = brex.older.new_pane(4, 12)
-    for n in 0..20 { done.term.feed_str("line $n\r\n") }
-    let done_aged = brex.older.opened(done)
-    let done_scroll = Scrollback { aged: done_aged, history: .None, scale }
-    let all_loaded = bar_metrics(done, done_scroll, window)
-    assert all_loaded.older == 0u64 && all_loaded.scrollable() == all_loaded.loaded
+        let done = brex.older.new_pane(4, 12)
+        for n in 0..20 { done.term.feed_str("line $n\r\n") }
+        let done_aged = brex.older.opened(done)
+        let done_scroll = Scrollback { aged: done_aged, history: .None, scale }
+        let done_t = brex.rex.test_terminal(move done, move done_scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move done_t)
+        let all_loaded = bar_metrics(done_t, window)
+        assert all_loaded.older == 0u64 && all_loaded.scrollable() == all_loaded.loaded
+    }
 }
 
 test "bar pointer events are swallowed, a pane drag passes through, and no selection starts" {
-    let pane = brex.older.new_pane(4, 12)
-    for n in 0..20 { pane.term.feed_str("line $n\r\n") }
-    let aged = brex.older.opened(pane)
-    let g = bar_metrics(pane, Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }, (300.0, 120.0))
-    let bar = brex.scrollbar.Scrollbar.new()
-    let (x, y) = (g.zone_left() + 1.0, g.thumb_top() + 2.0)
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        for n in 0..20 { pane.term.feed_str("line $n\r\n") }
+        let aged = brex.older.opened(pane)
+        let scroll = Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = brex.rex.test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move t)
+        let g = bar_metrics(t, (300.0, 120.0))
+        let (x, y) = (g.zone_left() + 1.0, g.thumb_top() + 2.0)
 
-    pane.drag = .ForwardedMouse { button: vt.MouseButton.Left }
-    assert bar_pointer(mut pane, mut bar, g, ui.engine.EV_DOWN, x, y)
-    assert bar.dragging() && pane.drag is .None && pane.selection is .None
-    assert bar_pointer(mut pane, mut bar, g, ui.engine.EV_UP, x, y)
-    assert !bar.dragging() && !bar.captured()
+        t.pane.drag = .ForwardedMouse { button: vt.MouseButton.Left }
+        assert bar_pointer(mut t, g, ui.engine.EV_DOWN, x, y)
+        assert t.bar.dragging() && t.pane.drag is .None && t.pane.selection is .None
+        assert bar_pointer(mut t, g, ui.engine.EV_UP, x, y)
+        assert !t.bar.dragging() && !t.bar.captured()
 
-    pane.drag = .ForwardedMouse { button: vt.MouseButton.Left }
-    assert !bar_pointer(mut pane, mut bar, g, ui.engine.EV_MOVE, x, y)
-    assert pane.drag is .ForwardedMouse { .. }
-    pane.drag = .None
-    assert bar_pointer(mut pane, mut bar, g, ui.engine.EV_MOVE, x, y)
-    assert bar.active()
-    assert !bar_pointer(mut pane, mut bar, g, ui.engine.EV_DOWN, g.zone_left() - 1.0, 20.0)
+        t.pane.drag = .ForwardedMouse { button: vt.MouseButton.Left }
+        assert !bar_pointer(mut t, g, ui.engine.EV_MOVE, x, y)
+        assert t.pane.drag is .ForwardedMouse { .. }
+        t.pane.drag = .None
+        assert bar_pointer(mut t, g, ui.engine.EV_MOVE, x, y)
+        assert t.bar.active()
+        assert !bar_pointer(mut t, g, ui.engine.EV_DOWN, g.zone_left() - 1.0, 20.0)
+    }
 }
 
 namespace brex.rex
+
+priv fn test_terminal(move pane: ui.terminal.PaneState, move scroll: brex.window.Scrollback, bar: brex.scrollbar.Scrollbar) -> brex.window.Terminal
+    needs { std.sys.Unix, std.sys.Net }
+    fails { Error } {
+    let size = pane.term.size()
+    let (ours, peer) = std.sys.Unix.pair() catch { e => fail .Io(e) }
+    std.sys.Net.close_quiet(move peer)
+    let stream = Stream {
+        socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() },
+        filter: Filter.new(7),
+    }
+    return brex.window.Terminal {
+        session: "s",
+        block: "b",
+        stream: move stream,
+        pane,
+        scroll,
+        bar,
+        fit: brex.window.Fit { terminal: size },
+    }
+}
+
+priv fn close_test_terminal(move t: brex.window.Terminal) needs { std.sys.Net, std.sys.Random } {
+    t.close()
+}
 
 test "opening a window loads older lines until the pane has scrollback" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
@@ -760,6 +881,8 @@ test "opening a window loads older lines until the pane has scrollback" {
         let aged = brex.older.opened(pane)
         let history: Option<History> = .Some(History { id: 7, total: 100, start: 12, anchor: "a" })
         let scroll = brex.window.Scrollback { aged, history, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer close_test_terminal(move t)
         let (c, server) = replies([
             ok(1, "{\"data\":\"\\u001b[?2004h\",\"eof\":true}"),
             ok(2, "{\"data\":\"b\\r\\n\",\"eof\":true}"),
@@ -767,13 +890,13 @@ test "opening a window loads older lines until the pane has scrollback" {
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        brex.window.load_until_scrollback(mut pane, mut c, "s", "b", mut scroll)?
-        assert pane.term.scrollback_len() > 0u64
-        assert scroll.history is .Some(h) && h.start == 1
-        assert scroll.aged.valid(pane)
+        brex.window.load_until_scrollback(mut t, mut c)?
+        assert t.pane.term.scrollback_len() > 0u64
+        assert t.scroll.history is .Some(h) && h.start == 1
+        assert t.scroll.aged.valid(t.pane)
 
-        pane.term.feed_str("\u{1b}[3J")
-        assert !scroll.aged.valid(pane)
+        t.pane.term.feed_str("\u{1b}[3J")
+        assert !t.scroll.aged.valid(t.pane)
     }
 }
 
@@ -786,13 +909,14 @@ test "a drag loads one group per pass toward its point, and moving down stops it
         let history: Option<History> = .Some(History { id: 7, total: 2_100, start: 2_000, anchor: "a" })
         let scale = brex.window.opened_scale(pane, history)
         let scroll = brex.window.Scrollback { aged, history, scale }
+        let t = test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer close_test_terminal(move t)
         let window: (f32, f32) = (300.0, 160.0)
-        let g = brex.window.bar_metrics(pane, scroll, window)
-        let bar = brex.scrollbar.Scrollbar.new()
+        let g = brex.window.bar_metrics(t, window)
         let x = g.zone_left() + 1.0
-        let _ = bar.press(g, x, g.track_top())
-        assert bar.dragging()
-        let target = bar.target() ?? 0u64
+        let _ = t.bar.press(g, x, g.track_top())
+        assert t.bar.dragging()
+        let target = t.bar.target() ?? 0u64
         assert target > loaded
 
         let (c, server) = replies([
@@ -802,28 +926,28 @@ test "a drag loads one group per pass toward its point, and moving down stops it
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let first_start = match scroll.history {
+        let first_start = match t.scroll.history {
             .Some(h) => h.start,
             .None => 0u64,
         }
-        brex.window.load_pass(mut pane, mut c, "s", "b", mut scroll, mut bar, window)?
-        assert pane.term.scrollback_len() == loaded + 2u64
-        match scroll.history {
+        brex.window.load_pass(mut t, mut c, window)?
+        assert t.pane.term.scrollback_len() == loaded + 2u64
+        match t.scroll.history {
             .Some(h) => assert h.start < first_start,
             .None => assert false,
         }
-        assert bar.dragging() && (bar.target() ?? 0u64) > pane.term.scrollback_len()
+        assert t.bar.dragging() && (t.bar.target() ?? 0u64) > t.pane.term.scrollback_len()
 
-        brex.window.load_pass(mut pane, mut c, "s", "b", mut scroll, mut bar, window)?
-        assert pane.term.scrollback_len() == loaded + 3u64
-        assert bar.dragging() && (bar.target() ?? 0u64) > pane.term.scrollback_len()
+        brex.window.load_pass(mut t, mut c, window)?
+        assert t.pane.term.scrollback_len() == loaded + 3u64
+        assert t.bar.dragging() && (t.bar.target() ?? 0u64) > t.pane.term.scrollback_len()
 
-        let g2 = brex.window.bar_metrics(pane, scroll, window)
-        assert brex.window.bar_pointer(mut pane, mut bar, g2, ui.engine.EV_MOVE, x, g2.track_bottom())
-        assert pane.term.viewport_offset() == 0u64
-        let had = pane.term.scrollback_len()
-        brex.window.load_pass(mut pane, mut c, "s", "b", mut scroll, mut bar, window)?
-        assert pane.term.scrollback_len() == had
+        let g2 = brex.window.bar_metrics(t, window)
+        assert brex.window.bar_pointer(mut t, g2, ui.engine.EV_MOVE, x, g2.track_bottom())
+        assert t.pane.term.viewport_offset() == 0u64
+        let had = t.pane.term.scrollback_len()
+        brex.window.load_pass(mut t, mut c, window)?
+        assert t.pane.term.scrollback_len() == had
     }
 }
 
@@ -835,11 +959,12 @@ test "dragging to the top keeps loading until the first line is reached" {
         let history: Option<History> = .Some(History { id: 1, total: 800, start: 400, anchor: "a" })
         let scale = brex.window.opened_scale(pane, history)
         let scroll = brex.window.Scrollback { aged, history, scale }
+        let t = test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer close_test_terminal(move t)
         let window: (f32, f32) = (300.0, 160.0)
-        let g = brex.window.bar_metrics(pane, scroll, window)
-        let bar = brex.scrollbar.Scrollbar.new()
-        let _ = bar.press(g, g.zone_left() + 1.0, g.track_top())
-        assert bar.dragging()
+        let g = brex.window.bar_metrics(t, window)
+        let _ = t.bar.press(g, g.zone_left() + 1.0, g.track_top())
+        assert t.bar.dragging()
 
         let (c, server) = replies([
             ok(1, "{\"data\":\"a\\r\\nb\\r\\nc\\r\\nd\\r\\ne\\r\\nf\\r\\ng\\r\\nh\\r\\ni\\r\\nj\\r\\nk\\r\\nl\\r\\nm\\r\\nn\\r\\no\\r\\np\\r\\nq\\r\\nr\\r\\ns\\r\\nt\\r\\nu\\r\\nv\\r\\nw\\r\\nx\\r\\ny\\r\\nz\\r\\n1\\r\\n2\\r\\n3\\r\\n4\\r\\n\",\"eof\":true}"),
@@ -848,11 +973,11 @@ test "dragging to the top keeps loading until the first line is reached" {
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        brex.window.load_pass(mut pane, mut c, "s", "b", mut scroll, mut bar, window)?
-        let after_first = pane.term.scrollback_len()
-        assert scroll.history is .Some(_)
-        brex.window.load_pass(mut pane, mut c, "s", "b", mut scroll, mut bar, window)?
-        assert pane.term.scrollback_len() > after_first
+        brex.window.load_pass(mut t, mut c, window)?
+        let after_first = t.pane.term.scrollback_len()
+        assert t.scroll.history is .Some(_)
+        brex.window.load_pass(mut t, mut c, window)?
+        assert t.pane.term.scrollback_len() > after_first
     }
 }
 
@@ -866,12 +991,13 @@ test "a drag to the top loads the last few bytes instead of stopping one line sh
         let history: Option<History> = .Some(History { id: 7, total: 1_040, start: 40, anchor: "a" })
         let scale = brex.window.opened_scale(pane, history)
         let scroll = brex.window.Scrollback { aged, history, scale }
+        let t = test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer close_test_terminal(move t)
         let window: (f32, f32) = (300.0, 160.0)
-        let g = brex.window.bar_metrics(pane, scroll, window)
+        let g = brex.window.bar_metrics(t, window)
         assert g.older >= 1u64
-        let bar = brex.scrollbar.Scrollbar.new()
-        let _ = bar.press(g, g.zone_left() + 1.0, g.track_top())
-        assert bar.dragging()
+        let _ = t.bar.press(g, g.zone_left() + 1.0, g.track_top())
+        assert t.bar.dragging()
 
         let (c, server) = replies([
             ok(1, "{\"data\":\"0123456789\\r\\n0123456789\\r\\n0123456789\\r\\n\",\"eof\":true}"),
@@ -880,93 +1006,105 @@ test "a drag to the top loads the last few bytes instead of stopping one line sh
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        brex.window.load_pass(mut pane, mut c, "s", "b", mut scroll, mut bar, window)?
-        assert pane.term.scrollback_len() == loaded + 3u64
-        match scroll.history {
+        brex.window.load_pass(mut t, mut c, window)?
+        assert t.pane.term.scrollback_len() == loaded + 3u64
+        match t.scroll.history {
             .Some(h) => assert h.start == 4u64,
             .None => assert false,
         }
 
-        brex.window.load_pass(mut pane, mut c, "s", "b", mut scroll, mut bar, window)?
-        assert pane.term.scrollback_len() == loaded + 4u64
-        assert scroll.history is .None
+        brex.window.load_pass(mut t, mut c, window)?
+        assert t.pane.term.scrollback_len() == loaded + 4u64
+        assert t.scroll.history is .None
     }
 }
 
 test "bar hover, grab, release, and thumb moves mark the pane dirty, but text moves don't" {
-    let pane = brex.older.new_pane(4, 12)
-    for n in 0..20 { pane.term.feed_str("line $n\r\n") }
-    let aged = brex.older.opened(pane)
-    let g = brex.window.bar_metrics(pane, brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }, (300.0, 120.0))
-    let bar = brex.scrollbar.Scrollbar.new()
-    let (x, y) = (g.zone_left() + 1.0, g.thumb_top() + 2.0)
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        for n in 0..20 { pane.term.feed_str("line $n\r\n") }
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = brex.rex.test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move t)
+        let g = brex.window.bar_metrics(t, (300.0, 120.0))
+        let (x, y) = (g.zone_left() + 1.0, g.thumb_top() + 2.0)
 
-    pane.dirty = false
-    assert brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_MOVE, x, y)
-    assert bar.active() && pane.dirty
+        t.pane.dirty = false
+        assert brex.window.bar_pointer(mut t, g, ui.engine.EV_MOVE, x, y)
+        assert t.bar.active() && t.pane.dirty
 
-    pane.dirty = false
-    assert !brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_MOVE, 10.0, 10.0)
-    assert !bar.active() && pane.dirty
+        t.pane.dirty = false
+        assert !brex.window.bar_pointer(mut t, g, ui.engine.EV_MOVE, 10.0, 10.0)
+        assert !t.bar.active() && t.pane.dirty
 
-    pane.dirty = false
-    assert !brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_MOVE, 11.0, 11.0)
-    assert !pane.dirty
+        t.pane.dirty = false
+        assert !brex.window.bar_pointer(mut t, g, ui.engine.EV_MOVE, 11.0, 11.0)
+        assert !t.pane.dirty
 
-    pane.dirty = false
-    assert brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_DOWN, x, y)
-    assert bar.dragging() && pane.dirty
+        t.pane.dirty = false
+        assert brex.window.bar_pointer(mut t, g, ui.engine.EV_DOWN, x, y)
+        assert t.bar.dragging() && t.pane.dirty
 
-    pane.dirty = false
-    assert brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_UP, x, y)
-    assert !bar.dragging() && pane.dirty
+        t.pane.dirty = false
+        assert brex.window.bar_pointer(mut t, g, ui.engine.EV_UP, x, y)
+        assert !t.bar.dragging() && t.pane.dirty
 
-    pane.dirty = false
-    assert brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_DOWN, x, y)
-    pane.dirty = false
-    let moved_y = g.track_top() + 10.0
-    assert brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_MOVE, x, moved_y)
-    assert pane.dirty
-    let _ = brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_UP, x, y)
+        t.pane.dirty = false
+        assert brex.window.bar_pointer(mut t, g, ui.engine.EV_DOWN, x, y)
+        t.pane.dirty = false
+        let moved_y = g.track_top() + 10.0
+        assert brex.window.bar_pointer(mut t, g, ui.engine.EV_MOVE, x, moved_y)
+        assert t.pane.dirty
+        let _ = brex.window.bar_pointer(mut t, g, ui.engine.EV_UP, x, y)
+    }
 }
 
 test "losing focus while the bar is active asks for a redraw" {
-    let pane = brex.older.new_pane(4, 12)
-    for n in 0..20 { pane.term.feed_str("line $n\r\n") }
-    let aged = brex.older.opened(pane)
-    let g = brex.window.bar_metrics(pane, brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }, (300.0, 120.0))
-    let bar = brex.scrollbar.Scrollbar.new()
-    let (x, y) = (g.zone_left() + 1.0, g.thumb_top() + 2.0)
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        for n in 0..20 { pane.term.feed_str("line $n\r\n") }
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = brex.rex.test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move t)
+        let g = brex.window.bar_metrics(t, (300.0, 120.0))
+        let (x, y) = (g.zone_left() + 1.0, g.thumb_top() + 2.0)
 
-    assert brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_MOVE, x, y)
-    assert bar.active()
-    pane.dirty = false
-    brex.window.bar_cancel(mut pane, mut bar, g)
-    assert !bar.active() && pane.dirty
+        assert brex.window.bar_pointer(mut t, g, ui.engine.EV_MOVE, x, y)
+        assert t.bar.active()
+        t.pane.dirty = false
+        brex.window.bar_cancel(mut t, g)
+        assert !t.bar.active() && t.pane.dirty
 
-    pane.dirty = false
-    brex.window.bar_cancel(mut pane, mut bar, g)
-    assert !pane.dirty
+        t.pane.dirty = false
+        brex.window.bar_cancel(mut t, g)
+        assert !t.pane.dirty
+    }
 }
 
 test "after a cancel, moves over text reach the pane, but the same press's release stays swallowed" {
-    let pane = brex.older.new_pane(4, 12)
-    for n in 0..20 { pane.term.feed_str("line $n\r\n") }
-    let aged = brex.older.opened(pane)
-    let g = brex.window.bar_metrics(pane, brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }, (300.0, 120.0))
-    let bar = brex.scrollbar.Scrollbar.new()
-    let (x, y) = (g.zone_left() + 1.0, g.thumb_top() + 2.0)
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        for n in 0..20 { pane.term.feed_str("line $n\r\n") }
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = brex.rex.test_terminal(move pane, move scroll, brex.scrollbar.Scrollbar.new())?
+        defer brex.rex.close_test_terminal(move t)
+        let g = brex.window.bar_metrics(t, (300.0, 120.0))
+        let (x, y) = (g.zone_left() + 1.0, g.thumb_top() + 2.0)
 
-    assert brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_DOWN, x, y)
-    assert bar.captured() && bar.dragging()
-    brex.window.bar_cancel(mut pane, mut bar, g)
-    assert bar.captured() && !bar.dragging() && !bar.active()
+        assert brex.window.bar_pointer(mut t, g, ui.engine.EV_DOWN, x, y)
+        assert t.bar.captured() && t.bar.dragging()
+        brex.window.bar_cancel(mut t, g)
+        assert t.bar.captured() && !t.bar.dragging() && !t.bar.active()
 
-    // The button was released elsewhere, so no EV_UP is coming; moves reach the pane again.
-    assert !brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_MOVE, 10.0, 10.0)
-    assert bar.captured()
+        // The button was released elsewhere, so no EV_UP is coming; moves reach the pane again.
+        assert !brex.window.bar_pointer(mut t, g, ui.engine.EV_MOVE, 10.0, 10.0)
+        assert t.bar.captured()
 
-    // The release of that same press, if it does arrive, still never reaches the pane.
-    assert brex.window.bar_pointer(mut pane, mut bar, g, ui.engine.EV_UP, 10.0, 10.0)
-    assert !bar.captured()
+        // The release of that same press, if it does arrive, still never reaches the pane.
+        assert brex.window.bar_pointer(mut t, g, ui.engine.EV_UP, 10.0, 10.0)
+        assert !t.bar.captured()
+    }
 }
