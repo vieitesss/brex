@@ -4,6 +4,13 @@ namespace brex.layout
 pub const TERMINAL: str = "com.superlogical.terminal"
 
 @derive(Eq, std.Show)
+pub struct Tab {
+    pub window_id: str,
+    pub label: str,
+    pub active: bool,
+}
+
+@derive(Eq, std.Show)
 pub struct Focus {
     pub block_id: str,
     pub creator_name: str,
@@ -36,6 +43,46 @@ pub fn total_blocks(view: brex.rex.SessionView) -> u64 {
         for window in windows { total += blocks_in(window) }
     }
     total
+}
+
+priv const REX_WINDOW_PREFIX: str = "Window "
+priv const REX_ID_TAIL: u64 = 8u64
+
+/// Whether the label is Rex's automatic `Window ` plus the tail of this window's own ID.
+priv fn auto_label(window: brex.rex.Window) -> bool {
+    let label = window.label
+    if !label.starts_with(REX_WINDOW_PREFIX) { return false }
+    let id = window.window_id
+    let len = id.len()
+    let tail = if len > REX_ID_TAIL { len - REX_ID_TAIL } else { 0u64 }
+    let start = id.floor_char_boundary(tail)
+    let suffix = id[start..len]
+    let prefix_len = REX_WINDOW_PREFIX.len()
+    label.len() == prefix_len + suffix.len() && label[prefix_len..label.len()] == suffix
+}
+
+/// A tab's 1-based number when it has no name of its own, or Rex's automatic window name.
+fn tab_name(window: brex.rex.Window, index: u64) -> str {
+    if window.label != "" && !auto_label(window) { return window.label.clone() }
+    "${index}"
+}
+
+/// Every tab in Rex's order, with its label and whether it is active.
+pub fn tabs(view: brex.rex.SessionView) -> Vec<Tab> {
+    let out: Vec<Tab> = []
+    let windows = view.windows ?? []
+    let active = view.active_window_id.clone()
+
+    for n in 0..windows.len() {
+        let window = windows[n]
+        let label = tab_name(window, n + 1u64)
+        let is_active = match active {
+            .Some(id) => id == window.window_id,
+            .None => false,
+        }
+        out.push(Tab { window_id: window.window_id.clone(), label, active: is_active })
+    }
+    out
 }
 
 /// The active window, its 1-based tab index, and the total tab count.
@@ -128,10 +175,70 @@ test "focus picks the active tab's block and counts every layer" {
     assert !focused.is_terminal()
 }
 
-test "no windows means no focus and no blocks" {
+test "tabs keep Rex's order and mark the active one" {
+    let first = brex.rex.Window { window_id: "w1", label: "one" }
+    let second = brex.rex.Window { window_id: "w2", label: "work" }
+    let third = brex.rex.Window { window_id: "w3", label: "" }
+    let view = brex.rex.SessionView {
+        active_window_id: .Some("w2"),
+        windows: .Some([first, second, third]),
+    }
+    let tabs = tabs(view)
+    assert tabs.len() == 3u64
+    assert tabs[0].window_id == "w1" && tabs[0].label == "one" && !tabs[0].active
+    assert tabs[1].window_id == "w2" && tabs[1].label == "work" && tabs[1].active
+    assert tabs[2].window_id == "w3" && tabs[2].label == "3" && !tabs[2].active
+}
+
+test "unnamed or auto-named tabs show their number and other labels stay" {
+    let first = brex.rex.Window { window_id: "session-window-aaaa1111", label: "" }
+    let second = brex.rex.Window {
+        window_id: "session-window-bbbb2222",
+        label: "Window bbbb2222",
+        focused_block_id: .Some("b2"),
+        layers: .Some([layer("tiled", [block("b2", TERMINAL)])]),
+    }
+    let third = brex.rex.Window { window_id: "session-window-cccc3333", label: "Window bbbb2222" }
+    let fourth = brex.rex.Window { window_id: "session-window-dddd4444", label: "notes" }
+    let view = brex.rex.SessionView {
+        active_window_id: .Some("session-window-bbbb2222"),
+        windows: .Some([first, second, third, fourth]),
+    }
+    let tabs = tabs(view)
+    assert tabs[0].label == "1"
+    assert tabs[1].label == "2"
+    assert tabs[2].label == "Window bbbb2222"
+    assert tabs[3].label == "notes"
+
+    let focused = focus(view) ?? fail_test()
+    assert focused.tab_label == "Window bbbb2222"
+
+    let blank = brex.rex.SessionView {
+        active_window_id: .Some("w1"),
+        windows: .Some([brex.rex.Window {
+            window_id: "w1",
+            label: "",
+            focused_block_id: .Some("b1"),
+            layers: .Some([layer("tiled", [block("b1", TERMINAL)])]),
+        }]),
+    }
+    assert (focus(blank) ?? fail_test()).tab_label == ""
+}
+
+test "no windows means no focus, no blocks, and no tabs" {
     let view = brex.rex.SessionView { active_window_id: .None, windows: .None }
     assert total_blocks(view) == 0u64
     assert focus(view) is .None
+    assert tabs(view).len() == 0u64
+}
+
+test "no active window leaves every tab unmarked" {
+    let view = brex.rex.SessionView {
+        active_window_id: .None,
+        windows: .Some([brex.rex.Window { window_id: "w1", label: "one" }]),
+    }
+    let tabs = tabs(view)
+    assert tabs.len() == 1u64 && !tabs[0].active
 }
 
 test "blocks count in every window and layer" {
