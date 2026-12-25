@@ -6,7 +6,6 @@ pub const TAB_NEW: str = "client.tab.new"
 priv const TAB_NEXT: str = "client.tab.next"
 priv const TAB_PREVIOUS: str = "client.tab.previous"
 priv const TAB_GOTO: str = "client.tab.goto"
-pub const TAB_SELECT: str = "client.tab.select"
 priv const TAB_CLOSE: str = "client.tab.close"
 priv const PANE_SPLIT: str = "pane.split"
 priv const PANE_FOCUS: str = "pane.focus"
@@ -197,7 +196,6 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     if action == TAB_NEXT { return switch_tab(mut rex, session, true)? }
     if action == TAB_PREVIOUS { return switch_tab(mut rex, session, false)? }
     if action == TAB_GOTO { return tab_goto(mut rex, session, view, action, args)? }
-    if action == TAB_SELECT { return tab_select(mut rex, session, view, args)? }
     if action == TAB_CLOSE { return close_tab(mut rex, session)? }
     if action == PANE_SPLIT { return pane_split(mut rex, session, view, action, args)? }
     if action == PANE_FOCUS { return pane_focus(mut rex, session, action, args)? }
@@ -282,11 +280,21 @@ priv fn is_client_action(action: str) -> bool {
     false
 }
 
-priv fn tab_new(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Effect
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let cwd = focused_cwd(mut rex, session, view)?
-    rex.new_window(session, shell_layout(cwd))?
-    return Effect.View
+pub fn tab_new(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let result = try {
+        let cwd = focused_cwd(mut rex, session, view)?
+        rex.new_window(session, shell_layout(cwd))?
+        Effect.View
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
+            complain(TAB_NEW, detail)
+            Effect.None
+        }
+        e => fail e,
+    }
+    return result
 }
 
 priv fn switch_tab(mut rex: brex.rex.Control, session: str, forward: bool) -> Effect
@@ -315,16 +323,8 @@ priv fn tab_goto(mut rex: brex.rex.Control, session: str, view: brex.rex.Session
     return Effect.View
 }
 
-pub fn tab_select_args(window_id: str) -> Option<std.json.Value> {
-    let object = std.json.object()
-    object.push("window_id", std.json.Value.Str { value: window_id.clone() })
-    return .Some(object.finish())
-}
-
-priv fn tab_select(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
-    args: Option<std.json.Value>) -> Effect
+pub fn tab_select(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView, window_id: str) -> Effect
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let window_id = arg_string(args, "window_id") ?? return Effect.View
     let windows = view.windows ?? []
     let present = {
         let found = false
@@ -753,15 +753,12 @@ test "select focuses the clicked window and refreshes when it is gone" {
         defer c.close()
 
         let view = tab_view()
-        let chosen = brex.actions.tab_select_args("w2")
-        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), brex.actions.TAB_SELECT, chosen)? is .View
+        assert brex.actions.tab_select(mut c, "s", view, "w2")? is .View
         assert sent_at(server, "session.focus_window", "{\"session_id\":\"s\",\"window_id\":\"w2\"}")
 
-        let missing = brex.actions.tab_select_args("w9")
-        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), brex.actions.TAB_SELECT, missing)? is .View
+        assert brex.actions.tab_select(mut c, "s", view, "w9")? is .View
 
-        let stale = brex.actions.tab_select_args("w1")
-        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), brex.actions.TAB_SELECT, stale)? is .View
+        assert brex.actions.tab_select(mut c, "s", view, "w1")? is .View
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         assert c.next_id == 3u64
     }

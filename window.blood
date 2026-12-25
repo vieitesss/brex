@@ -1026,19 +1026,12 @@ fn Input.poll(mut i: Input, win: ui.Window, wait: u64) needs { ui.WindowHost } {
     i.used = false
 }
 
-priv fn no_key() -> brex.keys.Key {
-    brex.keys.Key {
-        mods: brex.keys.Mods { super: false, shift: false, alt: false, ctrl: false },
-        char: .None,
-        name: "",
-        repeat: false,
-    }
-}
-
 priv enum Taken {
     Closed,
     Done,
     Action { action: str, args: Option<std.json.Value>, key: brex.keys.Key, prefix: Vec<str> },
+    SelectTab(str),
+    NewTab,
 }
 
 /// Routes buffered events until an action appears or the batch ends.
@@ -1091,21 +1084,10 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
                 if bar_pointer(mut t, g, event.kind, px, area_y) { continue }
                 if event.kind == ui.engine.EV_DOWN {
                     match target {
-                        .Plus => return Taken.Action {
-                            action: brex.actions.TAB_NEW.clone(),
-                            args: .None,
-                            key: no_key(),
-                            prefix: [],
-                        },
+                        .Plus => return Taken.NewTab,
                         .Tab { index } => {
                             if tabs[index].active { continue }
-                            let window_id = tabs[index].window_id.clone()
-                            return Taken.Action {
-                                action: brex.actions.TAB_SELECT.clone(),
-                                args: brex.actions.tab_select_args(window_id),
-                                key: no_key(),
-                                prefix: [],
-                            }
+                            return Taken.SelectTab(tabs[index].window_id.clone())
                         }
                         .None => {}
                     }
@@ -1264,6 +1246,23 @@ priv fn service_rex(
     drain_performs(mut live, mut input, shortcuts, mut rex, mut typed, now, open)?
 }
 
+/// Loads the fit and types earlier keys before an action; false closes the window.
+priv fn send_keys_first(mut live: Live, mut rex: brex.rex.Control, mut input: Input,
+    mut typed: std.bytes.Bytes, now: u64,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> bool
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    match load_fit_and_type(mut live.terminal, mut rex, mut input, mut typed, now)? {
+        .Done => {}
+        .Close => return false,
+        .Refresh(seen) => {
+            live.state.view = seen
+            if !follow_view(mut live, mut rex, mut input, open)? { return false }
+        }
+    }
+    true
+}
+
 /// Runs the buffered host events, performing shortcuts and following the view between them.
 /// Keys before a shortcut fit, own, and write to the terminal that had the focus; keys after
 /// reach the new one.
@@ -1286,27 +1285,31 @@ fn drive_events(
 
         let taken = input.take(mut shortcuts, mut live.win, mut scene, mut live.terminal,
             live.state.tabs, mut live.state.tabs_bar, mut typed, now)
-        match taken {
+        let effect = match taken {
             .Closed => return Driven.Closed,
             .Done => return Driven.Done,
             .Action { action, args, key, prefix } => {
-                match load_fit_and_type(mut live.terminal, mut rex, mut input, mut typed, now)? {
-                    .Done => {}
-                    .Close => return Driven.Closed,
-                    .Refresh(seen) => {
-                        live.state.view = seen
-                        if !follow_view(mut live, mut rex, mut input, open)? {
-                            return Driven.Closed
-                        }
-                    }
-                }
-
-                let effect = brex.actions.perform_bound(mut rex, live.state.session,
-                    live.state.view, shortcuts, action, args, key, prefix)?
-                if !apply_effect(mut live, mut input, shortcuts, mut rex, mut typed, effect, now, open)? {
+                if !send_keys_first(mut live, mut rex, mut input, mut typed, now, open)? {
                     return Driven.Closed
                 }
+                brex.actions.perform_bound(mut rex, live.state.session,
+                    live.state.view, shortcuts, action, args, key, prefix)?
             }
+            .SelectTab(window_id) => {
+                if !send_keys_first(mut live, mut rex, mut input, mut typed, now, open)? {
+                    return Driven.Closed
+                }
+                brex.actions.tab_select(mut rex, live.state.session, live.state.view, window_id)?
+            }
+            .NewTab => {
+                if !send_keys_first(mut live, mut rex, mut input, mut typed, now, open)? {
+                    return Driven.Closed
+                }
+                brex.actions.tab_new(mut rex, live.state.session, live.state.view)?
+            }
+        }
+        if !apply_effect(mut live, mut input, shortcuts, mut rex, mut typed, effect, now, open)? {
+            return Driven.Closed
         }
     }
 }
@@ -3377,10 +3380,7 @@ test "clicking a tab or + leaves terminal input unused" {
         input.pending = 1u64
         let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut t, tabs, mut bar, mut typed, 0u64)
         match taken {
-            .Action { action, args, .. } => {
-                assert action == brex.actions.TAB_SELECT
-                assert args is .Some(_)
-            }
+            .SelectTab(window_id) => assert window_id == "w2",
             _ => assert false,
         }
         assert !input.used
@@ -3390,13 +3390,7 @@ test "clicking a tab or + leaves terminal input unused" {
         room2[0] = pointer_event(ui.engine.EV_DOWN, 300.0 - brex.tabbar.PLUS_WIDTH / 2.0, y)
         plus.pending = 1u64
         let taken2 = brex.window.Input.take(mut plus, mut shortcuts, mut win, mut scene, mut t, tabs, mut bar, mut typed, 0u64)
-        match taken2 {
-            .Action { action, args, .. } => {
-                assert action == brex.actions.TAB_NEW
-                assert args is .None
-            }
-            _ => assert false,
-        }
+        assert taken2 is .NewTab
         assert !plus.used
         assert typed.is_empty()
     }
