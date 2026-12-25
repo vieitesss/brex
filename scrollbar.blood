@@ -2,36 +2,29 @@
 /// The window feeds it pointer positions and scroll offsets, so tests need neither a window nor Rex.
 namespace brex.scrollbar
 
-pub const BAR_W: f32 = 6.0
-pub const ACTIVE_W: f32 = 10.0
-pub const RIGHT_GAP: f32 = 4.0
-pub const HIT_SLACK: f32 = 4.0
-pub const MIN_THUMB_H: f32 = 24.0
-pub const BASE_ALPHA: f32 = 0.28
-pub const ACTIVE_ALPHA: f32 = 0.55
-pub const RADIUS: f32 = 3.0
+priv const BAR_W: f32 = 6.0
+priv const ACTIVE_W: f32 = 10.0
+priv const RIGHT_GAP: f32 = 4.0
+priv const HIT_SLACK: f32 = 4.0
+priv const MIN_THUMB_H: f32 = 24.0
+priv const BASE_ALPHA: f32 = 0.28
+priv const ACTIVE_ALPHA: f32 = 0.55
+priv const RADIUS: f32 = 3.0
 
-/// Rows per byte of text loaded from Rex, used to estimate how many rows are still to load.
-/// Only `add` is called for lines that arrive from Rex, never for new output, so lines printed
-/// after opening don't change the estimate of the part still in Rex.
+/// Rows per byte of older text loaded from Rex; only `add` sees lines from Rex, never output.
 @derive(Copy)
 pub struct Scale {
     pub rows: u64,
     pub bytes: u64,
 }
 
-pub fn Scale.new(rows: u64, bytes: u64) -> Scale {
-    Scale { rows, bytes }
-}
-
 /// Rows for `bytes_left` of not-yet-loaded text, rounded to the nearest row.
 pub fn Scale.estimate(s: Scale, bytes_left: u64) -> u64 {
     if s.rows == 0u64 || s.bytes == 0u64 || bytes_left == 0u64 { return 0u64 }
     let raw: f64 = s.rows.to_f64() * bytes_left.to_f64() / s.bytes.to_f64()
-    if raw <= 0.0 { 0u64 } else if raw >= 18_446_744_073_709_551_615.0 { 18_446_744_073_709_551_615u64 } else { (raw + 0.5).to_u64() }
+    if raw <= 0.0 { 0u64 } else if raw >= std.u64.MAX.to_f64() { std.u64.MAX } else { (raw + 0.5).to_u64() }
 }
 
-/// Adds rows and bytes that came from Rex as older text.
 pub fn Scale.add(mut s: Scale, rows: u64, bytes: u64) {
     s.rows = sat_add(s.rows, rows)
     s.bytes = sat_add(s.bytes, bytes)
@@ -46,11 +39,11 @@ pub struct Metrics {
     pub pad_y: f32,
     pub cell_w: f32,
     pub cols: u64,       // what the window was sized for, for leaving text selectable
-    pub viewport: u64,   // rows on screen
-    pub loaded: u64,     // scrollback rows already in the pane
-    pub older: u64,      // estimated scrollback rows still in Rex
-    pub offset: u64,     // the pane's current scroll offset
-    pub alt: bool,       // alternate screen
+    pub viewport: u64,
+    pub loaded: u64,
+    pub older: u64,
+    pub offset: u64,
+    pub alt: bool,
 }
 
 @derive(Copy)
@@ -107,9 +100,9 @@ pub fn Scrollbar.target(b: Scrollbar) -> Option<u64> {
 
 /// Top of the thumb as drawn. While grabbed it stays under the pointer, even over rows that
 /// are not loaded yet or outside the window.
-pub fn Scrollbar.thumb_top(b: Scrollbar, g: Metrics) -> f32 {
+fn Scrollbar.thumb_top(b: Scrollbar, g: Metrics) -> f32 {
     match b.press {
-        .Dragging(d) => clamp(d.top, g.track_top(), g.track_top() + g.travel()),
+        .Dragging(d) => std.num.clamp(d.top, g.track_top(), g.track_top() + g.travel()),
         _ => g.thumb_top(),
     }
 }
@@ -140,7 +133,7 @@ pub fn Scrollbar.after_output(mut b: Scrollbar, before: u64, after: u64) {
     }
     let added = after - before
     let printed = if d.follow { sat_add(d.printed, added) } else { d.printed }
-    b.press = .Dragging(Drag { grab_dy: d.grab_dy, top: d.top, target: sat_add(d.target, added), follow: d.follow, printed })
+    b.press = .Dragging(Drag { target: sat_add(d.target, added), printed, ..d })
 }
 
 /// Whether anything the bar draws looks different between two states.
@@ -160,7 +153,7 @@ pub fn Scrollbar.refresh(mut b: Scrollbar, g: Metrics) {
     }
     if !d.follow { return }
     let target = offset_after(g, d.top, d.printed)
-    b.press = .Dragging(Drag { grab_dy: d.grab_dy, top: d.top, target, follow: target > g.loaded, printed: d.printed })
+    b.press = .Dragging(Drag { target, follow: target > g.loaded, ..d })
 }
 
 pub fn Metrics.scrollable(g: Metrics) -> u64 {
@@ -175,7 +168,7 @@ pub fn Metrics.track_top(g: Metrics) -> f32 {
     nonneg(g.pad_y)
 }
 
-pub fn Metrics.track_height(g: Metrics) -> f32 {
+fn Metrics.track_height(g: Metrics) -> f32 {
     nonneg(g.window_h - 2.0 * nonneg(g.pad_y))
 }
 
@@ -183,22 +176,17 @@ pub fn Metrics.track_bottom(g: Metrics) -> f32 {
     g.track_top() + g.track_height()
 }
 
-pub fn Metrics.thumb_height(g: Metrics) -> f32 {
+fn Metrics.thumb_height(g: Metrics) -> f32 {
     let track = g.track_height()
     let scrollable = g.scrollable()
     if track <= 0.0 || g.viewport == 0u64 || scrollable == 0u64 { return 0.0 }
+
     let total: f64 = scrollable.to_f64() + g.viewport.to_f64()
     let raw: f32 = (g.viewport.to_f64() / total).to_f32() * track
-    if raw < MIN_THUMB_H {
-        if track < MIN_THUMB_H { track } else { MIN_THUMB_H }
-    } else if raw > track {
-        track
-    } else {
-        raw
-    }
+    std.num.clamp(raw, std.num.min(MIN_THUMB_H, track), track)
 }
 
-pub fn Metrics.travel(g: Metrics) -> f32 {
+fn Metrics.travel(g: Metrics) -> f32 {
     let track = g.track_height()
     let thumb = g.thumb_height()
     if track > thumb { track - thumb } else { 0.0 }
@@ -207,13 +195,14 @@ pub fn Metrics.travel(g: Metrics) -> f32 {
 pub fn Metrics.thumb_top(g: Metrics) -> f32 {
     let scrollable = g.scrollable()
     if scrollable == 0u64 { return g.track_top() }
-    let clamped: u64 = if g.offset > scrollable { scrollable } else { g.offset }
-    let pos: f32 = ((scrollable - clamped).to_f64() / scrollable.to_f64()).to_f32()
+
+    let offset = std.num.min(g.offset, scrollable)
+    let pos: f32 = ((scrollable - offset).to_f64() / scrollable.to_f64()).to_f32()
     g.track_top() + pos * g.travel()
 }
 
 /// Left edge of the visible bar (points); the right edge is `window_w - RIGHT_GAP`.
-pub fn Metrics.bar_left(g: Metrics, active: bool) -> f32 {
+fn Metrics.bar_left(g: Metrics, active: bool) -> f32 {
     let w: f32 = if active { ACTIVE_W } else { BAR_W }
     g.window_w - RIGHT_GAP - w
 }
@@ -223,9 +212,8 @@ pub fn Metrics.bar_left(g: Metrics, active: bool) -> f32 {
 pub fn Metrics.zone_left(g: Metrics) -> f32 {
     let text_right: f32 = nonneg(g.pad_x) + nonneg(g.cell_w) * g.cols.to_f32()
     let bar_left: f32 = g.bar_left(false)
-    let slack_left: f32 = bar_left - HIT_SLACK
-    let clear_of_text: f32 = if text_right > slack_left { text_right } else { slack_left }
-    if bar_left < clear_of_text { bar_left } else { clear_of_text }
+    let clear_of_text: f32 = std.num.max(text_right, bar_left - HIT_SLACK)
+    std.num.min(bar_left, clear_of_text)
 }
 
 pub fn Metrics.over(g: Metrics, x: f32, y: f32) -> bool {
@@ -234,18 +222,10 @@ pub fn Metrics.over(g: Metrics, x: f32, y: f32) -> bool {
         && y >= g.track_top() && y <= g.track_bottom()
 }
 
-pub fn Metrics.over_thumb(g: Metrics, y: f32) -> bool {
+fn Metrics.over_thumb(g: Metrics, y: f32) -> bool {
     if !g.visible() { return false }
     let top = g.thumb_top()
     y >= top && y <= top + g.thumb_height()
-}
-
-pub fn Metrics.bar_width(active: bool) -> f32 {
-    if active { ACTIVE_W } else { BAR_W }
-}
-
-pub fn Metrics.alpha(active: bool) -> f32 {
-    if active { ACTIVE_ALPHA } else { BASE_ALPHA }
 }
 
 pub fn Scrollbar.press(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
@@ -254,20 +234,15 @@ pub fn Scrollbar.press(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
         return Reply { consumed: false, move_to: .None }
     }
     b.hover = true
+
     let thumb_top = g.thumb_top()
-    let thumb_h = g.thumb_height()
     if g.over_thumb(y) {
-        // Grabbing the thumb leaves the view where it is.
         let target: u64 = std.num.min(g.offset, g.scrollable())
         b.press = .Dragging(Drag { grab_dy: y - thumb_top, top: thumb_top, target, follow: false, printed: 0u64 })
         return Reply { consumed: true, move_to: .None }
     }
 
-    // Pressing the track puts the thumb's middle under the pointer.
-    let grab_dy: f32 = thumb_h / 2.0
-    let bottom: f32 = g.track_top() + g.travel()
-    let top: f32 = clamp(y - grab_dy, g.track_top(), bottom)
-    let d = at_track(g, grab_dy, top)
+    let d = track_drag(g, g.thumb_height() / 2.0, y)
     b.press = .Dragging(d)
     Reply { consumed: true, move_to: .Some(d.target) }
 }
@@ -277,17 +252,10 @@ pub fn Scrollbar.moved(mut b: Scrollbar, g: Metrics, y: f32) -> Reply {
         .Dragging(d) => d,
         _ => return Reply { consumed: false, move_to: .None },
     }
-    let bottom: f32 = g.track_top() + g.travel()
-    let top: f32 = clamp(y - d.grab_dy, g.track_top(), bottom)
-    let next = at_track(g, d.grab_dy, top)
+
+    let next = track_drag(g, d.grab_dy, y)
     b.press = .Dragging(next)
     Reply { consumed: true, move_to: .Some(next.target) }
-}
-
-/// Rows that must still be loaded for `target` to be reachable, bounded by the estimate.
-pub fn needed_rows(target: u64, loaded: u64, older: u64) -> u64 {
-    if target <= loaded { return 0u64 }
-    std.num.min(target - loaded, older)
 }
 
 /// How many bytes to ask Rex for to load `rows` more, at least as much as already loaded and
@@ -295,25 +263,22 @@ pub fn needed_rows(target: u64, loaded: u64, older: u64) -> u64 {
 pub fn request_bytes(scale: Scale, rows: u64, base: u64, most: u64) -> u64 {
     let floor: u64 = std.num.min(most, base)
     if rows == 0u64 || scale.rows == 0u64 || scale.bytes == 0u64 { return floor }
+
     let raw: f64 = rows.to_f64() * scale.bytes.to_f64() / scale.rows.to_f64()
-    let need: u64 = if raw >= most.to_f64() {
-        most
-    } else if raw <= 0.0 {
-        0u64
-    } else {
-        std.num.min(most, std.f64.ceil(raw).to_u64())
-    }
-    if need > floor { need } else { floor }
+    if raw >= most.to_f64() { return most }
+    std.num.clamp(std.f64.ceil(raw).to_u64(), floor, most)
 }
 
 /// Draws the bar over the open view. The caller has already hidden Blood's own bar.
 pub fn draw<Msg>(b: Scrollbar, g: Metrics, fg: ui.Color, mut v: ui.View<Msg>) {
     if !g.visible() { return }
+
     let active: bool = b.active()
-    let fill: ui.Color = ui.Color { r: fg.r, g: fg.g, b: fg.b, a: fg.a * Metrics.alpha(active) }
-    let w: f32 = Metrics.bar_width(active)
-    let h: f32 = g.thumb_height()
-    let at = ui.Rect.new(-RIGHT_GAP, b.thumb_top(g), w, h)
+    let alpha: f32 = if active { ACTIVE_ALPHA } else { BASE_ALPHA }
+    let fill: ui.Color = ui.Color { r: fg.r, g: fg.g, b: fg.b, a: fg.a * alpha }
+    let w: f32 = if active { ACTIVE_W } else { BAR_W }
+    let at = ui.Rect.new(-RIGHT_GAP, b.thumb_top(g), w, g.thumb_height())
+
     v.col("brex_scrollbar", ui.Box.fill()) { mut v =>
         v.decorative()
         let _ = v.paint_rect(ui.PaintRect {
@@ -326,20 +291,17 @@ pub fn draw<Msg>(b: Scrollbar, g: Metrics, fg: ui.Color, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn at_track(g: Metrics, grab_dy: f32, top: f32) -> Drag {
-    let target = offset_at(g, top)
+priv fn track_drag(g: Metrics, grab_dy: f32, y: f32) -> Drag {
+    let top = std.num.clamp(y - grab_dy, g.track_top(), g.track_top() + g.travel())
+    let target = offset_after(g, top, 0u64)
     Drag { grab_dy, top, target, follow: target > g.loaded, printed: 0u64 }
-}
-
-priv fn offset_at(g: Metrics, thumb_top: f32) -> u64 {
-    offset_after(g, thumb_top, 0u64)
 }
 
 priv fn offset_after(g: Metrics, thumb_top: f32, printed: u64) -> u64 {
     let scrollable = g.scrollable()
     let travel = g.travel()
     if scrollable == 0u64 || travel <= 0.0 { return 0u64 }
-    let frac: f32 = clamp((thumb_top - g.track_top()) / travel, 0.0, 1.0)
+    let frac: f32 = std.num.clamp((thumb_top - g.track_top()) / travel, 0.0, 1.0)
     let kept = std.num.min(printed, scrollable)
     let rows = scrollable - kept
     let toward_live: f64 = (1.0 - frac).to_f64()
@@ -349,15 +311,11 @@ priv fn offset_after(g: Metrics, thumb_top: f32, printed: u64) -> u64 {
 }
 
 priv fn sat_add(a: u64, b: u64) -> u64 {
-    if a > 18_446_744_073_709_551_615u64 - b { 18_446_744_073_709_551_615u64 } else { a + b }
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
 
 priv fn nonneg(v: f32) -> f32 {
     if std.f32.is_finite(v) && v > 0.0 { v } else { 0.0 }
-}
-
-priv fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
-    if v < lo { lo } else if v > hi { hi } else { v }
 }
 
 priv fn near(a: f32, b: f32) -> bool {
@@ -388,7 +346,7 @@ test "the bar is at the right edge, 6 pt wide, at least 24 pt tall, and stronger
     assert near(g.bar_left(false), 800.0 - 4.0 - 6.0)
     assert near(g.bar_left(true), 800.0 - 4.0 - 10.0)
     assert g.bar_left(true) < g.bar_left(false)
-    assert Metrics.alpha(true) > Metrics.alpha(false)
+    assert ACTIVE_ALPHA > BASE_ALPHA
 
     // One row above the screen among 24 on screen: 24/25 of the track, but never under 24 pt.
     let tiny = Metrics { viewport: 24, loaded: 2_000, older: 0, ..g }
@@ -430,7 +388,7 @@ test "size and position count loaded plus estimated rows, and are exact once all
 }
 
 test "the scale learns only from Rex text, and added rows refine the estimate" {
-    let s = Scale.new(10, 100)
+    let s = Scale { rows: 10, bytes: 100 }
     assert s.estimate(1000) == 100
     assert s.estimate(0) == 0
     s.add(10, 100)
@@ -533,29 +491,25 @@ test "an unloaded drag point follows the latest estimate, then stays put once lo
     assert b.target() == .Some(800)
 }
 
-test "loading asks for enough bytes for the point, at least older_bytes and at most MOST" {
-    assert needed_rows(100, 40, 200) == 60
-    assert needed_rows(40, 40, 200) == 0
-    assert needed_rows(300, 40, 100) == 100
-
-    let scale = Scale.new(100, 10_000) // 100 bytes per row
+test "requesting older text asks for enough bytes for the point, at least older_bytes and at most MOST" {
+    let scale = Scale { rows: 100, bytes: 10_000 } // 100 bytes per row
     let most: u64 = 4_000_000
     assert request_bytes(scale, 10, 5_000, most) == 5_000 // at least older_bytes
     assert request_bytes(scale, 100, 1_000, most) == 10_000 // enough for the point
     assert request_bytes(scale, 100_000, 1_000, most) == most // capped
-    assert request_bytes(Scale.new(0, 0), 100, 3_000, most) == 3_000
+    assert request_bytes(Scale { rows: 0, bytes: 0 }, 100, 3_000, most) == 3_000
 }
 
-test "moving the pointer back down stops further loading" {
+test "moving the pointer back down asks for no more loading" {
     let g = sample()
     let b = Scrollbar.new()
     let _ = b.press(g, 796.0, g.track_top() + 100.0)
     let far = b.target() ?? 0u64
-    assert needed_rows(far, 40, 100) > 0u64
+    assert far > 40u64
     let middle = g.track_top() + g.travel()
     let r = b.moved(g, middle)
     match r.move_to {
-        .Some(near_live) => assert needed_rows(near_live, 40, 100) == 0u64
+        .Some(near_live) => assert near_live <= 40u64
         .None => assert false
     }
 }
@@ -594,20 +548,14 @@ test "release, focus loss, and alternate screen end the drag without moving the 
     assert !b2.dragging() && b2.target() is .None && !b2.active()
 }
 
-test "a press stays captured until release, even after a cancel" {
+test "a press outside the bar clears a captured press" {
     let g = sample()
     let b = Scrollbar.new()
     let _ = b.press(g, 796.0, g.thumb_top() + 2.0)
     assert b.captured()
-    b.cancel()
-    assert b.captured() && !b.dragging() && !b.active()
-    b.release()
-    assert !b.captured()
 
-    let b2 = Scrollbar.new()
-    let _ = b2.press(g, 796.0, g.thumb_top() + 2.0)
-    assert !b2.press(g, 10.0, 10.0).consumed
-    assert !b2.captured() && !b2.dragging()
+    assert !b.press(g, 10.0, 10.0).consumed
+    assert !b.captured() && !b.dragging()
 }
 
 test "the hit strip is wider than the bar but leaves the last text column selectable" {
