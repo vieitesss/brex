@@ -508,7 +508,7 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
     let poll = brex.rex.ControlPoll.open(rex)?
     defer poll.close()
 
-    let input = Input.with_shortcuts(window, move shortcuts)
+    let input = Input.new(window)
     update_title(mut state, mut win, terminal)
     win.set_visible(true)
     let drawn_at: u64 = 0
@@ -544,7 +544,7 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         if !terminal.ended && terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
         input.poll(win, wait)
         let typed = std.bytes.Bytes.new()
-        let driven = drive_events(mut input, mut win, mut scene, mut terminal, mut watches, mut rex, mut state, mut typed, std.sys.Clock.now(),
+        let driven = drive_events(mut input, mut shortcuts, mut win, mut scene, mut terminal, mut watches, mut rex, mut state, mut typed, std.sys.Clock.now(),
             { block, mut open_rex, mut open_win =>
                 attempt_open(path, session, mut open_win, mut open_rex, block)
             })?
@@ -919,7 +919,6 @@ priv struct Input {
     window: (f32, f32),       // its size
     window_reported: bool,    // the window has told us its size
     used: bool,               // the current batch typed or clicked in the terminal
-    shortcuts: brex.actions.Shortcuts,
     pending: u64,             // events in `events` not yet routed
     at: u64,
 }
@@ -934,16 +933,9 @@ fn Input.new(window: (f32, f32)) -> Input {
         window,
         window_reported: false,
         used: false,
-        shortcuts: brex.actions.Shortcuts.from_bindings([]),
         pending: 0u64,
         at: 0u64,
     }
-}
-
-fn Input.with_shortcuts(window: (f32, f32), move shortcuts: brex.actions.Shortcuts) -> Input {
-    let input = Input.new(window)
-    input.shortcuts = shortcuts
-    return input
 }
 
 /// Polls up to `wait` ms for host events into the input buffer, resetting the batch.
@@ -965,7 +957,7 @@ priv enum Taken {
 
 /// Routes buffered events until an action appears or the batch ends.
 /// Adds what the events type into `typed`.
-fn Input.take(mut i: Input, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut t: Terminal, mut typed: std.bytes.Bytes, now: u64) -> Taken
+fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut t: Terminal, mut typed: std.bytes.Bytes, now: u64) -> Taken
     needs { ui.WindowHost } {
     let actions: Vec<ui.terminal.PaneAction> = []
     while i.at < i.pending {
@@ -991,7 +983,7 @@ fn Input.take(mut i: Input, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mu
             let (px, py) = i.pointer
             if bar_pointer(mut t, g, event.kind, px, py) { continue }
         }
-        match i.shortcuts.feed(brex.keys.event_to_bindings(event)) {
+        match shortcuts.feed(brex.keys.event_to_bindings(event)) {
             .Wait | .Swallow => {}
             .Forward { events } => {
                 for forwarded in events {
@@ -1029,6 +1021,7 @@ fn Input.feed_pane(mut i: Input, win: ui.Window, mut t: Terminal, event: ui.engi
 /// reach the new one.
 fn drive_events(
     mut input: Input,
+    mut shortcuts: brex.actions.Shortcuts,
     mut win: ui.Window,
     mut scene: ui.Scene<Nothing>,
     mut terminal: Terminal,
@@ -1042,7 +1035,7 @@ fn drive_events(
     needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     loop {
-        match input.take(mut win, mut scene, mut terminal, mut typed, now) {
+        match input.take(mut shortcuts, mut win, mut scene, mut terminal, mut typed, now) {
             .Closed => return Driven.Closed,
             .Done => return Driven.Done,
             .Action { action, args } => {
@@ -2046,7 +2039,7 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
             action: "client.tab.next",
         }]
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let input = brex.window.Input.new((300.0, 160.0))
 
         let prefix = ui.engine.HostEvent {
             kind: ui.engine.EV_KEY,
@@ -2094,7 +2087,7 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let watches = brex.window.Watches { wakes: [] }
-        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
             { block, mut _open_rex, mut _open_win =>
                 match optional_test_terminal(block) {
                     .Some(next) => return brex.window.Attempt.Opened(move next),
@@ -2124,7 +2117,7 @@ test "a shortcut alone does not take the terminal over" {
             action: "pane.zoom",
         }]
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let input = brex.window.Input.new((300.0, 160.0))
         let letter: u8 = 't'
         let event = ui.engine.HostEvent {
             kind: ui.engine.EV_TEXT,
@@ -2161,7 +2154,7 @@ test "a shortcut alone does not take the terminal over" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let watches = brex.window.Watches { wakes: [] }
-        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
             { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
         assert driven is .Done
         assert !input.used
@@ -2176,7 +2169,7 @@ test "a refused write before a shortcut rereads the view and carries on" {
             action: "pane.zoom",
         }]
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let input = brex.window.Input.new((300.0, 160.0))
         let letter: u8 = 't'
         let shortcut = ui.engine.HostEvent {
             kind: ui.engine.EV_TEXT,
@@ -2218,7 +2211,7 @@ test "a refused write before a shortcut rereads the view and carries on" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let watches = brex.window.Watches { wakes: [] }
-        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
             { block, mut _open_rex, mut _open_win =>
                 match optional_test_terminal(block) {
                     .Some(next) => return brex.window.Attempt.Opened(move next),
@@ -2243,7 +2236,7 @@ test "a session lost while flushing keys closes the window without an error" {
             action: "pane.zoom",
         }]
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let input = brex.window.Input.new((300.0, 160.0))
         let letter: u8 = 't'
         let shortcut = ui.engine.HostEvent {
             kind: ui.engine.EV_TEXT,
@@ -2280,7 +2273,7 @@ test "a session lost while flushing keys closes the window without an error" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let watches = brex.window.Watches { wakes: [] }
-        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
             { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
         assert driven is .Closed
         expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
@@ -2310,7 +2303,7 @@ test "a swap moves the window watches to the new stream" {
             action: "pane.zoom",
         }]
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let input = brex.window.Input.new((300.0, 160.0))
         let letter: u8 = 't'
         let shortcut = ui.engine.HostEvent {
             kind: ui.engine.EV_TEXT,
@@ -2346,7 +2339,7 @@ test "a swap moves the window watches to the new stream" {
 
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
-        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
+        let driven = brex.window.drive_events(mut input, mut shortcuts, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
             { block, mut _open_rex, mut _open_win =>
                 match optional_test_terminal(block) {
                     .Some(next) => return brex.window.Attempt.Opened(move next),
@@ -2366,7 +2359,7 @@ test "blur abandons a half-typed shortcut sequence and drops its keys" {
             action: "client.tab.next",
         }]
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let input = brex.window.Input.new((300.0, 160.0))
         let prefix = ui.engine.HostEvent {
             kind: ui.engine.EV_KEY,
             mods: raw_ctrl(),
@@ -2389,7 +2382,7 @@ test "blur abandons a half-typed shortcut sequence and drops its keys" {
         defer win.close()
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
-        let taken = brex.window.Input.take(mut input, mut win, mut scene, mut t, mut typed, 0u64)
+        let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut t, mut typed, 0u64)
         assert taken is .Done
         let typed_text = typed.to_str() catch { std.Malformed { .. } => { assert false; return } }
         assert typed_text == "c"
@@ -2403,7 +2396,7 @@ test "blur resets shortcut repeat state" {
             action: "client.tab.next",
         }]
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let input = brex.window.Input.new((300.0, 160.0))
         let letter: u8 = 't'
         let shortcut = ui.engine.HostEvent {
             kind: ui.engine.EV_TEXT,
@@ -2434,9 +2427,9 @@ test "blur resets shortcut repeat state" {
         defer win.close()
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
-        let first = brex.window.Input.take(mut input, mut win, mut scene, mut t, mut typed, 0u64)
+        let first = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut t, mut typed, 0u64)
         assert first is .Action { .. }
-        let second = brex.window.Input.take(mut input, mut win, mut scene, mut t, mut typed, 0u64)
+        let second = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut t, mut typed, 0u64)
         assert second is .Done
     }
 }
