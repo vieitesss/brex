@@ -63,7 +63,9 @@ pub struct Reply {
 priv struct Drag {
     grab_dy: f32, // pointer y minus thumb top when grabbed
     top: f32,     // where the grabbed thumb is drawn; follows the pointer
-    target: u64,  // wanted scroll offset; unchanged when total estimate shifts
+    target: u64,  // wanted scroll offset
+    follow: bool, // target is still above loaded rows, so reread the track's estimate
+    printed: u64, // rows printed while the pointer stays still, to keep the shown text
 }
 
 @derive(Copy)
@@ -127,13 +129,25 @@ pub fn Scrollbar.cancel(mut b: Scrollbar) {
 /// put; at the bottom (offset 0) the view follows new lines instead.
 pub fn Scrollbar.after_output(mut b: Scrollbar, before: u64, after: u64) {
     if before == 0u64 || after <= before { return }
-    match b.drag {
-        .Some(d) => {
-            let next = Drag { grab_dy: d.grab_dy, top: d.top, target: sat_add(d.target, after - before) }
-            b.drag = .Some(next)
-        }
-        .None => {}
+    let d = match b.drag {
+        .Some(d) => d,
+        .None => return,
     }
+    let added = after - before
+    let printed = if d.follow { sat_add(d.printed, added) } else { d.printed }
+    b.drag = .Some(Drag { grab_dy: d.grab_dy, top: d.top, target: sat_add(d.target, added), follow: d.follow, printed })
+}
+
+/// Rereads the pointer's place on the track after older rows joined. Once the point it asks
+/// for is loaded, the target stays put until the pointer moves again.
+pub fn Scrollbar.refresh(mut b: Scrollbar, g: Metrics) {
+    let d = match b.drag {
+        .Some(d) => d,
+        .None => return,
+    }
+    if !d.follow { return }
+    let target = offset_after(g, d.top, d.printed)
+    b.drag = .Some(Drag { grab_dy: d.grab_dy, top: d.top, target, follow: target > g.loaded, printed: d.printed })
 }
 
 pub fn Metrics.scrollable(g: Metrics) -> u64 {
@@ -234,7 +248,7 @@ pub fn Scrollbar.press(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
     if g.over_thumb(y) {
         // Grabbing the thumb leaves the view where it is.
         let target: u64 = std.num.min(g.offset, g.scrollable())
-        b.drag = .Some(Drag { grab_dy: y - thumb_top, top: thumb_top, target })
+        b.drag = .Some(Drag { grab_dy: y - thumb_top, top: thumb_top, target, follow: false, printed: 0u64 })
         return Reply { consumed: true, move_to: .None }
     }
 
@@ -242,9 +256,9 @@ pub fn Scrollbar.press(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
     let grab_dy: f32 = thumb_h / 2.0
     let bottom: f32 = g.track_top() + g.travel()
     let top: f32 = clamp(y - grab_dy, g.track_top(), bottom)
-    let target: u64 = offset_at(g, top)
-    b.drag = .Some(Drag { grab_dy, top, target })
-    Reply { consumed: true, move_to: .Some(target) }
+    let d = at_track(g, grab_dy, top)
+    b.drag = .Some(d)
+    Reply { consumed: true, move_to: .Some(d.target) }
 }
 
 pub fn Scrollbar.moved(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
@@ -254,9 +268,9 @@ pub fn Scrollbar.moved(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
     }
     let bottom: f32 = g.track_top() + g.travel()
     let top: f32 = clamp(y - d.grab_dy, g.track_top(), bottom)
-    let target: u64 = offset_at(g, top)
-    b.drag = .Some(Drag { grab_dy: d.grab_dy, top, target })
-    Reply { consumed: true, move_to: .Some(target) }
+    let next = at_track(g, d.grab_dy, top)
+    b.drag = .Some(next)
+    Reply { consumed: true, move_to: .Some(next.target) }
 }
 
 /// Rows that must still be loaded for `target` to be reachable, bounded by the estimate.
@@ -301,13 +315,24 @@ pub fn draw<Msg>(b: Scrollbar, g: Metrics, fg: ui.Color, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn at_track(g: Metrics, grab_dy: f32, top: f32) -> Drag {
+    let target = offset_at(g, top)
+    Drag { grab_dy, top, target, follow: target > g.loaded, printed: 0u64 }
+}
+
 priv fn offset_at(g: Metrics, thumb_top: f32) -> u64 {
+    offset_after(g, thumb_top, 0u64)
+}
+
+priv fn offset_after(g: Metrics, thumb_top: f32, printed: u64) -> u64 {
     let scrollable = g.scrollable()
     let travel = g.travel()
     if scrollable == 0u64 || travel <= 0.0 { return 0u64 }
     let frac: f32 = clamp((thumb_top - g.track_top()) / travel, 0.0, 1.0)
+    let kept = std.num.min(printed, scrollable)
+    let rows = scrollable - kept
     let toward_live: f64 = (1.0 - frac).to_f64()
-    let raw: f64 = toward_live * scrollable.to_f64()
+    let raw: f64 = toward_live * rows.to_f64() + kept.to_f64()
     let rounded: u64 = (raw + 0.5).to_u64()
     std.num.min(scrollable, rounded)
 }
@@ -476,6 +501,25 @@ test "a different estimate while grabbed does not move the drag target" {
     // The view still goes to the same offset; thumb follows when the pointer moves.
     let moved = b.moved(corrected, 796.0, track_y)
     assert moved.move_to is .Some(_)
+}
+
+test "an unloaded drag point follows the latest estimate, then stays put once loaded" {
+    let g = Metrics { loaded: 100, older: 900, offset: 0, ..sample() }
+    let b = Scrollbar.new()
+    let _ = b.press(g, 796.0, g.track_top())
+    assert b.target() == .Some(1_000)
+
+    let refined = Metrics { loaded: 300, older: 500, ..g }
+    b.refresh(refined)
+    assert b.target() == .Some(800)
+
+    let loaded = Metrics { loaded: 800, older: 0, ..g }
+    b.refresh(loaded)
+    assert b.target() == .Some(800)
+
+    let more_output = Metrics { loaded: 900, older: 100, ..g }
+    b.refresh(more_output)
+    assert b.target() == .Some(800)
 }
 
 test "loading asks for enough bytes for the point, at least older_bytes and at most MOST" {
