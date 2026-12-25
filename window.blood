@@ -2161,3 +2161,120 @@ test "a shortcut alone does not take the terminal over" {
         assert c.next_id == 3u64
     }
 }
+
+test "a refused write before a shortcut rereads the view and carries on" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
+            keys: ["ctrl+shift+t"],
+            action: "pane.zoom",
+        }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let letter: u8 = 't'
+        let shortcut = ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT,
+            mods: raw_ctrl() | HOST_SHIFT,
+            a: 0,
+            b: letter.to_i32(),
+            t_ns: 0u64,
+        }
+        let events: [ui.engine.HostEvent; 2] = [text_host('a'), shortcut]
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
+        for n in 0u64..2u64 { room[n] = events[n] }
+        input.pending = 2u64
+
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        t.block = "b1"
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1", "b2"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            failed(1, "not_found", "closed"),
+            ok(2, std.json.encode(view_of(2u64, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
+            ok(3, "{}"),
+            ok(4, std.json.encode(view_of(2u64, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut c, mut state, mut typed, 0u64,
+            { block, mut _open_rex, mut _open_win =>
+                match optional_test_terminal(block) {
+                    .Some(next) => return brex.window.Attempt.Opened(move next),
+                    .None => return brex.window.Attempt.Gone,
+                }
+            })?
+        assert driven is .Done { swapped: true }
+        assert t.block == "b2"
+        assert typed.is_empty()
+        expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.zoom_block", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+        assert c.next_id == 5u64
+    }
+}
+
+test "a session lost while flushing keys closes the window without an error" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
+            keys: ["ctrl+shift+t"],
+            action: "pane.zoom",
+        }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let letter: u8 = 't'
+        let shortcut = ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT,
+            mods: raw_ctrl() | HOST_SHIFT,
+            a: 0,
+            b: letter.to_i32(),
+            t_ns: 0u64,
+        }
+        let events: [ui.engine.HostEvent; 2] = [text_host('a'), shortcut]
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
+        for n in 0u64..2u64 { room[n] = events[n] }
+        input.pending = 2u64
+
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        t.block = "b1"
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([failed(1, "session_not_found", "gone")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut c, mut state, mut typed, 0u64,
+            { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
+        assert driven is .Closed
+        expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
+        assert c.next_id == 2u64
+    }
+}
