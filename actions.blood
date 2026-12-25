@@ -61,7 +61,7 @@ priv fn keymap_request() -> brex.rex.KeymapRequest {
 pub struct Shortcuts {
     matcher: brex.keys.Matcher,
     hash: str,
-    server_actions: Vec<str>,
+    server_actions: Vec<brex.rex.KeymapActionInfo>,
 }
 
 /// Asks Rex for the bindings and keeps the ones for the actions this module runs.
@@ -90,9 +90,7 @@ priv fn fetch(mut rex: brex.rex.Control) -> Option<Shortcuts>
 priv fn from_keymap(move bindings: Vec<brex.rex.KeymapBinding>,
     move actions: Vec<brex.rex.KeymapActionInfo>, hash: str) -> Shortcuts {
     let available = available_actions()
-    let names: Vec<str> = []
     for action in actions {
-        names.push(action.name.clone())
         available.push(action.name.clone())
     }
 
@@ -105,7 +103,7 @@ priv fn from_keymap(move bindings: Vec<brex.rex.KeymapBinding>,
             mode: binding.mode,
         })
     }
-    return Shortcuts { matcher: brex.keys.Matcher.new(move resolved, available), hash: hash.clone(), server_actions: names }
+    return Shortcuts { matcher: brex.keys.Matcher.new(move resolved, available), hash: hash.clone(), server_actions: move actions }
 }
 
 /// Builds shortcuts from already resolved bindings, keeping only our available actions.
@@ -142,6 +140,13 @@ pub fn Shortcuts.feed(mut s: Shortcuts, event: ui.engine.HostEvent) -> brex.keys
     return s.matcher.feed(event)
 }
 
+priv fn Shortcuts.is_block_action(s: Shortcuts, name: str) -> bool {
+    for action in s.server_actions {
+        if action.name == name { return action.kind == "block" }
+    }
+    false
+}
+
 /// What running one action means to the window.
 pub enum Effect {
     None,
@@ -152,11 +157,11 @@ pub enum Effect {
 
 /// Runs one resolved action, turning a refusal or bad arguments into a line on stderr.
 pub fn perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
-    action: str, args: Option<std.json.Value>) -> Effect
+    shortcuts: brex.actions.Shortcuts, action: str, args: Option<std.json.Value>) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let result = try {
-        run(mut rex, session, view, action, args)?
+        run(mut rex, session, view, shortcuts, action, args)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
@@ -170,15 +175,16 @@ pub fn perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionVi
 
 /// Runs a binding's action, forwarding its key when it is `client.key.forward`.
 pub fn perform_bound(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
-    action: str, args: Option<std.json.Value>, key: brex.keys.Key, prefix: Vec<str>) -> Effect
+    shortcuts: brex.actions.Shortcuts, action: str, args: Option<std.json.Value>,
+    key: brex.keys.Key, prefix: Vec<str>) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     if action == FORWARD { return forward_key(mut rex, session, key, prefix)? }
-    return perform(mut rex, session, view, action, args)?
+    return perform(mut rex, session, view, shortcuts, action, args)?
 }
 
 priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
-    action: str, args: Option<std.json.Value>) -> Effect
+    shortcuts: brex.actions.Shortcuts, action: str, args: Option<std.json.Value>) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     if action == FORWARD { return Effect.None }
@@ -197,7 +203,7 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     if action == PANE_CLOSE { return pane_close(mut rex, session, view)? }
     if action == PANE_SEND_KEY { return send_key(action, args) }
     if is_client_action(action) { return Effect.None }
-    return server_action(mut rex, session, view, action, args)?
+    return server_action(mut rex, session, view, shortcuts, action, args)?
 }
 
 /// Sends a key to Rex, with the keys before it in its sequence.
@@ -228,14 +234,14 @@ priv fn forward_key(mut rex: brex.rex.Control, session: str, key: brex.keys.Key,
 }
 
 priv fn server_action(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
-    action: str, args: Option<std.json.Value>) -> Effect
+    shortcuts: brex.actions.Shortcuts, action: str, args: Option<std.json.Value>) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let block_id: Option<str> = match brex.layout.focus(view) {
         .Some(focused) => .Some(focused.block_id),
         .None => .None,
     }
-    let sent_args: Option<std.json.Value> = if rex.is_block_action(action) { .None } else { args }
+    let sent_args: Option<std.json.Value> = if shortcuts.is_block_action(action) { .None } else { args }
     let wanted = rex.action(session, block_id, action, sent_args, "key")?
 
     let pending: Vec<brex.rex.ClientAction> = []
@@ -249,7 +255,7 @@ priv fn server_action(mut rex: brex.rex.Control, session: str, view: brex.rex.Se
 
 /// Performs another client's `client.perform` request when we know the action and session.
 pub fn serve_perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
-    request: brex.rex.PerformRequest) -> Effect
+    shortcuts: brex.actions.Shortcuts, request: brex.rex.PerformRequest) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let same_session = match request.session_id.clone() {
@@ -262,7 +268,7 @@ pub fn serve_perform(mut rex: brex.rex.Control, session: str, view: brex.rex.Ses
         return Effect.None
     }
 
-    let effect = perform(mut rex, session, view, request.action, request.args)?
+    let effect = perform(mut rex, session, view, shortcuts, request.action, request.args)?
     rex.reply_result(request.call_id, std.json.Value.Null)?
     return effect
 }
@@ -593,6 +599,10 @@ priv fn tab_view() -> brex.rex.SessionView {
     }
 }
 
+priv fn no_shortcuts() -> brex.actions.Shortcuts {
+    return brex.actions.Shortcuts.from_bindings([])
+}
+
 test "opening a window sends the keymap request with its actions, default layer, and all server actions" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([ok(1, "{\"bindings\":[]}")])?
@@ -642,7 +652,7 @@ test "new tab asks for the focused directory and opens a shell window there" {
         defer c.close()
 
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "client.tab.new", .None)? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.new", .None)? is .View
         assert sent_at(server, "com.superlogical.terminal.process", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{}}")
         assert sent_at(server, "session.new_window", "{\"session_id\":\"s\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":\"/work/src\"}}}}")
     }
@@ -655,7 +665,7 @@ test "new tab without a known directory asks Rex's default" {
         defer c.close()
 
         let view = test_view("b1", "com.superlogical.other", ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "client.tab.new", .None)? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.new", .None)? is .View
         assert sent_at(server, "session.new_window", "{\"session_id\":\"s\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}")
     }
 }
@@ -673,15 +683,15 @@ test "next, previous, close, zoom, and pane close send their exact calls" {
         defer c.close()
 
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "client.tab.next", .None)? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.next", .None)? is .View
         assert sent_at(server, "session.focus_next_window", "{\"session_id\":\"s\",\"wrap\":true}")
-        assert brex.actions.perform(mut c, "s", view, "client.tab.previous", .None)? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.previous", .None)? is .View
         assert sent_at(server, "session.focus_previous_window", "{\"session_id\":\"s\",\"wrap\":true}")
-        assert brex.actions.perform(mut c, "s", view, "client.tab.close", .None)? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.close", .None)? is .View
         assert sent_at(server, "session.close_window", "{\"session_id\":\"s\",\"undoable\":true}")
-        assert brex.actions.perform(mut c, "s", view, "pane.zoom", .None)? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.zoom", .None)? is .View
         assert sent_at(server, "session.zoom_block", "{\"session_id\":\"s\"}")
-        assert brex.actions.perform(mut c, "s", view, "pane.close", .None)? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.close", .None)? is .View
         assert sent_at(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"undoable\":true}")
     }
 }
@@ -693,11 +703,11 @@ test "goto focuses the numbered tab and does nothing for a tab that is not there
         defer c.close()
 
         let view = tab_view()
-        assert brex.actions.perform(mut c, "s", view, "client.tab.goto", args_of("index", "2"))? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.goto", args_of("index", "2"))? is .View
         assert sent_at(server, "session.focus_window", "{\"session_id\":\"s\",\"window_id\":\"w2\"}")
 
-        assert brex.actions.perform(mut c, "s", view, "client.tab.goto", args_of("index", "3"))? is .None
-        assert brex.actions.perform(mut c, "s", view, "client.tab.goto", args_of("index", "0"))? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.goto", args_of("index", "3"))? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.goto", args_of("index", "0"))? is .None
         assert c.next_id == 2u64
     }
 }
@@ -715,7 +725,7 @@ test "split maps direction to axis and side, with the focused directory" {
         defer c.close()
 
         let terminal = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", terminal, "pane.split", args_of("direction", "\"right\""))? is .View
+        assert brex.actions.perform(mut c, "s", terminal, no_shortcuts(), "pane.split", args_of("direction", "\"right\""))? is .View
         assert sent_at(server, "com.superlogical.terminal.process", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{}}")
         assert sent_at(server, "session.new_split", "{\"session_id\":\"s\",\"direction\":\"horizontal\",\"side\":\"after\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":\"/work\"}}},\"focus\":true}")
 
@@ -727,7 +737,7 @@ test "split maps direction to axis and side, with the focused directory" {
             "{\"session_id\":\"s\",\"direction\":\"vertical\",\"side\":\"before\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}},\"focus\":true}",
         ]
         for i in 0u64..3u64 {
-            assert brex.actions.perform(mut c, "s", other, "pane.split", args_of("direction", cases[i]))? is .View
+            assert brex.actions.perform(mut c, "s", other, no_shortcuts(), "pane.split", args_of("direction", cases[i]))? is .View
             assert sent_at(server, "session.new_split", expected[i])
         }
     }
@@ -748,7 +758,7 @@ test "pane focus sends each direction to Rex" {
         for direction in ["left", "right", "up", "down"] {
             let arg = std.json.object()
             arg.push("direction", .Str { value: direction.clone() })
-            assert brex.actions.perform(mut c, "s", view, "pane.focus", .Some(arg.finish()))? is .View
+            assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.focus", .Some(arg.finish()))? is .View
             assert sent_at(server, "session.focus_direction", "{\"session_id\":\"s\",\"direction\":\"${direction}\"}")
         }
     }
@@ -761,8 +771,8 @@ test "actions that do nothing make no request" {
         defer c.close()
 
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "pane.resize", args_of("direction", "\"left\""))? is .None
-        assert brex.actions.perform(mut c, "s", view, "client.key.forward", .None)? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.resize", args_of("direction", "\"left\""))? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.key.forward", .None)? is .None
         assert c.next_id == 1u64
     }
 }
@@ -774,15 +784,15 @@ test "a refused action or unreadable arguments leave the window running and prin
         defer c.close()
 
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "pane.zoom", .None)? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.zoom", .None)? is .None
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: pane.zoom: not_found: gone now\n"
         std.sys.Stdio.Capture.clear_stderr()
 
-        assert brex.actions.perform(mut c, "s", view, "pane.split", args_of("direction", "\"sideways\""))? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.split", args_of("direction", "\"sideways\""))? is .None
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: pane.split: direction must be left, right, up, or down\n"
         std.sys.Stdio.Capture.clear_stderr()
 
-        assert brex.actions.perform(mut c, "s", view, "client.tab.goto", args_of("index", "x"))? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.goto", args_of("index", "x"))? is .None
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: client.tab.goto: index must be a positive whole number\n"
         assert c.next_id == 2u64
     }
@@ -805,7 +815,7 @@ test "ctrl+space d forwards the last key with its prefix in a client.key request
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform_bound(mut c, "s", view, action, .None, key, prefix)? is .None
+        assert brex.actions.perform_bound(mut c, "s", view, shortcuts, action, .None, key, prefix)? is .None
         assert sent_at(server, "client.key", "{\"session_id\":\"s\",\"key\":{\"key\":\"key_d\",\"mods\":\"\",\"consumed_mods\":\"\",\"text\":\"d\",\"unshifted_codepoint\":100,\"composing\":false,\"action\":\"press\"},\"prefix\":[\"ctrl+space\"]}")
     }
 }
@@ -820,14 +830,14 @@ test "a server action runs its client actions in order and skips unknown names" 
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        let effect = brex.actions.perform(mut c, "s", view, "dev_layout", args_of("bet", "2"))?
+        let effect = brex.actions.perform(mut c, "s", view, no_shortcuts(), "dev_layout", args_of("bet", "2"))?
         let .Actions(pending) = effect else { assert false; return }
         assert pending.len() == 2u64
         assert pending[0].action == "client.tab.next"
         assert pending[1].action == "client.tab.previous"
         assert sent_at(server, "client.action", "{\"action\":\"dev_layout\",\"args\":{\"bet\":2},\"origin\":\"key\",\"session_id\":\"s\",\"block_id\":\"b1\"}")
         for step in pending {
-            assert brex.actions.perform(mut c, "s", view, step.action, step.args)? is .View
+            assert brex.actions.perform(mut c, "s", view, no_shortcuts(), step.action, step.args)? is .View
         }
         assert sent_at(server, "session.focus_next_window", "{\"session_id\":\"s\",\"wrap\":true}")
         assert sent_at(server, "session.focus_previous_window", "{\"session_id\":\"s\",\"wrap\":true}")
@@ -843,9 +853,9 @@ test "a server action skips server actions in its client_actions" {
         ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
-        let _ = brex.actions.Shortcuts.load(mut c)?
+        let shortcuts = brex.actions.Shortcuts.load(mut c)?
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "dev_layout", .None)? is .None
+        assert brex.actions.perform(mut c, "s", view, shortcuts, "dev_layout", .None)? is .None
         assert c.next_id == 3u64
     }
 }
@@ -860,7 +870,7 @@ test "a prompt arriving during client.action is answered before its response" {
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "dev_layout", .None)? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "dev_layout", .None)? is .None
         let .Some(sent) = next_sent(server) else { assert false; return }
         assert sent.method == "client.action"
         assert sent_at(server, "client.reply", "{\"call_id\":\"p1\",\"error\":{\"code\":\"not_supported\",\"message\":\"brex cannot show prompts\"}}")
@@ -894,12 +904,12 @@ test "a perform request waits for the current call, then runs the action and rep
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "pane.zoom", .None)? is .View
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.zoom", .None)? is .View
         assert c.next_id == 2u64
         assert sent_at(server, "session.zoom_block", "{\"session_id\":\"s\"}")
         let pending = brex.rex.Control.take_performs(mut c)
         assert pending.len() == 1u64
-        assert brex.actions.serve_perform(mut c, "s", view, pending[0].clone())? is .View
+        assert brex.actions.serve_perform(mut c, "s", view, no_shortcuts(), pending[0].clone())? is .View
         assert c.next_id == 4u64
         assert sent_at(server, "session.zoom_block", "{\"session_id\":\"s\"}")
         assert sent_at(server, "client.reply", "{\"call_id\":\"p1\",\"result\":null}")
@@ -920,7 +930,7 @@ test "a perform request for an unknown action is refused" {
         let _ = brex.rex.Control.events(mut c)?
         let pending = brex.rex.Control.take_performs(mut c)
         assert pending.len() == 1u64
-        assert brex.actions.serve_perform(mut c, "s", view, pending[0].clone())? is .None
+        assert brex.actions.serve_perform(mut c, "s", view, no_shortcuts(), pending[0].clone())? is .None
         assert sent_at(server, "client.reply", "{\"call_id\":\"p1\",\"error\":{\"code\":\"not_supported\",\"message\":\"brex does not handle session.select\"}}")
         assert c.next_id == 2u64
     }
@@ -934,7 +944,7 @@ test "a perform request for a server action is refused" {
         ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
-        let _ = brex.actions.Shortcuts.load(mut c)?
+        let shortcuts = brex.actions.Shortcuts.load(mut c)?
         let .Some(initial) = next_sent(server) else { assert false; return }
         assert initial.method == "client.keymap"
         let poll = brex.rex.ControlPoll.open(c)?
@@ -945,7 +955,7 @@ test "a perform request for a server action is refused" {
         assert pending.len() == 1u64
         std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, ok(2, "{\"result\":null,\"client_actions\":[]}"), .None))?
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.serve_perform(mut c, "s", view, pending[0].clone())? is .None
+        assert brex.actions.serve_perform(mut c, "s", view, shortcuts, pending[0].clone())? is .None
         assert sent_at(server, "client.reply", "{\"call_id\":\"p1\",\"error\":{\"code\":\"not_supported\",\"message\":\"brex does not handle com.example.reset\"}}")
         assert c.next_id == 3u64
     }
@@ -965,7 +975,7 @@ test "a perform request for another session is refused" {
         let _ = brex.rex.Control.events(mut c)?
         let pending = brex.rex.Control.take_performs(mut c)
         assert pending.len() == 1u64
-        assert brex.actions.serve_perform(mut c, "s", view, pending[0].clone())? is .None
+        assert brex.actions.serve_perform(mut c, "s", view, no_shortcuts(), pending[0].clone())? is .None
         assert sent_at(server, "client.reply", "{\"call_id\":\"p1\",\"error\":{\"code\":\"not_supported\",\"message\":\"brex is attached to another session\"}}")
         assert c.next_id == 2u64
     }
@@ -977,7 +987,7 @@ test "client.config.reload calls server.config_reload" {
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "client.config.reload", .None)? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.config.reload", .None)? is .None
         assert sent_at(server, "server.config_reload", "{}")
         assert c.next_id == 2u64
     }
@@ -1000,7 +1010,7 @@ test "a block action from the keymap runs without args" {
         let .Run { action, args, key, prefix, .. } = shortcuts.feed(r) else { assert false; return }
         assert action == "com.example.reset"
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform_bound(mut c, "s", view, action, args, key, prefix)? is .None
+        assert brex.actions.perform_bound(mut c, "s", view, shortcuts, action, args, key, prefix)? is .None
         assert sent_at(server, "client.action", "{\"action\":\"com.example.reset\",\"origin\":\"key\",\"session_id\":\"s\",\"block_id\":\"b1\"}")
     }
 }
@@ -1011,7 +1021,7 @@ test "a failed server action prints one line and changes nothing else" {
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
-        assert brex.actions.perform(mut c, "s", view, "dev_layout", .None)? is .None
+        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "dev_layout", .None)? is .None
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: dev_layout: timeout: action timed out\n"
         let .Some(sent) = next_sent(server) else { assert false; return }
         assert sent.method == "client.action"
@@ -1120,11 +1130,11 @@ test "send key types ctrl+space and alt+a into the terminal as if typed" {
         defer c.close()
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
 
-        let space = brex.actions.perform(mut c, "s", view, "pane.send_key", args_of("key", "\"ctrl+space\""))?
+        let space = brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.send_key", args_of("key", "\"ctrl+space\""))?
         let .Key(space_event) = space else { assert false; return }
         assert pane_bytes(space_event) == "\u{0}"
 
-        let alt = brex.actions.perform(mut c, "s", view, "pane.send_key", args_of("key", "\"alt+a\""))?
+        let alt = brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.send_key", args_of("key", "\"alt+a\""))?
         let .Key(alt_event) = alt else { assert false; return }
         assert pane_bytes(alt_event) == "\u{1b}a"
     }
@@ -1170,7 +1180,7 @@ priv fn scalar(c: u8) -> i32 { return c.to_i32() }
 
 priv fn send_key_event(mut c: brex.rex.Control, view: brex.rex.SessionView, spelling: str) -> Option<ui.engine.HostEvent>
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    let effect = brex.actions.perform(mut c, "s", view, "pane.send_key", args_of("key", "\"${spelling}\""))?
+    let effect = brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.send_key", args_of("key", "\"${spelling}\""))?
     return match effect {
         .Key(event) => .Some(event),
         _ => .None,
