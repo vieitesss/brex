@@ -299,10 +299,10 @@ priv fn follow_view(mut state: SessionState, mut win: ui.Window, mut rex: brex.r
 
 /// Pulls control events, rereads the view once when they are newer, and follows it.
 priv fn follow_control(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
-    mut terminal: Terminal, mut watches: Watches, mut input: Input) -> bool
+    mut poll: brex.rex.ControlPoll, mut terminal: Terminal, mut watches: Watches, mut input: Input) -> bool
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
-    rex.pull()?
+    rex.pull(mut poll)?
     state.view = match sync_events(mut rex, state.session, state.view)? {
         .Some(seen) => seen,
         .None => return false,
@@ -458,13 +458,16 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
     defer watches.clear()
     watches.replace(win, terminal.stream, rex)
 
+    let poll = brex.rex.ControlPoll.open(rex)?
+    defer poll.close()
+
     let input = Input.new(window)
     update_title(mut state, mut win, terminal)
     win.set_visible(true)
     let drawn_at: u64 = 0
     loop {
         // 1. Follow the session's view before doing anything with the terminal.
-        if !follow_control(mut state, mut win, mut rex, mut terminal, mut watches, mut input)? { return }
+        if !follow_control(mut state, mut win, mut rex, mut poll, mut terminal, mut watches, mut input)? { return }
 
         // 2. What the program printed. Stop to draw now and then, even if it never stops printing.
         let output = read_output(mut win, mut rex, mut terminal, mut state, mut watches, input.window)?
@@ -477,7 +480,7 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
             }
         }
         if output.ended || brex.rex.Control.pending(rex) {
-            if !follow_control(mut state, mut win, mut rex, mut terminal, mut watches, mut input)? { return }
+            if !follow_control(mut state, mut win, mut rex, mut poll, mut terminal, mut watches, mut input)? { return }
         }
 
         // 3. Draw it.
@@ -496,7 +499,7 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         if !input.handle(win, mut scene, mut terminal, wait, mut typed) { return }
 
         // 5. Follow any view change that arrived with the input before keys reach the terminal.
-        if !follow_control(mut state, mut win, mut rex, mut terminal, mut watches, mut input)? { return }
+        if !follow_control(mut state, mut win, mut rex, mut poll, mut terminal, mut watches, mut input)? { return }
         if terminal.ended { continue }
 
         // 6. Make the terminal fit the window, before the keys reach it.
@@ -1526,8 +1529,10 @@ test "a pull reads waiting control events and skips the rest" {
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
 
-        c.pull()?
+        c.pull(mut poll)?
         let events = c.events()?
         assert events.len() == 2u64
         assert events[0] == SessionEvent.ViewChanged { revision: 3 }
