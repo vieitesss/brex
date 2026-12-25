@@ -36,6 +36,18 @@ priv const HELLO: str = """
     unwrap: bool, max_bytes: u64 }
 @derive(std.Json) priv struct ReadArgs { session_id: str, block_id: str, args: ReadPart }
 @derive(std.Json, Copy) priv struct ReadPart { id: u64, offset: u64, max_bytes: u64 }
+@derive(std.Json) priv struct NewWindowArgs { session_id: str, layout: std.json.Value }
+@derive(std.Json) priv struct NewSplitArgs { session_id: str, direction: str, side: str, layout: std.json.Value, focus: bool }
+@derive(std.Json) priv struct FocusDirectionArgs { session_id: str, direction: str }
+@derive(std.Json) priv struct NextWindowArgs { session_id: str, wrap: bool }
+@derive(std.Json) priv struct ZoomBlockArgs { session_id: str }
+@derive(std.Json) priv struct CloseWindowArgs { session_id: str, undoable: bool }
+@derive(std.Json) priv struct CloseBlockArgs { session_id: str, block_id: str, undoable: bool }
+@derive(std.Json) priv struct ProcessArgs { session_id: str, block_id: str, args: NoArgs }
+@derive(std.Json) pub struct KeymapAction { pub name: str, pub kind: str, pub title: str }
+@derive(std.Json) pub struct KeymapLayerBinding { pub keys: Vec<str>, pub action: str }
+@derive(std.Json) pub struct KeymapLayer { pub name: str, pub bindings: Vec<KeymapLayerBinding> }
+@derive(std.Json) pub struct KeymapRequest { pub actions: Vec<KeymapAction>, pub server_actions: str, pub defaults: Vec<KeymapLayer> }
 
 /// A terminal's size in characters, and the size of one character in pixels.
 @derive(std.Json, std.Show, Copy, Eq) pub struct Size { columns: u64, rows: u64, cell_width_px: u64, cell_height_px: u64 }
@@ -81,6 +93,10 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct Ticket { ticket: str }
 @derive(std.Json, Copy) priv struct Written { bytes_written: u64 }
 @derive(std.Json) priv struct TitleReply { title: str = "" }
+@derive(std.Json) priv struct ProcessReply { foreground: Option<ProcessInfo> = .None }
+@derive(std.Json) priv struct ProcessInfo { cwd: Option<str> = .None }
+@derive(std.Json) pub struct KeymapBinding { pub keys: Vec<str> = [], pub action: str = "", pub args: Option<std.json.Value> = .None, pub mode: Option<str> = .None }
+@derive(std.Json) priv struct KeymapReply { bindings: Option<Vec<KeymapBinding>> = .None }
 @derive(std.Json) priv struct Screen { content: str, id: Option<u64> = .None, total: u64 = 0 }
 @derive(std.Json) priv struct Part { data: str, eof: bool }
 
@@ -193,6 +209,71 @@ fn find_window(windows: Vec<Window>, name: str) -> u64 fails { Error } {
 pub fn Control.ticket(mut c: Control, session_id: str, block_id: str) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
     let args = ConnectArgs { session_id: session_id.clone(), block_id: block_id.clone(), data_ref_id: "terminal", subprotocol: STREAM_PROTOCOL }
     c.call<ConnectArgs, Ticket>("data.connect", args)?.ticket
+}
+
+/// The resolved key bindings this client can run, from its actions, the configuration, and its defaults.
+pub fn Control.keymap(mut c: Control, move args: KeymapRequest) -> Vec<KeymapBinding> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let reply = c.call<KeymapRequest, KeymapReply>("client.keymap", move args)?
+    reply.bindings ?? []
+}
+
+/// Creates a window with one new shell block, using the focused block's directory when known.
+pub fn Control.new_window(mut c: Control, session_id: str, move layout: std.json.Value) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = NewWindowArgs { session_id: session_id.clone(), layout }
+    let _ = c.call<NewWindowArgs, Nothing>("session.new_window", args)?
+}
+
+/// Splits the focused block and focuses the new shell block.
+pub fn Control.new_split(mut c: Control, session_id: str, direction: str, side: str, move layout: std.json.Value) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = NewSplitArgs { session_id: session_id.clone(), direction: direction.clone(), side: side.clone(), layout, focus: true }
+    let _ = c.call<NewSplitArgs, Nothing>("session.new_split", args)?
+}
+
+/// Moves focus to the nearest block in `direction`.
+pub fn Control.focus_direction(mut c: Control, session_id: str, direction: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = FocusDirectionArgs { session_id: session_id.clone(), direction: direction.clone() }
+    let _ = c.call<FocusDirectionArgs, Revised>("session.focus_direction", args)?
+}
+
+/// Makes the next window active, optionally wrapping from the last to the first.
+pub fn Control.focus_next_window(mut c: Control, session_id: str, wrap: bool) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = NextWindowArgs { session_id: session_id.clone(), wrap }
+    let _ = c.call<NextWindowArgs, Revised>("session.focus_next_window", args)?
+}
+
+/// Makes the previous window active, optionally wrapping from the first to the last.
+pub fn Control.focus_previous_window(mut c: Control, session_id: str, wrap: bool) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = NextWindowArgs { session_id: session_id.clone(), wrap }
+    let _ = c.call<NextWindowArgs, Revised>("session.focus_previous_window", args)?
+}
+
+/// Zooms the focused block to fill its window, or restores the layout when it is zoomed.
+pub fn Control.zoom_block(mut c: Control, session_id: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = ZoomBlockArgs { session_id: session_id.clone() }
+    let _ = c.call<ZoomBlockArgs, Nothing>("session.zoom_block", args)?
+}
+
+/// Closes the active window, optionally keeping its blocks so the client can undo it.
+pub fn Control.close_window(mut c: Control, session_id: str, undoable: bool) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = CloseWindowArgs { session_id: session_id.clone(), undoable }
+    let _ = c.call<CloseWindowArgs, Revised>("session.close_window", args)?
+}
+
+/// Closes a block, optionally keeping it so the client can undo it.
+pub fn Control.close_block(mut c: Control, session_id: str, block_id: str, undoable: bool) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = CloseBlockArgs { session_id: session_id.clone(), block_id: block_id.clone(), undoable }
+    let _ = c.call<CloseBlockArgs, Revised>("block.close", args)?
+}
+
+/// The working directory of the foreground program in a terminal block, when Rex knows it.
+pub fn Control.process_cwd(mut c: Control, session_id: str, block_id: str) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = ProcessArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: NoArgs {} }
+    let reply = c.call<ProcessArgs, ProcessReply>("com.superlogical.terminal.process", args)?
+    let foreground = reply.foreground ?? return .None
+    match foreground.cwd {
+        .Some(cwd) if !cwd.is_empty() => .Some(cwd),
+        _ => .None,
+    }
 }
 
 /// The terminal's scrollback and screen, as escape sequences that redraw it.
@@ -625,7 +706,7 @@ fn decode<T: std.Json>(msg: str) -> T fails { Error } {
 priv fn screen_from(payloads: Vec<str>) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
     let messages: Vec<str> = []
     for n in 0..payloads.len() { messages.push(ok(n + 1u64, payloads[n])) }
-    let (c, server) = replies(messages)?
+    let (c, server) = test_replies(messages)?
     defer std.sys.Net.close_quiet(move server)
     defer c.close()
     c.screen("s", "b")?
@@ -664,7 +745,8 @@ test "a window is found by label, position, or the beginning of one label" {
 }
 
 
-priv fn replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+/// Test-only: a control connection whose server has already sent `messages`.
+priv fn test_replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
     let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
     errdefer std.sys.Net.close_quiet(move server)
     let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1, session_id: "", events: [] }
@@ -685,7 +767,7 @@ priv fn failed(id: u64, code: str, message: str) -> str {
 
 test "latest opens with all the text, or the last part from the start of a line" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (all, server) = replies([ok(1, "{\"content\":\"all\"}")])?
+        let (all, server) = test_replies([ok(1, "{\"content\":\"all\"}")])?
         defer std.sys.Net.close_quiet(move server)
         defer all.close()
 
@@ -694,7 +776,7 @@ test "latest opens with all the text, or the last part from the start of a line"
     }
 
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"prefix\",\"id\":4,\"total\":38}"),
             ok(2, "{\"data\":\"half\\r\\nrecent\",\"eof\":true}"),
         ])?
@@ -714,7 +796,7 @@ test "latest opens with all the text, or the last part from the start of a line"
 
 test "terminal title reads the block's title" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"title\":\"vim\"}"),
             ok(2, "{\"title\":\"\"}"),
         ])?
@@ -728,7 +810,7 @@ test "terminal title reads the block's title" {
 
 test "older cuts the first line and reaches the first line" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([ok(1, "{\"data\":\"drop half-line\\r\\nnews\",\"eof\":true}")])?
+        let (c, server) = test_replies([ok(1, "{\"data\":\"drop half-line\\r\\nnews\",\"eof\":true}")])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let h = History { id: 3, total: 100, start: 50, anchor: "anchor" }
@@ -739,7 +821,7 @@ test "older cuts the first line and reaches the first line" {
     }
 
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([ok(1, "{\"data\":\"first\\n\",\"eof\":true}")])?
+        let (c, server) = test_replies([ok(1, "{\"data\":\"first\\n\",\"eof\":true}")])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let h = History { id: 3, total: 100, start: 6, anchor: "later" }
@@ -752,7 +834,7 @@ test "older cuts the first line and reaches the first line" {
 
 test "older asks for a new copy when Rex dropped it, and stops unless it matches" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             failed(1, "not_found", "gone"),
             ok(2, "{\"content\":\"prefix\",\"id\":9,\"total\":100}"),
             ok(3, "{\"data\":\"anchor text\",\"eof\":true}"),
@@ -769,7 +851,7 @@ test "older asks for a new copy when Rex dropped it, and stops unless it matches
     }
 
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             failed(1, "not_found", "gone"),
             ok(2, "{\"content\":\"prefix\",\"id\":9,\"total\":100}"),
             ok(3, "{\"data\":\"different!!\",\"eof\":true}"),
@@ -783,7 +865,7 @@ test "older asks for a new copy when Rex dropped it, and stops unless it matches
     }
 
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             failed(1, "not_found", "gone"),
             ok(2, "{\"content\":\"prefix\",\"id\":9,\"total\":50}"),
         ])?
@@ -798,7 +880,7 @@ test "older asks for a new copy when Rex dropped it, and stops unless it matches
 
 test "an unrelated error while reading older text still fails" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([failed(1, "internal", "boom")])?
+        let (c, server) = test_replies([failed(1, "internal", "boom")])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let h = History { id: 7, total: 100, start: 60, anchor: "anchor text" }
@@ -817,7 +899,7 @@ test "an unrelated error while reading older text still fails" {
 
 test "latest keeps the leading modes and counts offsets after them" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"\\u001b[?1h\\u001b[?2004hpre\",\"id\":4,\"total\":30}"),
             ok(2, "{\"data\":\"half\\r\\nrest\",\"eof\":true}"),
         ])?
@@ -836,7 +918,7 @@ test "latest keeps the leading modes and counts offsets after them" {
 
 test "latest reads the whole alternate screen and keeps its modes" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"\\u001b[?1049h\\u001b[?25halt screen\",\"id\":4,\"total\":24}"),
             ok(2, "{\"data\":\"alt screen\",\"eof\":true}"),
         ])?
@@ -851,7 +933,7 @@ test "latest reads the whole alternate screen and keeps its modes" {
 
 test "latest and older keep offsets from the modes, even after Rex drops the copy" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"\\u001b[?1h\\u001b[?2004hone\\r\\ntwo\\r\\nthree\\r\\nfour\\r\\nfive\\r\\nsix\",\"id\":4,\"total\":45}"),
             ok(2, "{\"data\":\"r\\r\\nfive\\r\\nsix\",\"eof\":true}"),
             failed(3, "not_found", "gone"),
@@ -878,7 +960,7 @@ test "latest and older keep offsets from the modes, even after Rex drops the cop
 
 test "older stops at the end of the leading modes and never includes them" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"\\u001b[?2004hfirst line\\r\\nsecond line\",\"id\":4,\"total\":31}"),
             ok(2, "{\"data\":\"second line\",\"eof\":true}"),
             ok(3, "{\"data\":\"irst line\\r\\nsecond line\",\"eof\":true}"),
@@ -903,7 +985,7 @@ test "older stops at the end of the leading modes and never includes them" {
 
 test "a plain mode before the private modes still finds the alternate screen" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"\\u001b[4h\\u001b[?1049halt screen\",\"id\":4,\"total\":22}"),
             ok(2, "{\"data\":\"alt screen\",\"eof\":true}"),
         ])?
@@ -918,7 +1000,7 @@ test "a plain mode before the private modes still finds the alternate screen" {
 
 test "latest keeps the whole prefix Rex writes before the first line" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"\\u001b[4h\\u001b[20h\\u001b[?1h\\u001b[?6h\\u001b[?2004h\\u001b[3g\\u001b[9G\\u001bH\\u001b[17G\\u001bH\\u001b[Hone\\r\\ntwo\",\"id\":4,\"total\":55}"),
             ok(2, "{\"data\":\"e\\r\\ntwo\",\"eof\":true}"),
         ])?
@@ -936,7 +1018,7 @@ test "latest keeps the whole prefix Rex writes before the first line" {
 
 test "a first line starting with a color is not taken as prefix" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"\\u001b[4h\\u001b[20h\\u001b[?1h\\u001b[?6h\\u001b[?2004h\\u001b[3g\\u001b[9G\\u001bH\\u001b[17G\\u001bH\\u001b[H\\u001b[0m\\u001b[38;2;0;0;0mfirst\\r\\nsecond\",\"id\":4,\"total\":77}"),
             ok(2, "{\"data\":\"\\nsecond\",\"eof\":true}"),
             ok(3, "{\"data\":\"\\u001b[0m\\u001b[38;2;0;0;0mfirst\\r\\n\",\"eof\":true}"),
@@ -960,7 +1042,7 @@ test "a first line starting with a color is not taken as prefix" {
 
 test "a new copy with more tab stops and one more mode still loads to the first line" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"\\u001b[4h\\u001b[20h\\u001b[?1h\\u001b[?6h\\u001b[?2004h\\u001b[3g\\u001b[9G\\u001bH\\u001b[17G\\u001bH\\u001b[Hfirst\\r\\nsecond\\r\\nthird\\r\\nfourth\",\"id\":4,\"total\":75}"),
             ok(2, "{\"data\":\"hird\\r\\nfourth\",\"eof\":true}"),
             failed(3, "not_found", "gone"),
@@ -987,7 +1069,7 @@ test "a new copy with more tab stops and one more mode still loads to the first 
 
 test "a read retries from the next byte when it starts inside a character" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"data\":\"\\ufffdab\",\"eof\":false}"),
             ok(2, "{\"data\":\"abc\",\"eof\":true}"),
         ])?
@@ -1000,7 +1082,7 @@ test "a read retries from the next byte when it starts inside a character" {
 
 test "a read retries at most three times for a character it cannot skip" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"data\":\"\\ufffdxx\",\"eof\":false}"),
             ok(2, "{\"data\":\"\\ufffdxx\",\"eof\":false}"),
             ok(3, "{\"data\":\"\\ufffdxx\",\"eof\":false}"),
@@ -1015,7 +1097,7 @@ test "a read retries at most three times for a character it cannot skip" {
 
 test "older reads farther back for a line longer than its window" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"data\":\"abcd\\n\",\"eof\":true}"),
             ok(2, "{\"data\":\"x\\r\\n123456\\n\",\"eof\":true}"),
         ])?
@@ -1031,7 +1113,7 @@ test "older reads farther back for a line longer than its window" {
 
 test "latest reads farther back for a line longer than its window" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"prefix\",\"id\":4,\"total\":30}"),
             ok(2, "{\"data\":\"abcde\",\"eof\":true}"),
             ok(3, "{\"data\":\"prev\\r\\nline\",\"eof\":true}"),
@@ -1050,7 +1132,7 @@ test "latest reads farther back for a line longer than its window" {
 
 test "a read that finds no line after 4 MB gives up" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"data\":\"no\\n\",\"eof\":true}"),
             ok(2, "{\"data\":\"\",\"eof\":true}"),
         ])?
@@ -1062,7 +1144,7 @@ test "a read that finds no line after 4 MB gives up" {
     }
 
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             ok(1, "{\"content\":\"prefix\",\"id\":4,\"total\":4000100}"),
             ok(2, "{\"data\":\"no\\n\",\"eof\":true}"),
             ok(3, "{\"data\":\"\",\"eof\":true}"),
@@ -1082,7 +1164,7 @@ priv fn control_view_event(revision: u64) -> str {
 
 test "control events of an unexpected shape are skipped" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
-        let (c, server) = replies([
+        let (c, server) = test_replies([
             "{\"type\":\"event\",\"payload\":\"unexpected-string\"}",
             control_view_event(1),
             "{\"type\":\"event\",\"payload\":{\"type\":\"custom_notice\",\"payload\":\"unexpected-string\"}}",
