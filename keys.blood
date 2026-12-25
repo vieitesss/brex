@@ -158,7 +158,7 @@ pub struct Binding {
 
 /// What the caller should do with one host event.
 pub enum Outcome {
-    Run { action: str, args: Option<std.json.Value>, key: Key, prefix: Vec<Key> },
+    Run { action: str, args: Option<std.json.Value>, key: Key, prefix: Vec<Key>, prefix_spellings: Vec<str> },
     Wait,
     Swallow,
     Forward { events: Vec<ui.engine.HostEvent> },
@@ -171,6 +171,7 @@ priv const FOCUS_PANE_ACTION: str = "pane.focus"
 
 priv struct Rule {
     keys: Vec<Parsed>,
+    spellings: Vec<str>,
     action: str,
     args: Option<std.json.Value>,
 }
@@ -193,10 +194,11 @@ pub fn Matcher.new(move bindings: Vec<Binding>, move available: Vec<str>) -> Mat
         if mode is .Some(_) { continue }
 
         let parsed = match parse_sequence(keys) {
-            .Some(keys) => keys,
+            .Some((parsed, spellings)) => (parsed, spellings),
             .None => continue,
         }
-        if parsed.len() > 0u64 { rules.push(Rule { keys: parsed, action, args }) }
+        let (keys, spellings) = parsed
+        if keys.len() > 0u64 { rules.push(Rule { keys, spellings, action, args }) }
     }
     return Matcher {
         rules,
@@ -208,13 +210,16 @@ pub fn Matcher.new(move bindings: Vec<Binding>, move available: Vec<str>) -> Mat
     }
 }
 
-priv fn parse_sequence(move keys: Vec<str>) -> Option<Vec<Parsed>> {
+priv fn parse_sequence(move keys: Vec<str>) -> Option<(Vec<Parsed>, Vec<str>)> {
     let parsed: Vec<Parsed> = []
+    let spellings: Vec<str> = []
     for text in move keys {
+        let spelling = text.clone()
         let .Some(key) = parse_binding_parsed(text) else { return .None }
         parsed.push(key)
+        spellings.push(spelling)
     }
-    return .Some(parsed)
+    return .Some((parsed, spellings))
 }
 
 /// Feeds one host event and returns whether to run, wait, swallow, or forward.
@@ -317,13 +322,23 @@ priv fn run_rule(mut m: Matcher, idx: u64, last: Parsed) -> Outcome {
     let action = m.rules[idx].action.clone()
     let args = m.rules[idx].args.clone()
     let prefix: Vec<Key> = []
+    let prefix_spellings: Vec<str> = []
     for key in m.held_keys { prefix.push(event_key(key)) }
+    for i in 0u64..m.held_keys.len() { prefix_spellings.push(m.rules[idx].spellings[i].clone()) }
 
     m.last_rule = .Some(idx)
     m.last_key = .Some(last)
     let _ = std.mem.take(mut m.held_events)
     let _ = std.mem.take(mut m.held_keys)
-    return .Run { action, args, key: event_key(last), prefix }
+    return .Run { action, args, key: event_key(last), prefix, prefix_spellings }
+}
+
+/// Drops any half-typed sequence and returns the keys it was holding, in order.
+pub fn Matcher.take_held(mut m: Matcher) -> Vec<ui.engine.HostEvent> {
+    m.last_rule = .None
+    m.last_key = .None
+    let _ = std.mem.take(mut m.held_keys)
+    std.mem.take(mut m.held_events)
 }
 
 priv fn replay(mut m: Matcher, event: ui.engine.HostEvent) -> Outcome {
@@ -556,6 +571,105 @@ priv fn key_event(mods: u32, code: i32) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: mods, a: code, b: 0, t_ns: 1u64 }
 }
 
+pub fn Key.physical_name(key: Key) -> str {
+    match key.char {
+        .Some(base) => return physical_char(base),
+        .None => {}
+    }
+    return match key.name {
+        "space" => "space",
+        "tab" => "tab",
+        "enter" => "enter",
+        "escape" => "escape",
+        "backspace" => "backspace",
+        "delete" => "delete",
+        "home" => "home",
+        "end" => "end",
+        "pageup" => "page_up",
+        "pagedown" => "page_down",
+        "up" => "arrow_up",
+        "down" => "arrow_down",
+        "left" => "arrow_left",
+        "right" => "arrow_right",
+        "f1" => "f1",
+        "f2" => "f2",
+        "f3" => "f3",
+        "f4" => "f4",
+        "f5" => "f5",
+        "f6" => "f6",
+        "f7" => "f7",
+        "f8" => "f8",
+        "f9" => "f9",
+        "f10" => "f10",
+        "f11" => "f11",
+        "f12" => "f12",
+        _ => "unidentified",
+    }
+}
+
+priv fn physical_char(input: u32) -> str {
+    let c = if is_ascii_upper(input) { input + 0x20u32 } else { input }
+    if c >= 0x61u32 && c <= 0x7Au32 { return "key_${std.text.from_scalar(c)}" }
+    if c >= 0x30u32 && c <= 0x39u32 { return "digit_${std.text.from_scalar(c)}" }
+    match c {
+        0x20u32 => "space",
+        0x60u32 => "backquote",
+        0x2Du32 => "minus",
+        0x3Du32 => "equal",
+        0x5Bu32 => "bracket_left",
+        0x5Du32 => "bracket_right",
+        0x5Cu32 => "backslash",
+        0x3Bu32 => "semicolon",
+        0x27u32 => "quote",
+        0x2Cu32 => "comma",
+        0x2Eu32 => "period",
+        0x2Fu32 => "slash",
+        _ => "unidentified",
+    }
+}
+
+/// The Unicode code point this key types without Shift, or 0 when it has none.
+pub fn Key.unshifted_codepoint(key: Key) -> u64 {
+    match key.char {
+        .Some(c) => c.to_u64(),
+        .None if key.name == "space" => 0x20u64,
+        _ => 0u64,
+    }
+}
+
+pub fn Key.modifier_text(key: Key) -> str {
+    let parts: Vec<str> = []
+    if key.mods.shift { parts.push("shift") }
+    if key.mods.ctrl { parts.push("ctrl") }
+    if key.mods.alt { parts.push("alt") }
+    if key.mods.super { parts.push("super") }
+    std.text.join(parts, "+")
+}
+
+pub fn Key.consumed_text(key: Key) -> str {
+    if !key.mods.shift { return "" }
+    let .Some(base) = key.char else { return "" }
+    let typed = Key.typed_text(key)
+    if typed.len() == 0u64 { return "" }
+    if typed == std.text.from_scalar(base) { return "" }
+    return "shift"
+}
+
+pub fn Key.typed_text(key: Key) -> str {
+    if key.mods.ctrl || key.mods.super { return "" }
+    match key.char {
+        .Some(_) => return key.name.clone(),
+        .None => {}
+    }
+    if key.name == "space" { return " " }
+    return ""
+}
+
+pub fn Key.action_word(key: Key) -> str {
+    if key.repeat { return "repeat" }
+    return "press"
+}
+
 test "swap_platform_mods exchanges ctrl and super and keeps other bits" {
     let macos: bool = ui.terminal.HostPlatform.current() is .MacOs
     let high: u32 = ui.engine.MOD_REPEAT | 0x100u32
@@ -711,7 +825,7 @@ priv fn empty_key() -> Key {
 
 priv fn run_parts(move o: Outcome) -> (str, Option<std.json.Value>, Key, Vec<Key>) {
     return match o {
-        .Run { action, args, key, prefix } => (action, args, key, prefix),
+        .Run { action, args, key, prefix, .. } => (action, args, key, prefix),
         _ => ("", .None, empty_key(), []),
     }
 }

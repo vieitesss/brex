@@ -536,9 +536,14 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
     update_title(mut live.state, mut live.win, live.terminal)
     live.win.set_visible(true)
     let drawn_at: u64 = 0
+    let typed = std.bytes.Bytes.new()
     loop {
         // 1. Follow the session's view before doing anything with the terminal.
         if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
+        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(),
+            { block, mut open_rex, mut open_win =>
+                attempt_open(path, session, mut open_win, mut open_rex, block)
+            })? { return }
 
         // 2. What the program printed. Stop to draw now and then, even if it never stops printing.
         let output = read_output(mut live.win, mut rex, mut live.terminal, mut live.state, mut live.watches, input.window)?
@@ -552,6 +557,10 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         }
         if output.ended || brex.rex.Control.pending(rex) {
             if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
+            if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(),
+                { block, mut open_rex, mut open_win =>
+                    attempt_open(path, session, mut open_win, mut open_rex, block)
+                })? { return }
         }
 
         // 3. Draw it.
@@ -566,9 +575,9 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
 
         // 4. Wait for keys, the mouse, more output, or the cursor's next blink.
         let wait = show_wait(live.terminal, input.window, output.drained, changed, now)
+        if !typed.is_empty() { wait = 0u64 }
         if !live.terminal.ended && live.terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
         input.poll(live.win, wait)
-        let typed = std.bytes.Bytes.new()
         let driven = drive_events(mut live, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(),
             { block, mut open_rex, mut open_win =>
                 attempt_open(path, session, mut open_win, mut open_rex, block)
@@ -580,6 +589,10 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
 
         // 5. Follow any view change that arrived with the input before keys reach the terminal.
         if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
+        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(),
+            { block, mut open_rex, mut open_win =>
+                attempt_open(path, session, mut open_win, mut open_rex, block)
+            })? { return }
         if live.terminal.ended { continue }
 
         // 6. Make the terminal fit the window, before the keys reach it.
@@ -977,7 +990,7 @@ fn Input.poll(mut i: Input, win: ui.Window, wait: u64) needs { ui.WindowHost } {
 priv enum Taken {
     Closed,
     Done,
-    Action { action: str, args: Option<std.json.Value> },
+    Action { action: str, args: Option<std.json.Value>, key: brex.keys.Key, prefix: Vec<str> },
 }
 
 /// Routes buffered events until an action appears or the batch ends.
@@ -1015,7 +1028,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
                     i.feed_pane(win, mut t, brex.keys.event_to_platform(forwarded), now, mut actions, mut typed)
                 }
             }
-            .Run { action, args, .. } => return Taken.Action { action, args },
+            .Run { action, args, key, prefix_spellings, .. } => return Taken.Action { action, args, key, prefix: prefix_spellings },
         }
     }
     t.pane.tick(now, mut actions)
@@ -1041,6 +1054,110 @@ fn Input.feed_pane(mut i: Input, win: ui.Window, mut t: Terminal, event: ui.engi
     Done,
 }
 
+/// Feeds keys released by an abandoned half-typed sequence back to the terminal.
+priv fn feed_released(mut input: Input, win: ui.Window, mut t: Terminal,
+    released: Vec<ui.engine.HostEvent>, mut typed: std.bytes.Bytes, now: u64) needs { ui.WindowHost } {
+    if released.is_empty() { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    for event in released {
+        input.feed_pane(win, mut t, event, now, mut actions, mut typed)
+    }
+}
+
+/// Fetches the keymap again whenever its hash changed, returning keys held by an abandoned sequence.
+priv fn refresh_shortcuts(mut shortcuts: brex.actions.Shortcuts, mut rex: brex.rex.Control) -> Vec<ui.engine.HostEvent>
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let released: Vec<ui.engine.HostEvent> = []
+    loop {
+        let hash = match rex.take_keymap_changed() {
+            .Some(hash) => hash,
+            .None => break,
+        }
+        if brex.actions.Shortcuts.same_hash(shortcuts, hash) { continue }
+        let events = brex.actions.Shortcuts.reload(mut shortcuts, mut rex)?
+        for event in events { released.push(event) }
+    }
+    released
+}
+
+/// Applies one action result to the live window, following a view change.
+priv fn apply_effect(
+    mut live: Live,
+    mut input: Input,
+    mut rex: brex.rex.Control,
+    mut typed: std.bytes.Bytes,
+    move effect: brex.actions.Effect,
+    now: u64,
+    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+) -> bool
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    return match effect {
+        .None => true,
+        .Key(event) => {
+            let actions: Vec<ui.terminal.PaneAction> = []
+            input.feed_pane(live.win, mut live.terminal, event, now, mut actions, mut typed)
+            true
+        }
+        .View => match read_view(mut rex, live.state.session)? {
+            .None => false,
+            .Some(seen) => {
+                live.state.view = seen
+                follow_view(mut live, mut rex, mut input, open)?
+            }
+        }
+        .Steps(steps) => {
+            for step in move steps {
+                if !apply_effect(mut live, mut input, mut rex, mut typed, move step, now, open)? {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Serves other clients' perform requests one at a time, applying what each action changes.
+priv fn drain_performs(
+    mut live: Live,
+    mut input: Input,
+    mut rex: brex.rex.Control,
+    mut typed: std.bytes.Bytes,
+    now: u64,
+    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+) -> bool
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    loop {
+        let pending = rex.take_performs()
+        if pending.is_empty() { return true }
+        for request in pending {
+            let effect = brex.actions.serve_perform(mut rex, live.state.session, live.state.view, request)?
+            if !apply_effect(mut live, mut input, mut rex, mut typed, effect, now, open)? {
+                return false
+            }
+        }
+    }
+}
+
+/// Brings shortcuts up to date, feeds back abandoned keys, and serves pending perform requests.
+priv fn service_rex(
+    mut live: Live,
+    mut input: Input,
+    mut shortcuts: brex.actions.Shortcuts,
+    mut rex: brex.rex.Control,
+    mut typed: std.bytes.Bytes,
+    now: u64,
+    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+) -> bool
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let released = refresh_shortcuts(mut shortcuts, mut rex)?
+    feed_released(mut input, live.win, mut live.terminal, released, mut typed, now)
+    drain_performs(mut live, mut input, mut rex, mut typed, now, open)?
+}
+
 /// Runs the buffered host events, performing shortcuts and following the view between them.
 /// Keys before a shortcut fit, own, and write to the terminal that had the focus; keys after
 /// reach the new one.
@@ -1057,10 +1174,14 @@ fn drive_events(
     needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     loop {
+        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, now, open)? {
+            return Driven.Closed
+        }
+
         match input.take(mut shortcuts, mut live.win, mut scene, mut live.terminal, mut typed, now) {
             .Closed => return Driven.Closed,
             .Done => return Driven.Done,
-            .Action { action, args } => {
+            .Action { action, args, key, prefix } => {
                 match load_fit_and_type(mut live.terminal, mut rex, mut input, mut typed, now)? {
                     .Done => {}
                     .Close => return Driven.Closed,
@@ -1072,23 +1193,10 @@ fn drive_events(
                     }
                 }
 
-                match brex.actions.perform(mut rex, live.state.session, live.state.view, action, args)? {
-                    .None => {}
-                    .Key(event) => {
-                        let actions: Vec<ui.terminal.PaneAction> = []
-                        input.feed_pane(live.win, mut live.terminal, event, now, mut actions, mut typed)
-                    }
-                    .View => {
-                        match read_view(mut rex, live.state.session)? {
-                            .None => return Driven.Closed,
-                            .Some(seen) => {
-                                live.state.view = seen
-                                if !follow_view(mut live, mut rex, mut input, open)? {
-                                    return Driven.Closed
-                                }
-                            }
-                        }
-                    }
+                let effect = brex.actions.perform_bound(mut rex, live.state.session,
+                    live.state.view, action, args, key, prefix)?
+                if !apply_effect(mut live, mut input, mut rex, mut typed, effect, now, open)? {
+                    return Driven.Closed
                 }
             }
         }
@@ -2461,3 +2569,4 @@ test "blur resets shortcut repeat state" {
         assert second is .Done
     }
 }
+

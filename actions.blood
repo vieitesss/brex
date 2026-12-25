@@ -13,6 +13,7 @@ priv const PANE_ZOOM: str = "pane.zoom"
 priv const PANE_CLOSE: str = "pane.close"
 priv const PANE_SEND_KEY: str = "pane.send_key"
 priv const PANE_RESIZE: str = "pane.resize"
+priv const RELOAD: str = "client.config.reload"
 priv const FORWARD: str = "client.key.forward"
 
 priv fn client_actions() -> Vec<brex.rex.KeymapAction> {
@@ -28,6 +29,7 @@ priv fn client_actions() -> Vec<brex.rex.KeymapAction> {
         brex.rex.KeymapAction { name: PANE_CLOSE, kind: "client", title: "Close Pane" },
         brex.rex.KeymapAction { name: PANE_SEND_KEY, kind: "client", title: "Send Key" },
         brex.rex.KeymapAction { name: PANE_RESIZE, kind: "client", title: "Resize Pane" },
+        brex.rex.KeymapAction { name: RELOAD, kind: "client", title: "Reload Configuration" },
     ]
 }
 
@@ -50,7 +52,7 @@ priv fn keymap_request() -> brex.rex.KeymapRequest {
     }
     return brex.rex.KeymapRequest {
         actions: client_actions(),
-        server_actions: "none",
+        server_actions: "all",
         defaults: [layer],
     }
 }
@@ -58,10 +60,18 @@ priv fn keymap_request() -> brex.rex.KeymapRequest {
 /// The user's bindings for the actions this window can run.
 pub struct Shortcuts {
     matcher: brex.keys.Matcher,
+    hash: str,
+    server_actions: Vec<str>,
 }
 
 /// Asks Rex for the bindings and keeps the ones for the actions this module runs.
 pub fn Shortcuts.load(mut rex: brex.rex.Control) -> Shortcuts
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let .Some(loaded) = fetch(mut rex)? else { return from_bindings([]) }
+    return loaded
+}
+
+priv fn fetch(mut rex: brex.rex.Control) -> Option<Shortcuts>
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let resolved = try {
         rex.keymap(keymap_request())?
@@ -69,25 +79,62 @@ pub fn Shortcuts.load(mut rex: brex.rex.Control) -> Shortcuts
         brex.rex.Error.Refused { code, message } => {
             let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
             complain("client.keymap", detail)
-            return Shortcuts.from_bindings([])
+            return .None
         }
         e => fail e,
     }
-    let bindings: Vec<brex.keys.Binding> = []
-    for binding in move resolved {
-        bindings.push(brex.keys.Binding {
+    let brex.rex.Keymap { bindings, actions, hash } = move resolved
+    .Some(from_keymap(move bindings, move actions, hash))
+}
+
+priv fn from_keymap(move bindings: Vec<brex.rex.KeymapBinding>,
+    move actions: Vec<brex.rex.KeymapActionInfo>, hash: str) -> Shortcuts {
+    let available = available_actions()
+    let names: Vec<str> = []
+    for action in actions {
+        names.push(action.name.clone())
+        available.push(action.name.clone())
+    }
+
+    let resolved: Vec<brex.keys.Binding> = []
+    for binding in move bindings {
+        resolved.push(brex.keys.Binding {
             keys: binding.keys,
             action: binding.action,
             args: binding.args,
             mode: binding.mode,
         })
     }
-    Shortcuts.from_bindings(move bindings)
+    return Shortcuts { matcher: brex.keys.Matcher.new(move resolved, available), hash: hash.clone(), server_actions: names }
 }
 
 /// Builds shortcuts from already resolved bindings, keeping only our available actions.
 pub fn Shortcuts.from_bindings(move bindings: Vec<brex.keys.Binding>) -> Shortcuts {
-    return Shortcuts { matcher: brex.keys.Matcher.new(move bindings, available_actions()) }
+    return Shortcuts {
+        matcher: brex.keys.Matcher.new(move bindings, available_actions()),
+        hash: "",
+        server_actions: [],
+    }
+}
+
+pub fn Shortcuts.same_hash(s: Shortcuts, hash: str) -> bool {
+    return s.hash == hash
+}
+
+/// Fetches the keymap again and swaps it in, returning any half-typed keys the old one held.
+pub fn Shortcuts.reload(mut s: Shortcuts, mut rex: brex.rex.Control) -> Vec<ui.engine.HostEvent>
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let .Some(fresh) = fetch(mut rex)? else { return [] }
+    let Shortcuts { matcher, hash, server_actions } = move fresh
+
+    let released = s.matcher.take_held()
+    let events: Vec<ui.engine.HostEvent> = []
+    for event in released { events.push(brex.keys.event_to_platform(event)) }
+
+    s.matcher = matcher
+    s.hash = hash
+    s.server_actions = server_actions
+    events
 }
 
 /// Feeds one host event to the key matcher.
@@ -96,10 +143,11 @@ pub fn Shortcuts.feed(mut s: Shortcuts, event: ui.engine.HostEvent) -> brex.keys
 }
 
 /// What running one action means to the window.
-@derive(Copy) pub enum Effect {
+pub enum Effect {
     None,
     View,
     Key(ui.engine.HostEvent),
+    Steps(Vec<Effect>),
 }
 
 /// Runs one resolved action, turning a refusal or bad arguments into a line on stderr.
@@ -120,10 +168,24 @@ pub fn perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionVi
     result
 }
 
+/// Runs a binding's action, forwarding its key when it is `client.key.forward`.
+pub fn perform_bound(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
+    action: str, args: Option<std.json.Value>, key: brex.keys.Key, prefix: Vec<str>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    if action == FORWARD { return forward_key(mut rex, session, key, prefix)? }
+    return perform(mut rex, session, view, action, args)?
+}
+
 priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     action: str, args: Option<std.json.Value>) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
+    if action == FORWARD { return Effect.None }
+    if action == RELOAD {
+        rex.config_reload()?
+        return Effect.None
+    }
     if action == TAB_NEW { return tab_new(mut rex, session, view)? }
     if action == TAB_NEXT { return switch_tab(mut rex, session, true)? }
     if action == TAB_PREVIOUS { return switch_tab(mut rex, session, false)? }
@@ -134,7 +196,88 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     if action == PANE_ZOOM { return pane_zoom(mut rex, session)? }
     if action == PANE_CLOSE { return pane_close(mut rex, session, view)? }
     if action == PANE_SEND_KEY { return send_key(action, args) }
-    return Effect.None
+    if is_client_action(action) { return Effect.None }
+    return server_action(mut rex, session, view, action, args)?
+}
+
+/// Sends a key to Rex, with the keys before it in its sequence.
+pub fn forward_key(mut rex: brex.rex.Control, session: str, key: brex.keys.Key, prefix: Vec<str>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let payload = brex.rex.ForwardKey {
+        key: brex.keys.Key.physical_name(key),
+        mods: brex.keys.Key.modifier_text(key),
+        consumed_mods: brex.keys.Key.consumed_text(key),
+        text: brex.keys.Key.typed_text(key),
+        unshifted_codepoint: brex.keys.Key.unshifted_codepoint(key),
+        composing: false,
+        action: brex.keys.Key.action_word(key),
+    }
+    let result = try {
+        rex.key(session, payload, prefix)?
+        Effect.None
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
+            complain(FORWARD, detail)
+            Effect.None
+        }
+        e => fail e,
+    }
+    result
+}
+
+priv fn server_action(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
+    action: str, args: Option<std.json.Value>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let block_id: Option<str> = match brex.layout.focus(view) {
+        .Some(focused) => .Some(focused.block_id),
+        .None => .None,
+    }
+    let sent_args: Option<std.json.Value> = if rex.is_block_action(action) { .None } else { args }
+    let wanted = rex.action(session, block_id, action, sent_args, "key")?
+
+    let steps: Vec<Effect> = []
+    for client in move wanted {
+        if !known_action(rex, client.action) { continue }
+        let effect = perform(mut rex, session, view, client.action, client.args)?
+        steps.push(effect)
+    }
+    if steps.is_empty() { return Effect.None }
+    return Effect.Steps(steps)
+}
+
+/// Performs another client's `client.perform` request when we know the action and session.
+pub fn serve_perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
+    request: brex.rex.PerformRequest) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let same_session = match request.session_id.clone() {
+        .Some(id) => id == session,
+        .None => true,
+    }
+    if !same_session || !known_action(rex, request.action) {
+        let message = if !same_session { "brex is attached to another session" } else { "brex does not handle ${request.action}" }
+        rex.reply_error(request.call_id, "not_supported", message)?
+        return Effect.None
+    }
+
+    let effect = perform(mut rex, session, view, request.action, request.args)?
+    rex.reply_result(request.call_id, std.json.Value.Null)?
+    return effect
+}
+
+priv fn known_action(rex: brex.rex.Control, action: str) -> bool {
+    if is_client_action(action) { return true }
+    return rex.has_server_action(action)
+}
+
+priv fn is_client_action(action: str) -> bool {
+    for declared in client_actions() {
+        if declared.name == action { return true }
+    }
+    false
 }
 
 priv fn tab_new(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Effect
@@ -456,14 +599,14 @@ priv fn tab_view() -> brex.rex.SessionView {
     }
 }
 
-test "opening a window sends the keymap request with its actions, default layer, and no server actions" {
+test "opening a window sends the keymap request with its actions, default layer, and all server actions" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([ok(1, "{\"bindings\":[]}")])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
         let _ = brex.actions.Shortcuts.load(mut c)?
-        assert sent_at(server, "client.keymap", "{\"actions\":[{\"name\":\"client.tab.new\",\"kind\":\"client\",\"title\":\"New Tab\"},{\"name\":\"client.tab.next\",\"kind\":\"client\",\"title\":\"Next Tab\"},{\"name\":\"client.tab.previous\",\"kind\":\"client\",\"title\":\"Previous Tab\"},{\"name\":\"client.tab.goto\",\"kind\":\"client\",\"title\":\"Go to Tab\"},{\"name\":\"client.tab.close\",\"kind\":\"client\",\"title\":\"Close Tab\"},{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\"},{\"name\":\"pane.focus\",\"kind\":\"client\",\"title\":\"Focus Pane\"},{\"name\":\"pane.zoom\",\"kind\":\"client\",\"title\":\"Zoom Pane\"},{\"name\":\"pane.close\",\"kind\":\"client\",\"title\":\"Close Pane\"},{\"name\":\"pane.send_key\",\"kind\":\"client\",\"title\":\"Send Key\"},{\"name\":\"pane.resize\",\"kind\":\"client\",\"title\":\"Resize Pane\"}],\"server_actions\":\"none\",\"defaults\":[{\"name\":\"brex\",\"bindings\":[{\"keys\":[\"ctrl+shift+t\"],\"action\":\"client.tab.new\"},{\"keys\":[\"ctrl+shift+w\"],\"action\":\"pane.close\"}]}]}")
+        assert sent_at(server, "client.keymap", "{\"actions\":[{\"name\":\"client.tab.new\",\"kind\":\"client\",\"title\":\"New Tab\"},{\"name\":\"client.tab.next\",\"kind\":\"client\",\"title\":\"Next Tab\"},{\"name\":\"client.tab.previous\",\"kind\":\"client\",\"title\":\"Previous Tab\"},{\"name\":\"client.tab.goto\",\"kind\":\"client\",\"title\":\"Go to Tab\"},{\"name\":\"client.tab.close\",\"kind\":\"client\",\"title\":\"Close Tab\"},{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\"},{\"name\":\"pane.focus\",\"kind\":\"client\",\"title\":\"Focus Pane\"},{\"name\":\"pane.zoom\",\"kind\":\"client\",\"title\":\"Zoom Pane\"},{\"name\":\"pane.close\",\"kind\":\"client\",\"title\":\"Close Pane\"},{\"name\":\"pane.send_key\",\"kind\":\"client\",\"title\":\"Send Key\"},{\"name\":\"pane.resize\",\"kind\":\"client\",\"title\":\"Resize Pane\"},{\"name\":\"client.config.reload\",\"kind\":\"client\",\"title\":\"Reload Configuration\"}],\"server_actions\":\"all\",\"defaults\":[{\"name\":\"brex\",\"bindings\":[{\"keys\":[\"ctrl+shift+t\"],\"action\":\"client.tab.new\"},{\"keys\":[\"ctrl+shift+w\"],\"action\":\"pane.close\"}]}]}")
     }
 }
 
@@ -626,7 +769,6 @@ test "actions that do nothing make no request" {
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
         assert brex.actions.perform(mut c, "s", view, "pane.resize", args_of("direction", "\"left\""))? is .None
         assert brex.actions.perform(mut c, "s", view, "client.key.forward", .None)? is .None
-        assert brex.actions.perform(mut c, "s", view, "client.config.reload", .None)? is .None
         assert c.next_id == 1u64
     }
 }

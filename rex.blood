@@ -44,7 +44,54 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct CloseWindowArgs { session_id: str, undoable: bool }
 @derive(std.Json) priv struct CloseBlockArgs { session_id: str, block_id: str, undoable: bool }
 @derive(std.Json) priv struct ProcessArgs { session_id: str, block_id: str, args: NoArgs }
+@derive(std.Json) priv struct KeySendArgs { session_id: str, key: ForwardKey, prefix: Option<Vec<str>> = .None }
+@derive(std.Json) priv struct ActionArgs {
+    action: str,
+    @std.Json(omit_empty) args: Option<std.json.Value> = .None,
+    origin: str,
+    session_id: str,
+    @std.Json(omit_empty) block_id: Option<str> = .None,
+}
+@derive(std.Json) priv struct ReplyError { code: str, message: str }
+@derive(std.Json) priv struct ReplyArgs {
+    call_id: str,
+    @std.Json(omit_empty) result: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) error: Option<ReplyError> = .None,
+}
+@derive(std.Json, Copy) priv struct ReloadReply { generation: u64 = 0 }
+@derive(std.Json, Copy) priv struct KeyReply { handled: bool = false }
+@derive(std.Json) pub struct ForwardKey {
+    pub key: str,
+    pub mods: str,
+    pub consumed_mods: str,
+    pub text: str,
+    pub unshifted_codepoint: u64,
+    pub composing: bool,
+    pub action: str,
+}
+@derive(std.Json) pub struct ClientAction { pub action: str = "", pub args: Option<std.json.Value> = .None }
+@derive(std.Json) priv struct ActionReply { client_actions: Option<Vec<ClientAction>> = .None }
 @derive(std.Json) pub struct KeymapAction { pub name: str, pub kind: str, pub title: str }
+@derive(std.Json) pub struct KeymapActionInfo {
+    pub name: str = "",
+    pub kind: str = "",
+    pub title: str = "",
+    pub args: Option<std.json.Value> = .None,
+}
+@derive(std.Json) priv struct KeymapConfig { hash: str = "" }
+@derive(std.Json) pub struct Keymap {
+    pub bindings: Vec<KeymapBinding> = [],
+    pub actions: Vec<KeymapActionInfo> = [],
+    pub hash: str = "",
+}
+@derive(std.Json) pub struct PerformRequest {
+    pub call_id: str,
+    pub action: str,
+    pub args: Option<std.json.Value>,
+    pub origin: str,
+    pub session_id: Option<str>,
+    pub block_id: Option<str>,
+}
 @derive(std.Json) pub struct KeymapLayerBinding { pub keys: Vec<str>, pub action: str }
 @derive(std.Json) pub struct KeymapLayer { pub name: str, pub bindings: Vec<KeymapLayerBinding> }
 @derive(std.Json) pub struct KeymapRequest { pub actions: Vec<KeymapAction>, pub server_actions: str, pub defaults: Vec<KeymapLayer> }
@@ -56,7 +103,16 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct Envelope { type: str, id: Option<str> = .None, error: Option<Failure> = .None }
 @derive(std.Json, Copy) priv struct Payload<T> { payload: T }
 @derive(std.Json) priv struct EventSlot { type: str = "", payload: Option<EventBody> = .None }
-@derive(std.Json) priv struct EventBody { session_id: Option<str> = .None, event: Option<EventDetail> = .None }
+@derive(std.Json) priv struct EventBody {
+    session_id: Option<str> = .None,
+    event: Option<EventDetail> = .None,
+    call_id: Option<str> = .None,
+    action: Option<str> = .None,
+    args: Option<std.json.Value> = .None,
+    origin: Option<str> = .None,
+    block_id: Option<str> = .None,
+    hash: Option<str> = .None,
+}
 @derive(std.Json) priv struct EventDetail { type: str = "", payload: Option<Revision> = .None }
 @derive(std.Json, Copy) priv struct Revision { revision: u64 = 0 }
 @derive(std.Json) priv struct Failure { code: str, message: str }
@@ -96,7 +152,11 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct ProcessReply { foreground: Option<ProcessInfo> = .None }
 @derive(std.Json) priv struct ProcessInfo { cwd: Option<str> = .None }
 @derive(std.Json) pub struct KeymapBinding { pub keys: Vec<str> = [], pub action: str = "", pub args: Option<std.json.Value> = .None, pub mode: Option<str> = .None }
-@derive(std.Json) priv struct KeymapReply { bindings: Option<Vec<KeymapBinding>> = .None }
+@derive(std.Json) priv struct KeymapReply {
+    bindings: Option<Vec<KeymapBinding>> = .None,
+    actions: Option<Vec<KeymapActionInfo>> = .None,
+    config: Option<KeymapConfig> = .None,
+}
 @derive(std.Json) priv struct Screen { content: str, id: Option<u64> = .None, total: u64 = 0 }
 @derive(std.Json) priv struct Part { data: str, eof: bool }
 
@@ -117,11 +177,22 @@ pub linear struct Control {
     next_id: u64,
     session_id: str,
     events: Vec<SessionEvent>,
+    keymap_changed: Option<str>,
+    performs: Vec<PerformRequest>,
+    server_actions: Vec<KeymapActionInfo>,
 }
 
 /// Connects to the server at `path` and introduces ourselves.
 pub fn Control.open(path: str) -> Control needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
-    let c = Control { socket: Socket.open(path, "/api/control", "rex.control.v1")?, next_id: 1, session_id: "", events: [] }
+    let c = Control {
+        socket: Socket.open(path, "/api/control", "rex.control.v1")?,
+        next_id: 1,
+        session_id: "",
+        events: [],
+        keymap_changed: .None,
+        performs: [],
+        server_actions: [],
+    }
     errdefer c.close()
     c.socket.send(http.WS_OPCODE_TEXT, HELLO)?
     let welcome = c.receive()?
@@ -139,7 +210,7 @@ pub fn Control.descriptor(c: Control) -> i32 {
 }
 
 pub fn Control.pending(c: Control) -> bool {
-    !c.events.is_empty()
+    !c.events.is_empty() || !c.performs.is_empty() || c.keymap_changed is .Some(_)
 }
 
 pub fn Control.sessions(mut c: Control) -> Vec<Session> needs { std.sys.Net, std.sys.Random } fails { Error } {
@@ -212,9 +283,77 @@ pub fn Control.ticket(mut c: Control, session_id: str, block_id: str) -> str nee
 }
 
 /// The resolved key bindings this client can run, from its actions, the configuration, and its defaults.
-pub fn Control.keymap(mut c: Control, move args: KeymapRequest) -> Vec<KeymapBinding> needs { std.sys.Net, std.sys.Random } fails { Error } {
+pub fn Control.keymap(mut c: Control, move args: KeymapRequest) -> Keymap needs { std.sys.Net, std.sys.Random } fails { Error } {
     let reply = c.call<KeymapRequest, KeymapReply>("client.keymap", move args)?
-    reply.bindings ?? []
+    let KeymapReply { bindings, actions, config } = move reply
+    let bound = bindings ?? []
+    let declared = actions ?? []
+    let hash = match config {
+        .Some(conf) => conf.hash,
+        .None => "",
+    }
+    c.server_actions = declared.clone()
+    Keymap { bindings: bound, actions: declared, hash }
+}
+
+/// Sends a key to the server, with the earlier keys of its sequence in `prefix`.
+pub fn Control.key(mut c: Control, session_id: str, key: ForwardKey, prefix: Vec<str>) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let before: Option<Vec<str>> = if prefix.is_empty() { .None } else { .Some(prefix.clone()) }
+    let args = KeySendArgs { session_id: session_id.clone(), key: key.clone(), prefix: before }
+    let _ = c.call<KeySendArgs, KeyReply>("client.key", args)?
+}
+
+/// Runs an action on the server and returns the client actions it asked us to perform in order.
+pub fn Control.action(mut c: Control, session_id: str, block_id: Option<str>, action: str, args: Option<std.json.Value>, origin: str) -> Vec<ClientAction> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let payload = ActionArgs { action: action.clone(), args: args.clone(), origin: origin.clone(), session_id: session_id.clone(), block_id: block_id.clone() }
+    let reply = c.call<ActionArgs, ActionReply>("client.action", payload)?
+    reply.client_actions ?? []
+}
+
+/// Asks the server to reload the configuration file.
+pub fn Control.config_reload(mut c: Control) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let _ = c.call<NoArgs, ReloadReply>("server.config_reload", NoArgs {})?
+}
+
+/// Answers a request without waiting for the answer, so this never runs another request in turn.
+pub fn Control.reply_result(mut c: Control, call_id: str, result: std.json.Value) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    c.send_reply(call_id, .Some(result.clone()), .None)?
+}
+
+pub fn Control.reply_error(mut c: Control, call_id: str, code: str, message: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let error = ReplyError { code: code.clone(), message: message.clone() }
+    c.send_reply(call_id, .None, .Some(error))?
+}
+
+fn Control.send_reply(mut c: Control, call_id: str, result: Option<std.json.Value>, error: Option<ReplyError>) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let id = "${c.next_id}"
+    c.next_id += 1
+    let payload = ReplyArgs { call_id: call_id.clone(), result: result.clone(), error: error.clone() }
+    c.socket.send(http.WS_OPCODE_TEXT, std.json.encode(Request<ReplyArgs> { id, method: "client.reply", payload }))?
+}
+
+pub fn Control.take_performs(mut c: Control) -> Vec<PerformRequest> {
+    std.mem.replace(mut c.performs, [])
+}
+
+pub fn Control.take_keymap_changed(mut c: Control) -> Option<str> {
+    let hash = c.keymap_changed.clone()
+    c.keymap_changed = .None
+    hash
+}
+
+pub fn Control.has_server_action(c: Control, name: str) -> bool {
+    for action in c.server_actions {
+        if action.name == name { return true }
+    }
+    false
+}
+
+pub fn Control.is_block_action(c: Control, name: str) -> bool {
+    for action in c.server_actions {
+        if action.name == name { return action.kind == "block" }
+    }
+    false
 }
 
 /// Creates a window with one new shell block, using the focused block's directory when known.
@@ -639,9 +778,7 @@ pub fn Control.pull(mut c: Control, mut poll: ControlPoll) -> () needs { std.sys
 }
 
 /// Keeps the events we follow and skips every other one, including one with an unexpected shape.
-fn Control.remember(mut c: Control, msg: str) -> () fails { Error } {
-    if c.session_id.is_empty() { return }
-
+fn Control.remember(mut c: Control, msg: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
     let envelope = decode<Payload<EventSlot>>(msg) catch {
         Error.Json(_) => return,
         e => fail e,
@@ -680,11 +817,49 @@ fn Control.remember(mut c: Control, msg: str) -> () fails { Error } {
             .Some(id) if id == c.session_id => c.events.push(SessionEvent.Destroyed),
             _ => {}
         }
+        return
+    }
+
+    if slot.type == "keymap_changed" {
+        c.keymap_changed = .Some(body.hash ?? "")
+        return
+    }
+
+    if slot.type == "client_prompt_requested" {
+        match body.call_id {
+            .Some(call_id) => c.reply_error(call_id, "not_supported", "brex cannot show prompts")?,
+            .None => {}
+        }
+        return
+    }
+
+    if slot.type == "client_call_requested" {
+        match body.call_id {
+            .Some(call_id) => c.reply_error(call_id, "not_supported", "brex cannot make calls for actions")?,
+            .None => {}
+        }
+        return
+    }
+
+    if slot.type == "client_perform_requested" {
+        let call_id = match body.call_id {
+            .Some(id) => id,
+            .None => return,
+        }
+        let request = PerformRequest {
+            call_id,
+            action: body.action ?? "",
+            args: body.args,
+            origin: body.origin ?? "",
+            session_id: body.session_id,
+            block_id: body.block_id,
+        }
+        c.performs.push(request)
     }
 }
 
 /// Buffers a control message read while a stream was being polled.
-fn Control.accept(mut c: Control, bytes: std.bytes.Bytes) -> () fails { Error } {
+fn Control.accept(mut c: Control, bytes: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
     let msg = text(bytes)?
     let head = decode<Envelope>(msg)?
     if head.type == "event" { c.remember(msg)? }
@@ -749,7 +924,7 @@ test "a window is found by label, position, or the beginning of one label" {
 priv fn test_replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
     let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
     errdefer std.sys.Net.close_quiet(move server)
-    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1, session_id: "", events: [] }
+    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1, session_id: "", events: [], keymap_changed: .None, performs: [], server_actions: [] }
     errdefer c.close()
     for n in 0..messages.len() {
         std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, messages[n], .None)) catch { e => fail .Io(e) }
