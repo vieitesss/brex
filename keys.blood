@@ -1101,3 +1101,131 @@ test "Matcher matches a named space against typed space" {
     assert key.name == " "
     assert key.char == .Some(cp(' '))
 }
+
+priv fn gesture_bindings() -> Vec<Binding> {
+    return [
+        Binding { keys: ["ctrl+space", "c"], action: "client.tab.new" },
+        Binding {
+            keys: ["ctrl+space", "shift+-"],
+            action: "pane.split",
+            args: .Some(json_arg("{\"direction\":\"right\"}")),
+        },
+    ]
+}
+
+priv fn gesture_available() -> Vec<str> {
+    return ["client.tab.new", "pane.split"]
+}
+
+priv fn raw_event(kind: u32, mods: u32, a: i32, b: i32, t_ns: u64) -> ui.engine.HostEvent {
+    return ui.engine.HostEvent { kind: kind, mods: mods, a: a, b: b, t_ns: t_ns }
+}
+
+test "Matcher keeps a held sequence across modifier-only events" {
+    let chain = ev_key_at(8u32, ui.engine.HOST_KEY_SPACE, 1000u64)
+    let mods_clear = raw_event(ui.engine.EV_MODS, 0u32, 0, 0, 1010u64)
+    let c = ev_text_at(0u32, cp('c'), 1020u64)
+
+    let m = matcher_new(gesture_bindings(), gesture_available())
+    assert matcher_feed(mut m, chain) is .Wait
+    let events = forward_events(matcher_feed(mut m, mods_clear))
+    assert events.len() == 1u64
+    assert same_event(events[0], mods_clear)
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, c))
+    assert action == "client.tab.new"
+
+    let m = matcher_new(gesture_bindings(), gesture_available())
+    let mods_shift = raw_event(ui.engine.EV_MODS, 2u32, 0, 0, 1030u64)
+    let underscore = ev_text_at(2u32, cp('_'), 1040u64)
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let events = forward_events(matcher_feed(mut m, mods_clear))
+    assert events.len() == 1u64 && same_event(events[0], mods_clear)
+    let events = forward_events(matcher_feed(mut m, mods_shift))
+    assert events.len() == 1u64 && same_event(events[0], mods_shift)
+    let (action, args, _, _) = run_parts(matcher_feed(mut m, underscore))
+    assert action == "pane.split"
+    assert args is .Some(value) && std.json.encode(value) == "{\"direction\":\"right\"}"
+}
+
+test "Matcher keeps a held sequence across pointer moves" {
+    let chain = ev_key_at(8u32, ui.engine.HOST_KEY_SPACE, 1100u64)
+    let mouse_move = raw_event(ui.engine.EV_MOVE, 0u32, 320, 480, 1110u64)
+    let c = ev_text_at(0u32, cp('c'), 1120u64)
+
+    let m = matcher_new(gesture_bindings(), gesture_available())
+    assert matcher_feed(mut m, chain) is .Wait
+    let events = forward_events(matcher_feed(mut m, mouse_move))
+    assert events.len() == 1u64 && same_event(events[0], mouse_move)
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, c))
+    assert action == "client.tab.new"
+}
+
+test "Matcher keeps repeat state across modifier and move events" {
+    let press = ev_key_at(12u32, cp('1').to_i32(), 1200u64)
+    let mods = raw_event(ui.engine.EV_MODS, 0u32, 0, 0, 1210u64)
+    let repeat_event = ev_key_at(12u32 | ui.engine.MOD_REPEAT, cp('1').to_i32(), 1220u64)
+
+    let m = matcher_new(
+        [Binding { keys: ["ctrl+alt+1"], action: "pane.zoom" }],
+        ["pane.zoom"],
+    )
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, press))
+    assert action == "pane.zoom"
+    let events = forward_events(matcher_feed(mut m, mods))
+    assert events.len() == 1u64 && same_event(events[0], mods)
+    assert matcher_feed(mut m, repeat_event) is .Swallow
+
+    let move_event = raw_event(ui.engine.EV_MOVE, 0u32, 40, 50, 1230u64)
+    let m = matcher_new(
+        [Binding { keys: ["ctrl+alt+1"], action: "pane.zoom" }],
+        ["pane.zoom"],
+    )
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, press))
+    assert action == "pane.zoom"
+    let events = forward_events(matcher_feed(mut m, move_event))
+    assert events.len() == 1u64 && same_event(events[0], move_event)
+    assert matcher_feed(mut m, repeat_event) is .Swallow
+}
+
+test "Matcher treats committed text as a key event" {
+    let chain = ev_key_at(8u32, ui.engine.HOST_KEY_SPACE, 1400u64)
+
+    let m = matcher_new(
+        [Binding { keys: ["ctrl+space", "c"], action: "client.tab.new" }],
+        ["client.tab.new"],
+    )
+    assert matcher_feed(mut m, chain) is .Wait
+    let commit_x = raw_event(ui.engine.EV_COMMIT, 0u32, 1, cp('x').to_i32(), 1410u64)
+    let events = forward_events(matcher_feed(mut m, commit_x))
+    assert events.len() == 2u64
+    assert same_event(events[0], chain)
+    assert same_event(events[1], commit_x)
+
+    let m = matcher_new(
+        [Binding { keys: ["ctrl+space", "c"], action: "client.tab.new" }],
+        ["client.tab.new"],
+    )
+    assert matcher_feed(mut m, chain) is .Wait
+    let commit_c = raw_event(ui.engine.EV_COMMIT, 0u32, 1, cp('c').to_i32(), 1420u64)
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, commit_c))
+    assert action == "client.tab.new"
+    assert key.name == "c"
+    assert key.char == .Some(cp('c'))
+
+    let m = matcher_new(
+        [Binding { keys: ["ctrl+space", "c"], action: "client.tab.new" }],
+        ["client.tab.new"],
+    )
+    assert matcher_feed(mut m, chain) is .Wait
+    let composed_c = raw_event(
+        ui.engine.EV_COMMIT,
+        ui.engine.COMMIT_COMPOSED,
+        1,
+        cp('c').to_i32(),
+        1430u64,
+    )
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, composed_c))
+    assert action == "client.tab.new"
+    assert key.mods == empty_mods()
+}
