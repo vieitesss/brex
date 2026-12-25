@@ -2570,3 +2570,148 @@ test "blur resets shortcut repeat state" {
     }
 }
 
+test "a changed keymap hash reloads and sends held sequence keys to the terminal" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
+            keys: ["ctrl+space", "c"],
+            action: "client.tab.next",
+        }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let prefix = ui.engine.HostEvent {
+            kind: ui.engine.EV_KEY,
+            mods: raw_ctrl(),
+            a: ui.engine.HOST_KEY_SPACE,
+            b: 0,
+            t_ns: 0u64,
+        }
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
+        room[0] = prefix
+        input.pending = 1u64
+        input.window_reported = true
+
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            "{\"type\":\"event\",\"payload\":{\"type\":\"keymap_changed\",\"payload\":{\"generation\":2,\"hash\":\"two\"}}}",
+            ok(1, "{}"),
+            ok(2, "{\"bindings\":[{\"keys\":[\"ctrl+space\",\"x\"],\"action\":\"pane.zoom\"}],\"actions\":[],\"config\":{\"generation\":2,\"hash\":\"two\"}}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let watches = brex.window.Watches { wakes: [] }
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        let live = brex.window.Live { state, win, terminal: t, watches }
+        defer live.win.close()
+        defer live.terminal.close()
+
+        let first = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
+            { block, mut _open_rex, mut _open_win =>
+                match optional_test_terminal(block) {
+                    .Some(next) => return brex.window.Attempt.Opened(move next),
+                    .None => return brex.window.Attempt.Gone,
+                }
+            })?
+        assert first is .Done
+        assert typed.is_empty()
+
+        let _ = brex.rex.Control.view(mut c, "s")?
+        let second = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
+            { block, mut _open_rex, mut _open_win =>
+                match optional_test_terminal(block) {
+                    .Some(next) => return brex.window.Attempt.Opened(move next),
+                    .None => return brex.window.Attempt.Gone,
+                }
+            })?
+        assert second is .Done
+        let .Some(view_sent) = next_sent(server) else { assert false; return }
+        assert view_sent.method == "session.view"
+        let .Some(keymap_sent) = next_sent(server) else { assert false; return }
+        assert keymap_sent.method == "client.keymap"
+        let text = typed.to_str() catch { std.Malformed { .. } => { assert false; return } }
+        assert text == "\u{0}"
+    }
+}
+
+test "an unchanged keymap hash keeps shortcuts and their held keys" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
+            keys: ["ctrl+space", "c"],
+            action: "client.tab.next",
+        }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let prefix = ui.engine.HostEvent {
+            kind: ui.engine.EV_KEY,
+            mods: raw_ctrl(),
+            a: ui.engine.HOST_KEY_SPACE,
+            b: 0,
+            t_ns: 0u64,
+        }
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
+        room[0] = prefix
+        input.pending = 1u64
+        input.window_reported = true
+
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            "{\"type\":\"event\",\"payload\":{\"type\":\"keymap_changed\",\"payload\":{\"generation\":2,\"hash\":\"\"}}}",
+            ok(1, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let watches = brex.window.Watches { wakes: [] }
+        let t = test_terminal(move pane, move scroll)?
+        t.block = "b1"
+        let live = brex.window.Live { state, win, terminal: t, watches }
+        defer live.win.close()
+        defer live.terminal.close()
+
+        let first = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
+            { block, mut _open_rex, mut _open_win =>
+                match optional_test_terminal(block) {
+                    .Some(next) => return brex.window.Attempt.Opened(move next),
+                    .None => return brex.window.Attempt.Gone,
+                }
+            })?
+        assert first is .Done
+
+        let _ = brex.rex.Control.view(mut c, "s")?
+        let second = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
+            { block, mut _open_rex, mut _open_win =>
+                match optional_test_terminal(block) {
+                    .Some(next) => return brex.window.Attempt.Opened(move next),
+                    .None => return brex.window.Attempt.Gone,
+                }
+            })?
+        assert second is .Done
+        assert typed.is_empty()
+        assert c.next_id == 2u64
+    }
+}
