@@ -538,17 +538,12 @@ priv fn size_window(mut win: ui.Window, terminal: Terminal) -> ((f32, f32), (f32
 /// Opens a window for the session and follows its focused block as focus, tabs, and blocks change.
 ///
 /// The window keeps its OS size across swaps, and a new terminal takes it with a polite own.
+/// When the session ends or has no blocks left, the picker takes over in the same window.
 pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: str, mut view: brex.rex.SessionView)
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error, NoWindow } {
-    let win = open_window(session_label)?
-    defer win.close()
-
-    let shortcuts = brex.actions.Shortcuts.load(mut rex)?
-    let poll = brex.rex.ControlPoll.open(rex)?
-    defer poll.close()
-
-    let _ = run_session(session_label, path, mut win, mut rex, session, view, mut shortcuts, mut poll, .None)?
+    let _ = window_loop(session_label, path, mut rex,
+        WindowOpening.Session { session_id: session.clone(), view: view.clone() })?
 }
 
 /// `brex window`: opens a picker on Rex's sessions, then opens the chosen session in the same window.
@@ -557,27 +552,7 @@ pub fn pick(path: str)
     fails { brex.rex.Error, NoWindow } {
     let rex = brex.rex.Control.open(path)?
     defer rex.close()
-    let win = open_window("brex")?
-    defer win.close()
-
-    let shortcuts = brex.actions.Shortcuts.load(mut rex)?
-    let poll = brex.rex.ControlPoll.open(rex)?
-    defer poll.close()
-    let watches = Watches { wakes: [] }
-    defer watches.clear()
-    watches.control(win, rex)
-
-    let sessions = rex.attach_all()?
-    let screen = PickScreen { state: brex.picker.State.new(), window: (OPEN_W, OPEN_H) }
-    let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
-    let _ = win.set_title("brex")
-
-    let scene = ui.Scene.open<Nothing>(512, OPEN_W, OPEN_H)
-    defer scene.close()
-    scene.prefer(.Instant)
-    win.set_visible(true)
-    let input = PickInput.new()
-    pick_loop(path, mut win, mut rex, mut shortcuts, mut poll, mut screen, mut input, mut scene, mut watches)?
+    let _ = window_loop("brex", path, mut rex, WindowOpening.Picker)?
 }
 
 priv struct PickInput {
@@ -704,6 +679,17 @@ priv fn after_session(mut state: brex.picker.State, reason: SessionEnd, window_h
     stay
 }
 
+/// What an open session hands off to when it ends.
+@derive(Eq, Copy)
+priv enum WindowNext {
+    Picker,
+    Quit,
+}
+
+priv fn next_after_session(mut state: brex.picker.State, reason: SessionEnd, window_h: f32) -> WindowNext {
+    if after_session(mut state, reason, window_h) { .Picker } else { .Quit }
+}
+
 priv enum ChoiceOutcome {
     Ended { session_id: str, reason: SessionEnd, window: (f32, f32) },
     Refused { session_id: str, action: str, attached: bool, code: str, message: str },
@@ -725,16 +711,25 @@ priv fn refresh_picker_sessions(mut screen: PickScreen, mut rex: brex.rex.Contro
     changed || moved
 }
 
-/// Refreshes Rex's sessions after leaving one, detaching when that session still exists.
-priv fn leave_session(mut rex: brex.rex.Control, session_id: str, attached: bool) -> Vec<brex.rex.Session>
+/// Asks for the current session list and list-change events when the picker appears, detaching a
+/// session we left when it still exists (it has no blocks left).
+priv fn enter_picker(mut rex: brex.rex.Control, session_id: Option<str>, attached: bool) -> Vec<brex.rex.Session>
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let _ = rex.events()?
-    let sessions = rex.sessions()?
-    let exists = sessions.any { s => s.session_id == session_id }
-    if attached && exists { rex.detach(session_id)? }
-    let _ = rex.events()?
-    let _ = rex.take_sessions_changed()
+    let sessions = rex.attach_all()?
+    if session_id is .Some(id) {
+        let exists = sessions.any { s => s.session_id == id }
+        if attached && exists { rex.detach(id)? }
+        let _ = rex.take_sessions_changed()
+    }
     sessions
+}
+
+priv fn enter_after_session(mut screen: PickScreen, mut win: ui.Window, mut rex: brex.rex.Control,
+    session_id: str, attached: bool) needs { ui.WindowHost, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let sessions = enter_picker(mut rex, .Some(session_id.clone()), attached)?
+    let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
+    let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+    let _ = win.set_title("brex")
 }
 
 priv fn open_and_run(session_id: str, label: str, path: str, mut win: ui.Window, mut rex: brex.rex.Control,
@@ -798,16 +793,16 @@ priv fn handle_choice(outcome: ChoiceOutcome, mut screen: PickScreen, mut win: u
     match outcome {
         .Ended { session_id, reason, window } => {
             screen.window = window
-            if !after_session(mut screen.state, reason, window.1) { return true }
-            let sessions = leave_session(mut rex, session_id, true)?
-            let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
-            let _ = brex.picker.State.reveal(mut screen.state, window.1)
-            let _ = win.set_title("brex")
-            false
+            match next_after_session(mut screen.state, reason, window.1) {
+                .Quit => true,
+                .Picker => {
+                    enter_after_session(mut screen, mut win, mut rex, session_id, true)?
+                    false
+                }
+            }
         }
         .Refused { session_id, action, attached, code, message } => {
-            let sessions = leave_session(mut rex, session_id, attached)?
-            let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
+            enter_after_session(mut screen, mut win, mut rex, session_id, attached)?
             let detail = refusal_detail(code, message)
             complain_pick(action, detail)
             let _ = brex.picker.State.set_message(mut screen.state, detail)
@@ -852,6 +847,56 @@ priv fn draw_picker(mut win: ui.Window, mut scene: ui.Scene<Nothing>, state: bre
     scene.invalidate()
     let kind = scene.step_host_with(PickerScreen { state: state.clone(), window, fg, bg }, mut win, draw_picker_screen)
     let _ = win.present(mut scene, kind, scene.wants_frame())
+}
+
+priv enum WindowOpening {
+    Picker,
+    Session { session_id: str, view: brex.rex.SessionView },
+}
+
+/// Opens the window and owns its shortcuts, poll, watches, picker state, scene, and loop.
+/// `show` and `pick` differ only in what they open first.
+priv fn window_loop(label: str, path: str, mut rex: brex.rex.Control, opening: WindowOpening)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
+    fails { brex.rex.Error, NoWindow } {
+    let win = open_window(label)?
+    defer win.close()
+
+    let shortcuts = brex.actions.Shortcuts.load(mut rex)?
+    let poll = brex.rex.ControlPoll.open(rex)?
+    defer poll.close()
+
+    let screen = PickScreen { state: brex.picker.State.new(), window: (OPEN_W, OPEN_H) }
+    let scene = ui.Scene.open<Nothing>(512, OPEN_W, OPEN_H)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let input = PickInput.new()
+
+    match opening {
+        .Picker => {
+            let sessions = enter_picker(mut rex, .None, false)?
+            let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
+            let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+            let _ = win.set_title("brex")
+        }
+        .Session { session_id, view } => {
+            let (reason, size) = run_session(label, path, mut win, mut rex, session_id, view,
+                mut shortcuts, mut poll, .None)?
+            screen.window = size
+            match next_after_session(mut screen.state, reason, size.1) {
+                .Quit => return,
+                .Picker => {
+                    size_pick_scene(mut scene, screen.window)
+                    enter_after_session(mut screen, mut win, mut rex, session_id, true)?
+                }
+            }
+        }
+    }
+    let watches = Watches { wakes: [] }
+    defer watches.clear()
+    watches.control(win, rex)
+    win.set_visible(true)
+    pick_loop(path, mut win, mut rex, mut shortcuts, mut poll, mut screen, mut input, mut scene, mut watches)?
 }
 
 priv fn pick_loop(path: str, mut win: ui.Window, mut rex: brex.rex.Control,
@@ -911,6 +956,12 @@ priv fn pick_loop(path: str, mut win: ui.Window, mut rex: brex.rex.Control,
             .None => { if need_draw { dirty = true } }
         }
     }
+}
+
+/// Whether an open session has control work besides list changes, which it takes and ignores.
+priv fn session_work_pending(mut rex: brex.rex.Control) -> bool {
+    let _ = rex.take_sessions_changed()
+    brex.rex.Control.pending(rex)
 }
 
 /// Follows one session in the window until the window closes or the session ends.
@@ -976,7 +1027,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
                 .None => return (SessionEnd.Gone, input.window),
             }
         }
-        if output.ended || brex.rex.Control.pending(rex) {
+        if session_work_pending(mut rex) || output.ended {
             match follow_control(mut live, mut win, mut rex, mut poll, mut input, open_rex)? {
                 .Some(reason) => return (reason, input.window),
                 .None => {}
@@ -4473,4 +4524,72 @@ test "picker input types, erases a multibyte character, moves, chooses, and clos
 
     let quit = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     assert p.feed(quit) is .Closed
+}
+
+test "a session opened by name leads to the picker on Gone and quits on Closed" {
+    let state = brex.picker.State.new()
+    let _ = brex.picker.State.set_text(mut state, "typed")
+    let _ = brex.picker.State.set_message(mut state, "refused\nnow")
+    match brex.window.next_after_session(mut state, brex.window.SessionEnd.Gone, 600.0) {
+        brex.window.WindowNext.Picker => {}
+        brex.window.WindowNext.Quit => assert false,
+    }
+    assert state.text == ""
+    assert state.message == ""
+
+    let _ = brex.picker.State.set_text(mut state, "typed")
+    match brex.window.next_after_session(mut state, brex.window.SessionEnd.Closed, 600.0) {
+        brex.window.WindowNext.Quit => {}
+        brex.window.WindowNext.Picker => assert false,
+    }
+}
+
+test "a list-change event does not keep an open session waiting on control work" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let created = "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"x\",\"label\":\"ex\"}}}}"
+        let (c, server) = test_replies([created])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        c.pull(mut poll)?
+
+        assert brex.rex.Control.pending(c)
+        assert !brex.window.session_work_pending(mut c)
+        assert !brex.rex.Control.pending(c)
+        assert c.next_id == 1u64
+    }
+}
+
+test "the picker refreshes the list when it appears and detaches a session that still exists" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            ok(1, "{\"sessions\":[{\"session_id\":\"s1\",\"label\":\"dev\"},{\"session_id\":\"s2\",\"label\":\"notes\"}]}"),
+            ok(2, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let sessions = brex.window.enter_picker(mut c, .Some("s1"), true)?
+        assert sessions.len() == 2u64
+        assert sessions[0].session_id == "s1"
+        assert sessions[1].label == "notes"
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"s1\"}")
+    }
+
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            ok(1, "{\"sessions\":[{\"session_id\":\"s2\",\"label\":\"notes\"}]}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let sessions = brex.window.enter_picker(mut c, .Some("gone"), true)?
+        assert sessions.len() == 1u64
+        assert sessions[0].session_id == "s2"
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        assert c.next_id == 2u64
+    }
 }
