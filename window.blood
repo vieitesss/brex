@@ -772,6 +772,53 @@ fn bar_pointer(mut t: Terminal, g: brex.scrollbar.Metrics, kind: u32, x: f32, y:
     consumed
 }
 
+priv enum BarPointer {
+    Pass,
+    Handled,
+    Click(Taken),
+}
+
+/// Gives one pointer event over the tab bar its hover and click handling.
+fn tabbar_pointer(mut t: Terminal, mut bar: brex.tabbar.State, tabs: [brex.layout.Tab],
+    kind: u32, pointer: (f32, f32), window: (f32, f32)) -> BarPointer {
+    let (px, py) = pointer
+    let was = brex.tabbar.State.hover(bar, tabs, window.0)
+    bar.pointer = .Some((px, py))
+    let target = brex.tabbar.State.hover(bar, tabs, window.0)
+    if was != target { t.pane.dirty = true }
+    let g = bar_metrics(t, window)
+    let area_y = brex.tabbar.pane_y(py)
+    if brex.tabbar.over(py) {
+        if bar_pointer(mut t, g, kind, px, area_y) { return .Handled }
+        if kind == ui.engine.EV_DOWN {
+            match target {
+                .Plus => return .Click(Taken.NewTab),
+                .Tab { index } => {
+                    if tabs[index].active { return .Handled }
+                    return .Click(Taken.SelectTab(tabs[index].window_id.clone()))
+                }
+                .None => {}
+            }
+            return .Handled
+        }
+        if t.pane.drag is .None { return .Handled }
+        return .Pass
+    }
+    if bar_pointer(mut t, g, kind, px, area_y) { return .Handled }
+    return .Pass
+}
+
+/// Gives one wheel event over the tab bar its scroll amount.
+fn tabbar_scroll(mut bar: brex.tabbar.State, tabs: [brex.layout.Tab], event: ui.engine.HostEvent, window_w: f32) -> bool {
+    let delta = (0.0 - event.a.to_f32() - event.b.to_f32()) / HOST_FIXED
+    if ui.engine.wheel_precise(event.mods) {
+        return brex.tabbar.State.track(mut bar, tabs, window_w, delta)
+    }
+    bar.carry = 0.0
+    let step = if delta > 0.0 { 1i64 } else if delta < 0.0 { -1i64 } else { 0i64 }
+    return brex.tabbar.State.scroll(mut bar, tabs, window_w, step)
+}
+
 fn bar_down(mut t: Terminal, g: brex.scrollbar.Metrics, x: f32, y: f32) -> bool {
     let r = t.bar.press(g, x, y)
     if !r.consumed { t.bar.set_hover(g.over(x, y)); return false }
@@ -1043,6 +1090,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
         let event = ui.engine.HostEvent { t_ns: now, ..i.events[i.at] }
         i.at += 1u64
         if event.kind == ui.engine.EV_QUIT { return Taken.Closed }
+
         if event.kind == ui.engine.EV_RESIZE {
             // Only the drawing area changes here. The terminal follows once Rex has resized it.
             let (width, height) = (event.a.to_f32() / HOST_FIXED, event.b.to_f32() / HOST_FIXED)
@@ -1055,47 +1103,25 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
             }
             continue
         }
+
         if event.kind == ui.engine.EV_SCROLL && brex.tabbar.over(i.pointer.1) {
-            let delta = (0.0 - event.a.to_f32() - event.b.to_f32()) / HOST_FIXED
-            let moved = if ui.engine.wheel_precise(event.mods) {
-                brex.tabbar.State.track(mut bar, tabs, i.window.0, delta)
-            } else {
-                bar.carry = 0.0
-                let step = if delta > 0.0 { 1i64 } else if delta < 0.0 { -1i64 } else { 0i64 }
-                brex.tabbar.State.scroll(mut bar, tabs, i.window.0, step)
+            if tabbar_scroll(mut bar, tabs, event, i.window.0) {
+                t.pane.dirty = true
             }
-            if moved { t.pane.dirty = true }
             continue
         }
+
         if event.kind == ui.engine.EV_BLUR {
             let g = bar_metrics(t, i.window)
             bar_cancel(mut t, g)
         }
+
         if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
             i.pointer = (event.a.to_f32() / HOST_FIXED, event.b.to_f32() / HOST_FIXED)
-            let (px, py) = i.pointer
-            let was = brex.tabbar.State.hover(bar, tabs, i.window.0)
-            bar.pointer = .Some((px, py))
-            let target = brex.tabbar.State.hover(bar, tabs, i.window.0)
-            if was != target { t.pane.dirty = true }
-            let g = bar_metrics(t, i.window)
-            let area_y = brex.tabbar.pane_y(py)
-            if brex.tabbar.over(py) {
-                if bar_pointer(mut t, g, event.kind, px, area_y) { continue }
-                if event.kind == ui.engine.EV_DOWN {
-                    match target {
-                        .Plus => return Taken.NewTab,
-                        .Tab { index } => {
-                            if tabs[index].active { continue }
-                            return Taken.SelectTab(tabs[index].window_id.clone())
-                        }
-                        .None => {}
-                    }
-                    continue
-                }
-                if t.pane.drag is .None { continue }
-            } else if bar_pointer(mut t, g, event.kind, px, area_y) {
-                continue
+            match tabbar_pointer(mut t, mut bar, tabs, event.kind, i.pointer, i.window) {
+                .Pass => {}
+                .Handled => continue,
+                .Click(taken) => return taken,
             }
         }
         match shortcuts.feed(brex.keys.event_to_bindings(event)) {
