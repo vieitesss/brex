@@ -74,8 +74,13 @@ pub fn Key.parse(text: str) -> Option<Key> { parse_binding_key(text) }
 pub fn Key.from_event(ev: ui.engine.HostEvent) -> Option<Key> { event_key_from(ev) }
 
 priv fn parse_binding_key(text: str) -> Option<Key> {
+    let .Some(p) = parse_binding_parsed(text) else { return .None }
+    return .Some(binding_key(p.mods, p.token))
+}
+
+priv fn parse_binding_parsed(text: str) -> Option<Parsed> {
     let .Some((mods, token)) = split_key(text) else { return .None }
-    return .Some(binding_key(mods, token))
+    return .Some(Parsed { mods, token, repeat: false })
 }
 
 priv fn event_key_from(ev: ui.engine.HostEvent) -> Option<Key> {
@@ -100,6 +105,208 @@ priv fn event_key(p: Parsed) -> Key {
             repeat: p.repeat,
         },
     }
+}
+
+/// One resolved Rex binding: ordered keys, action, optional JSON args, and optional mode.
+pub struct Binding {
+    pub keys: Vec<str>,
+    pub action: str,
+    pub args: Option<std.json.Value> = .None,
+    pub mode: Option<str> = .None,
+}
+
+/// What the caller should do with one host event.
+pub enum Outcome {
+    Run { action: str, args: Option<std.json.Value>, key: Key, prefix: Vec<Key> },
+    Wait,
+    Swallow,
+    Forward { events: Vec<ui.engine.HostEvent> },
+}
+
+priv const FORWARD_ACTION: str = "client.key.forward"
+
+priv struct Rule {
+    keys: Vec<Parsed>,
+    action: str,
+    args: Option<std.json.Value>,
+}
+
+/// Resolved bindings and available actions, remembering any held sequence keys.
+pub struct Matcher {
+    rules: Vec<Rule>,
+    available: Vec<str>,
+    held_events: Vec<ui.engine.HostEvent>,
+    held_keys: Vec<Parsed>,
+    last_rule: Option<u64>,
+}
+
+/// Builds a matcher from resolved bindings and caller-available action names.
+pub fn Matcher.new(move bindings: Vec<Binding>, move available: Vec<str>) -> Matcher {
+    matcher_new(move bindings, move available)
+}
+
+/// Feeds one host event and returns whether to run, wait, swallow, or forward.
+pub fn Matcher.feed(mut m: Matcher, event: ui.engine.HostEvent) -> Outcome {
+    matcher_feed(mut m, event)
+}
+
+priv fn matcher_new(move bindings: Vec<Binding>, move available: Vec<str>) -> Matcher {
+    let rules: Vec<Rule> = []
+    for binding in move bindings {
+        let Binding { keys, action, args, mode } = binding
+        if mode is .Some(_) { continue }
+
+        let parsed = match parse_sequence(keys) {
+            .Some(keys) => keys,
+            .None => continue,
+        }
+        if parsed.len() > 0u64 { rules.push(Rule { keys: parsed, action, args }) }
+    }
+    return Matcher { rules, available, held_events: [], held_keys: [], last_rule: .None }
+}
+
+priv fn parse_sequence(move keys: Vec<str>) -> Option<Vec<Parsed>> {
+    let parsed: Vec<Parsed> = []
+    for text in move keys {
+        let .Some(key) = parse_binding_parsed(text) else { return .None }
+        parsed.push(key)
+    }
+    return .Some(parsed)
+}
+
+priv fn matcher_feed(mut m: Matcher, event: ui.engine.HostEvent) -> Outcome {
+    let .Some(parsed) = parse_event(event) else {
+        m.last_rule = .None
+        return replay(mut m, event)
+    }
+    m.last_rule = .None
+    if parsed.repeat { return replay(mut m, event) }
+
+    let held = m.held_keys.len()
+    if held > 0u64 {
+        let .Some(idx) = first_next(m, held, parsed) else { return replay(mut m, event) }
+        if m.rules[idx].keys.len() == held + 1u64 { return run_rule(mut m, idx, parsed) }
+
+        m.held_keys.push(parsed)
+        m.held_events.push(event)
+        return .Wait
+    }
+
+    let .Some(idx) = first_root(m, parsed) else { return single_forward(event) }
+    if m.rules[idx].keys.len() == 1u64 { return run_rule(mut m, idx, parsed) }
+
+    m.held_keys.push(parsed)
+    m.held_events.push(event)
+    return .Wait
+}
+
+priv fn first_root(m: Matcher, key: Parsed) -> Option<u64> {
+    for i in 0u64..m.rules.len() {
+        let rule = m.rules[i]
+        if !is_available(m, rule.action) { continue }
+        if rule.keys.len() > 0u64 && same_key(rule.keys[0], key) { return .Some(i) }
+    }
+    return .None
+}
+
+priv fn first_next(m: Matcher, held: u64, key: Parsed) -> Option<u64> {
+    for i in 0u64..m.rules.len() {
+        let rule = m.rules[i]
+        if !is_available(m, rule.action) { continue }
+        if rule.keys.len() <= held { continue }
+        if !prefix_matches(rule.keys, m.held_keys) { continue }
+        if same_key(rule.keys[held], key) { return .Some(i) }
+    }
+    return .None
+}
+
+priv fn prefix_matches(keys: Vec<Parsed>, held: Vec<Parsed>) -> bool {
+    if keys.len() < held.len() { return false }
+
+    for i in 0u64..held.len() {
+        if !same_key(keys[i], held[i]) { return false }
+    }
+    return true
+}
+
+priv fn is_available(m: Matcher, action: str) -> bool {
+    if action == FORWARD_ACTION { return true }
+    return m.available.contains(action)
+}
+
+priv fn run_rule(mut m: Matcher, idx: u64, last: Parsed) -> Outcome {
+    let action = m.rules[idx].action.clone()
+    let args = m.rules[idx].args.clone()
+    let prefix: Vec<Key> = []
+    for key in m.held_keys { prefix.push(event_key(key)) }
+
+    m.last_rule = .Some(idx)
+    let _ = std.mem.take(mut m.held_events)
+    let _ = std.mem.take(mut m.held_keys)
+    return .Run { action, args, key: event_key(last), prefix }
+}
+
+priv fn replay(mut m: Matcher, event: ui.engine.HostEvent) -> Outcome {
+    let events: Vec<ui.engine.HostEvent> = std.mem.take(mut m.held_events)
+    let _ = std.mem.take(mut m.held_keys)
+    events.push(event)
+    return .Forward { events }
+}
+
+priv fn single_forward(event: ui.engine.HostEvent) -> Outcome {
+    let events: Vec<ui.engine.HostEvent> = [event]
+    return .Forward { events }
+}
+
+priv fn same_key(rule: Parsed, event: Parsed) -> bool {
+    if rule.mods.super != event.mods.super { return false }
+    if rule.mods.alt != event.mods.alt { return false }
+    if rule.mods.ctrl != event.mods.ctrl { return false }
+
+    return match rule.token {
+        .Named(rule_code) => match event.token {
+            .Named(event_code) => rule.mods.shift == event.mods.shift && rule_code == event_code,
+            .Char(_) => false,
+        },
+        .Char(rule_char) => match event.token {
+            .Char(event_char) => char_matches(rule, rule_char, event, event_char),
+            .Named(_) => false,
+        },
+    }
+}
+
+priv fn char_matches(rule: Parsed, rule_char: u32, event: Parsed, event_char: u32) -> bool {
+    // A spelling like `_` or `?` is the typed character itself, so Shift is spent producing it.
+    if !rule.mods.shift && is_exact_typed(rule_char) { return rule_char == event_char }
+    if rule.mods.shift != event.mods.shift { return false }
+
+    if rule.mods.shift {
+        if is_ascii_lower(rule_char) || is_ascii_upper(rule_char) {
+            return (is_ascii_lower(event_char) || is_ascii_upper(event_char))
+                && ascii_lower(rule_char) == ascii_lower(event_char)
+        }
+        let expected = shifted_char(rule_char) ?? rule_char
+        return expected == event_char
+    }
+
+    if is_ascii_lower(rule_char) || is_ascii_upper(rule_char) {
+        return (is_ascii_lower(event_char) || is_ascii_upper(event_char))
+            && ascii_lower(rule_char) == ascii_lower(event_char)
+    }
+    return rule_char == event_char
+}
+
+priv fn is_exact_typed(c: u32) -> bool {
+    if is_ascii_upper(c) { return true }
+    return unshifted_in_table(c) is .Some(_)
+}
+
+priv fn shifted_char(base: u32) -> Option<u32> {
+    for i in 0u64..US_SHIFT.len() {
+        let pair = US_SHIFT[i]
+        if pair.base == base { return .Some(pair.upper) }
+    }
+    return .None
 }
 
 priv fn split_key(text: str) -> Option<(Mods, Token)> {
@@ -382,4 +589,359 @@ test "Key.from_event exposes modifiers, unshifted characters, and names" {
 
     assert event_key_from(key_event(0u32, 0)) is .None
     assert event_key_from(ui.engine.HostEvent { kind: 99u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) is .None
+}
+
+priv fn ev_key_at(mods: u32, code: i32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: mods, a: code, b: 0, t_ns: t_ns }
+}
+
+priv fn ev_text_at(mods: u32, ch: u32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: mods, a: 0, b: ch.to_i32(), t_ns: t_ns }
+}
+
+priv fn same_event(a: ui.engine.HostEvent, b: ui.engine.HostEvent) -> bool {
+    return a.kind == b.kind && a.mods == b.mods && a.a == b.a && a.b == b.b && a.t_ns == b.t_ns
+}
+
+priv fn empty_mods() -> Mods {
+    return Mods { super: false, shift: false, alt: false, ctrl: false }
+}
+
+priv fn empty_key() -> Key {
+    return Key { mods: empty_mods(), char: .None, name: "", repeat: false }
+}
+
+priv fn run_parts(move o: Outcome) -> (str, Option<std.json.Value>, Key, Vec<Key>) {
+    return match o {
+        .Run { action, args, key, prefix } => (action, args, key, prefix),
+        _ => ("", .None, empty_key(), []),
+    }
+}
+
+priv fn forward_events(move o: Outcome) -> Vec<ui.engine.HostEvent> {
+    return match o {
+        .Forward { events } => events,
+        _ => [],
+    }
+}
+
+priv fn json_arg(text: str) -> std.json.Value {
+    return std.json.decode<std.json.Value>(text) ?? std.json.Value.Null
+}
+
+priv fn sample_bindings() -> Vec<Binding> {
+    return [
+        Binding { keys: ["ctrl+space", "c"], action: "tab.new" },
+        Binding { keys: ["ctrl+space", "shift+-"], action: "pane.split.vertical" },
+        Binding { keys: ["ctrl+space", "-"], action: "client.tab.previous" },
+        Binding { keys: ["ctrl+space", "ctrl+space"], action: "pane.focus" },
+        Binding { keys: ["ctrl+alt+1"], action: "client.tab.next" },
+        Binding { keys: ["alt+p"], action: "client.key.forward" },
+        Binding { keys: ["ctrl+space", "shift+h"], action: "pane.resize.left" },
+    ]
+}
+
+priv fn sample_available() -> Vec<str> {
+    return [
+        "tab.new",
+        "pane.split.vertical",
+        "client.tab.previous",
+        "pane.focus",
+        "client.tab.next",
+        "client.key.forward",
+        "pane.resize.left",
+    ]
+}
+
+test "Matcher runs the first available binding for a single key" {
+    let bindings: Vec<Binding> = [
+        Binding { keys: ["ctrl+alt+1"], action: "missing.action" },
+        Binding { keys: ["ctrl+alt+1"], action: "client.tab.next" },
+        Binding { keys: ["ctrl+alt+1"], action: "pane.focus" },
+    ]
+    let only_focus = matcher_new(move bindings, ["pane.focus"])
+    let first = key_event(12u32, cp('1').to_i32())
+    let (action, _, key, prefix) = run_parts(matcher_feed(mut only_focus, first))
+    assert action == "pane.focus"
+    assert key.name == "1"
+    assert key.char == .Some(cp('1'))
+    assert key.mods.ctrl && key.mods.alt
+    assert prefix.len() == 0u64
+
+    let both = matcher_new(sample_bindings(), sample_available())
+    let (action, _, _, _) = run_parts(matcher_feed(mut both, first))
+    assert action == "client.tab.next"
+
+    let forward = matcher_new([Binding { keys: ["alt+p"], action: "client.key.forward" }], [])
+    let (action, _, key, _) = run_parts(matcher_feed(mut forward, text_event(4u32, cp('p'))))
+    assert action == "client.key.forward"
+    assert key.name == "p"
+    assert key.char == .Some(cp('p'))
+    assert key.mods.alt && !key.mods.ctrl
+}
+
+test "Matcher ignores bindings whose action is unavailable" {
+    let bindings: Vec<Binding> = [
+        Binding { keys: ["ctrl+space", "c"], action: "tab.new" },
+        Binding { keys: ["ctrl+space", "-"], action: "client.tab.previous" },
+    ]
+    let m = matcher_new(move bindings, [])
+    let first = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+    let events = forward_events(matcher_feed(mut m, first))
+    assert events.len() == 1u64
+    assert same_event(events[0], first)
+
+    let m = matcher_new(
+        [Binding { keys: ["ctrl+space", "c"], action: "tab.new" }],
+        [],
+    )
+    let events = forward_events(matcher_feed(mut m, first))
+    assert events.len() == 1u64
+    assert same_event(events[0], first)
+}
+
+test "Matcher waits for sequences and completes overlapping prefixes" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let chain = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+    let c = text_event(0u32, cp('c'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, key, prefix) = run_parts(matcher_feed(mut m, c))
+    assert action == "tab.new"
+    assert key.name == "c"
+    assert key.char == .Some(cp('c'))
+    assert prefix.len() == 1u64
+    assert prefix[0].name == "space" && prefix[0].mods.ctrl
+
+    let events = forward_events(matcher_feed(mut m, c))
+    assert events.len() == 1u64
+    assert same_event(events[0], c)
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, _, prefix) = run_parts(matcher_feed(mut m, chain))
+    assert action == "pane.focus"
+    assert prefix.len() == 1u64 && prefix[0].name == "space"
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, text_event(0u32, cp('-'))))
+    assert action == "client.tab.previous"
+    assert key.name == "-"
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, text_event(2u32, cp('_'))))
+    assert action == "pane.split.vertical"
+    assert key.name == "_"
+    assert key.char == .Some(cp('-'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, text_event(2u32, cp('H'))))
+    assert action == "pane.resize.left"
+    assert key.name == "H"
+    assert key.char == .Some(cp('h'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let h = text_event(0u32, cp('h'))
+    let events = forward_events(matcher_feed(mut m, h))
+    assert events.len() == 2u64
+    assert same_event(events[0], chain)
+    assert same_event(events[1], h)
+}
+
+test "Matcher follows sequences longer than two keys" {
+    let bindings: Vec<Binding> = [
+        Binding { keys: ["ctrl+space", "c", "c"], action: "tab.new" },
+        Binding { keys: ["ctrl+space", "c", "-"], action: "pane.focus" },
+    ]
+    let m = matcher_new(move bindings, ["tab.new", "pane.focus"])
+    let chain = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+    let c = text_event(0u32, cp('c'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    assert matcher_feed(mut m, c) is .Wait
+    let (action, _, key, prefix) = run_parts(matcher_feed(mut m, c))
+    assert action == "tab.new"
+    assert key.name == "c"
+    assert prefix.len() == 2u64
+    assert prefix[0].name == "space" && prefix[1].name == "c"
+
+    assert matcher_feed(mut m, chain) is .Wait
+    assert matcher_feed(mut m, c) is .Wait
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, text_event(0u32, cp('-'))))
+    assert action == "pane.focus"
+    assert key.name == "-"
+}
+
+test "Matcher matches shifted, typed, and named keys with equal modifiers" {
+    let m = matcher_new(sample_bindings(), sample_available())
+
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, key_event(12u32, cp('1').to_i32())))
+    assert action == "client.tab.next"
+
+    let missing_alt = key_event(8u32, cp('1').to_i32())
+    let events = forward_events(matcher_feed(mut m, missing_alt))
+    assert events.len() == 1u64 && same_event(events[0], missing_alt)
+
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, text_event(4u32, cp('p'))))
+    assert action == "client.key.forward"
+
+    let extra_ctrl = text_event(12u32, cp('p'))
+    let events = forward_events(matcher_feed(mut m, extra_ctrl))
+    assert events.len() == 1u64 && same_event(events[0], extra_ctrl)
+
+    let shifted_space = key_event(10u32, ui.engine.HOST_KEY_SPACE)
+    let events = forward_events(matcher_feed(mut m, shifted_space))
+    assert events.len() == 1u64 && same_event(events[0], shifted_space)
+
+    let exact: Vec<Binding> = [
+        Binding { keys: ["ctrl+space", "_"], action: "pane.split.vertical" },
+        Binding { keys: ["ctrl+space", "?"], action: "pane.focus" },
+    ]
+    let m = matcher_new(move exact, ["pane.split.vertical", "pane.focus"])
+    let chain = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, text_event(2u32, cp('_'))))
+    assert action == "pane.split.vertical"
+    assert key.char == .Some(cp('-'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, key, _) = run_parts(matcher_feed(mut m, text_event(0u32, cp('?'))))
+    assert action == "pane.focus"
+    assert key.char == .Some(cp('?'))
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let extra_ctrl = text_event(10u32, cp('?'))
+    let events = forward_events(matcher_feed(mut m, extra_ctrl))
+    assert events.len() == 2u64
+    assert events[1].b == extra_ctrl.b
+}
+
+test "Matcher replays held events in order when no sequence fits" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let chain = ev_key_at(8u32, ui.engine.HOST_KEY_SPACE, 10u64)
+    let alt_p = ev_text_at(4u32, cp('p'), 20u64)
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let events = forward_events(matcher_feed(mut m, alt_p))
+    assert events.len() == 2u64
+    assert same_event(events[0], chain)
+    assert same_event(events[1], alt_p)
+
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, alt_p))
+    assert action == "client.key.forward"
+
+    let three: Vec<Binding> = [
+        Binding { keys: ["ctrl+space", "c", "c"], action: "tab.new" },
+        Binding { keys: ["alt+p"], action: "client.key.forward" },
+    ]
+    let m = matcher_new(move three, ["tab.new"])
+    let first = ev_key_at(8u32, ui.engine.HOST_KEY_SPACE, 30u64)
+    let second = ev_text_at(0u32, cp('c'), 40u64)
+    let third = ev_text_at(4u32, cp('p'), 50u64)
+
+    assert matcher_feed(mut m, first) is .Wait
+    assert matcher_feed(mut m, second) is .Wait
+    let events = forward_events(matcher_feed(mut m, third))
+    assert events.len() == 3u64
+    assert same_event(events[0], first)
+    assert same_event(events[1], second)
+    assert same_event(events[2], third)
+
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, third))
+    assert action == "client.key.forward"
+}
+
+test "Matcher flushes held events when a later key cannot be read" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let chain = ev_key_at(8u32, ui.engine.HOST_KEY_SPACE, 60u64)
+    let unreadable = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 99999, b: 0, t_ns: 70u64 }
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let events = forward_events(matcher_feed(mut m, unreadable))
+    assert events.len() == 2u64
+    assert same_event(events[0], chain)
+    assert same_event(events[1], unreadable)
+}
+
+test "Matcher holds keys without a timeout" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let chain = ev_key_at(8u32, ui.engine.HOST_KEY_SPACE, 100u64)
+    let c = ev_text_at(0u32, cp('c'), 9_000_000_000u64)
+
+    assert matcher_feed(mut m, chain) is .Wait
+    let (action, _, _, _) = run_parts(matcher_feed(mut m, c))
+    assert action == "tab.new"
+}
+
+test "Matcher skips bindings with a mode, physical keys, or unreadable keys" {
+    let bindings: Vec<Binding> = [
+        Binding { keys: ["ctrl+alt+1"], action: "pane.focus", mode: .Some("resize") },
+        Binding { keys: ["alt+p"], action: "client.key.forward", mode: .Some("resize") },
+        Binding { keys: ["ctrl+space", "cmd+[KeyD]"], action: "pane.split.vertical" },
+        Binding { keys: ["cmd+[KeyD]"], action: "client.tab.next" },
+        Binding { keys: ["ctrl+space", "bogus"], action: "client.tab.previous" },
+    ]
+    let available: Vec<str> = [
+        "pane.focus",
+        "client.key.forward",
+        "pane.split.vertical",
+        "client.tab.next",
+        "client.tab.previous",
+    ]
+    let m = matcher_new(move bindings, available)
+
+    let chord = key_event(12u32, cp('1').to_i32())
+    let events = forward_events(matcher_feed(mut m, chord))
+    assert events.len() == 1u64 && same_event(events[0], chord)
+
+    let alt_p = text_event(4u32, cp('p'))
+    let events = forward_events(matcher_feed(mut m, alt_p))
+    assert events.len() == 1u64 && same_event(events[0], alt_p)
+
+    let chain = key_event(8u32, ui.engine.HOST_KEY_SPACE)
+    let events = forward_events(matcher_feed(mut m, chain))
+    assert events.len() == 1u64 && same_event(events[0], chain)
+
+    let d = text_event(0u32, cp('d'))
+    let events = forward_events(matcher_feed(mut m, d))
+    assert events.len() == 1u64 && same_event(events[0], d)
+}
+
+test "Matcher passes plain text and unrelated host events through unchanged" {
+    let m = matcher_new(sample_bindings(), sample_available())
+    let a = ev_text_at(0u32, cp('a'), 200u64)
+    let b = ev_text_at(0u32, cp('b'), 300u64)
+    let other = ui.engine.HostEvent { kind: 99, mods: 0u32, a: 0, b: 0, t_ns: 400u64 }
+
+    let events = forward_events(matcher_feed(mut m, a))
+    assert events.len() == 1u64 && same_event(events[0], a)
+
+    let events = forward_events(matcher_feed(mut m, b))
+    assert events.len() == 1u64 && same_event(events[0], b)
+
+    let events = forward_events(matcher_feed(mut m, other))
+    assert events.len() == 1u64 && same_event(events[0], other)
+}
+
+test "Matcher exposes parsed key fields and binding args when a binding runs" {
+    let bindings: Vec<Binding> = [
+        Binding {
+            keys: ["ctrl+space", "shift+h"],
+            action: "pane.resize.left",
+            args: .Some(json_arg("{\"by\":5}")),
+        },
+    ]
+    let m = matcher_new(move bindings, ["pane.resize.left"])
+    assert matcher_feed(mut m, key_event(8u32, ui.engine.HOST_KEY_SPACE)) is .Wait
+
+    let (action, args, key, prefix) = run_parts(matcher_feed(mut m, text_event(2u32, cp('H'))))
+    assert action == "pane.resize.left"
+    assert args is .Some(value) && std.json.encode(value) == "{\"by\":5}"
+    assert key.mods == Mods { super: false, shift: true, alt: false, ctrl: false }
+    assert key.char == .Some(cp('h'))
+    assert key.name == "H"
+    assert !key.repeat
+    assert prefix.len() == 1u64
+    assert prefix[0].name == "space"
+    assert prefix[0].char is .None
 }
