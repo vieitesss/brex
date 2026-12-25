@@ -777,74 +777,84 @@ pub fn Control.pull(mut c: Control, mut poll: ControlPoll) -> () needs { std.sys
     }
 }
 
-/// Keeps the events we follow and skips every other one, including one with an unexpected shape.
-fn Control.remember(mut c: Control, msg: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+priv const NO_PROMPTS: str = "brex cannot show prompts"
+priv const NO_CALLS: str = "brex cannot make calls for actions"
+
+priv enum IncomingEvent {
+    ViewChanged { session_id: str, revision: u64 },
+    SessionDestroyed { session_id: str },
+    KeymapChanged { hash: str },
+    PromptRequested { call_id: str },
+    CallRequested { call_id: str },
+    PerformRequested(PerformRequest),
+}
+
+/// Decodes an event we follow; returns none for every other event or an unexpected shape.
+priv fn decode_event(msg: str) -> Option<IncomingEvent> fails { Error } {
     let envelope = decode<Payload<EventSlot>>(msg) catch {
-        Error.Json(_) => return,
+        Error.Json(_) => return .None,
         e => fail e,
     }
     let slot = envelope.payload
     let body = match slot.payload {
         .Some(body) => body,
-        .None => return,
+        .None => return .None,
     }
 
     if slot.type == "session_event" {
         let session_id = match body.session_id {
             .Some(id) => id,
-            .None => return,
+            .None => return .None,
         }
-        if session_id != c.session_id { return }
-
         let event = match body.event {
             .Some(event) => event,
-            .None => return,
+            .None => return .None,
         }
         if event.type == "session_view_changed" {
             let revision = match event.payload {
                 .Some(rev) => rev.revision,
-                .None => return,
+                .None => return .None,
             }
-            c.events.push(SessionEvent.ViewChanged { revision })
-        } else if event.type == "session_destroyed" {
-            c.events.push(SessionEvent.Destroyed)
+            return .Some(.ViewChanged { session_id, revision })
         }
-        return
+        if event.type == "session_destroyed" {
+            return .Some(.SessionDestroyed { session_id })
+        }
+        return .None
     }
 
     if slot.type == "session_destroyed" {
-        match body.session_id {
-            .Some(id) if id == c.session_id => c.events.push(SessionEvent.Destroyed),
-            _ => {}
+        let session_id = match body.session_id {
+            .Some(id) => id,
+            .None => return .None,
         }
-        return
+        return .Some(.SessionDestroyed { session_id })
     }
 
     if slot.type == "keymap_changed" {
-        c.keymap_changed = .Some(body.hash ?? "")
-        return
+        return .Some(.KeymapChanged { hash: body.hash ?? "" })
     }
 
     if slot.type == "client_prompt_requested" {
-        match body.call_id {
-            .Some(call_id) => c.reply_error(call_id, "not_supported", "brex cannot show prompts")?,
-            .None => {}
+        let call_id = match body.call_id {
+            .Some(id) => id,
+            .None => return .None,
         }
-        return
+        return .Some(.PromptRequested { call_id })
     }
 
     if slot.type == "client_call_requested" {
-        match body.call_id {
-            .Some(call_id) => c.reply_error(call_id, "not_supported", "brex cannot make calls for actions")?,
-            .None => {}
+        let call_id = match body.call_id {
+            .Some(id) => id,
+            .None => return .None,
         }
-        return
+        return .Some(.CallRequested { call_id })
     }
 
     if slot.type == "client_perform_requested" {
         let call_id = match body.call_id {
             .Some(id) => id,
-            .None => return,
+            .None => return .None,
         }
         let request = PerformRequest {
             call_id,
@@ -854,8 +864,34 @@ fn Control.remember(mut c: Control, msg: str) -> () needs { std.sys.Net, std.sys
             session_id: body.session_id,
             block_id: body.block_id,
         }
-        c.performs.push(request)
+        return .Some(.PerformRequested(request))
     }
+
+    .None
+}
+
+/// Keeps the events we follow and skips every other one.
+fn Control.remember(mut c: Control, msg: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let event = match decode_event(msg)? {
+        .Some(event) => event,
+        .None => return,
+    }
+    match event {
+        .ViewChanged { session_id, revision } => c.remember_session(session_id, SessionEvent.ViewChanged { revision }),
+        .SessionDestroyed { session_id } => c.remember_session(session_id, SessionEvent.Destroyed),
+        .KeymapChanged { hash } => c.keymap_changed = .Some(hash),
+        .PromptRequested { call_id } => c.refuse(call_id, NO_PROMPTS)?,
+        .CallRequested { call_id } => c.refuse(call_id, NO_CALLS)?,
+        .PerformRequested(request) => c.performs.push(request),
+    }
+}
+
+fn Control.remember_session(mut c: Control, session_id: str, event: SessionEvent) {
+    if session_id == c.session_id { c.events.push(event) }
+}
+
+fn Control.refuse(mut c: Control, call_id: str, message: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    c.reply_error(call_id, "not_supported", message)?
 }
 
 /// Buffers a control message read while a stream was being polled.
