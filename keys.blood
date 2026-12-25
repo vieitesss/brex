@@ -187,6 +187,11 @@ priv fn parse_sequence(move keys: Vec<str>) -> Option<Vec<Parsed>> {
 }
 
 priv fn matcher_feed(mut m: Matcher, event: ui.engine.HostEvent) -> Outcome {
+    if event.kind == ui.engine.EV_COMMIT {
+        m.last_rule = .None
+        m.last_key = .None
+        return replay(mut m, event)
+    }
     if !is_sequence_event(event.kind) { return single_forward(event) }
 
     let .Some(parsed) = parse_event(event) else {
@@ -217,9 +222,7 @@ priv fn matcher_feed(mut m: Matcher, event: ui.engine.HostEvent) -> Outcome {
 }
 
 priv fn is_sequence_event(kind: u32) -> bool {
-    return kind == ui.engine.EV_KEY
-        || kind == ui.engine.EV_TEXT
-        || kind == ui.engine.EV_COMMIT
+    return kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT
 }
 
 priv fn handle_repeat(mut m: Matcher, parsed: Parsed, event: ui.engine.HostEvent) -> Outcome {
@@ -390,12 +393,6 @@ priv fn split_key(text: str) -> Option<(Mods, Token)> {
 
 priv fn parse_event(ev: ui.engine.HostEvent) -> Option<Parsed> {
     let repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
-    if ev.kind == ui.engine.EV_COMMIT {
-        if ev.b > 0 && valid_scalar(ev.b.to_u32()) {
-            return .Some(Parsed { mods: empty_mods(), token: .Char(ev.b.to_u32()), repeat })
-        }
-        return .None
-    }
     if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_TEXT { return .None }
 
     let mods: Mods = Mods {
@@ -1204,7 +1201,7 @@ test "Matcher keeps repeat state across modifier and move events" {
     assert matcher_feed(mut m, repeat_event) is .Swallow
 }
 
-test "Matcher treats committed text as a key event" {
+test "Matcher forwards committed text after held keys" {
     let chain = ev_key_at(8u32, ui.engine.HOST_KEY_SPACE, 1400u64)
 
     let m = matcher_new(
@@ -1218,21 +1215,13 @@ test "Matcher treats committed text as a key event" {
     assert same_event(events[0], chain)
     assert same_event(events[1], commit_x)
 
-    let m = matcher_new(
-        [Binding { keys: ["ctrl+space", "c"], action: "client.tab.new" }],
-        ["client.tab.new"],
-    )
     assert matcher_feed(mut m, chain) is .Wait
     let commit_c = raw_event(ui.engine.EV_COMMIT, 0u32, 1, cp('c').to_i32(), 1420u64)
-    let (action, _, key, _) = run_parts(matcher_feed(mut m, commit_c))
-    assert action == "client.tab.new"
-    assert key.name == "c"
-    assert key.char == .Some(cp('c'))
+    let events = forward_events(matcher_feed(mut m, commit_c))
+    assert events.len() == 2u64
+    assert same_event(events[0], chain)
+    assert same_event(events[1], commit_c)
 
-    let m = matcher_new(
-        [Binding { keys: ["ctrl+space", "c"], action: "client.tab.new" }],
-        ["client.tab.new"],
-    )
     assert matcher_feed(mut m, chain) is .Wait
     let composed_c = raw_event(
         ui.engine.EV_COMMIT,
@@ -1241,9 +1230,10 @@ test "Matcher treats committed text as a key event" {
         cp('c').to_i32(),
         1430u64,
     )
-    let (action, _, key, _) = run_parts(matcher_feed(mut m, composed_c))
-    assert action == "client.tab.new"
-    assert key.mods == empty_mods()
+    let events = forward_events(matcher_feed(mut m, composed_c))
+    assert events.len() == 2u64
+    assert same_event(events[0], chain)
+    assert same_event(events[1], composed_c)
 }
 
 test "Matcher forwards committed text without matching or holding it" {
