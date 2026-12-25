@@ -214,11 +214,11 @@ priv fn focuses_terminal(view: brex.rex.SessionView, block: str) -> bool {
 }
 
 /// Opens a block, rereading the view if it vanished while opening.
-priv fn attempt_open(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control, block: str) -> Attempt
+priv fn attempt_open(path: str, session: str, mut win: ui.Window, mut rex: brex.rex.Control, block: str) -> Attempt
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
     try {
-        match Terminal.open(state.path, mut win, mut rex, state.session, block)? {
+        match Terminal.open(path, mut win, mut rex, session, block)? {
             .Some(terminal) => return Attempt.Opened(move terminal),
             .None => {}
         }
@@ -232,7 +232,7 @@ priv fn attempt_open(mut state: SessionState, mut win: ui.Window, mut rex: brex.
         e => fail e,
     }
 
-    match read_view(mut rex, state.session)? {
+    match read_view(mut rex, session)? {
         .None => Attempt.Gone,
         .Some(seen) => {
             match follow(seen, block) {
@@ -278,7 +278,7 @@ priv fn follow_view(mut state: SessionState, mut win: ui.Window, mut rex: brex.r
                 return true
             }
             .Swap(block) => {
-                match move attempt_open(mut state, mut win, mut rex, block)? {
+                match move attempt_open(state.path, state.session, mut win, mut rex, block)? {
                     .Opened(new_terminal) => {
                         watches.clear()
                         let old = std.mem.replace(mut terminal, new_terminal)
@@ -320,7 +320,7 @@ priv enum Step {
 ///
 /// A block can close between following the view and these requests. When Rex refuses with
 /// not_found or conflict, reread the view so the caller can follow it. Keys are dropped.
-priv fn step_six(mut t: Terminal, mut rex: brex.rex.Control, mut input: Input, move typed: std.bytes.Bytes, now: u64) -> Step
+priv fn load_fit_and_type(mut t: Terminal, mut rex: brex.rex.Control, mut input: Input, move typed: std.bytes.Bytes, now: u64) -> Step
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     let result = try {
@@ -408,7 +408,7 @@ priv fn first_terminal(mut state: SessionState, mut win: ui.Window, mut rex: bre
             .None => return .None,
         }
         if !focused.is_terminal() { return .None }
-        match move attempt_open(mut state, mut win, mut rex, focused.block_id)? {
+        match move attempt_open(state.path, state.session, mut win, mut rex, focused.block_id)? {
             .Opened(terminal) => return .Some(terminal),
             .Retry(seen) => { state.view = seen }
             .Gone => return .None,
@@ -430,7 +430,7 @@ priv fn size_window(mut win: ui.Window, terminal: Terminal) -> ((f32, f32), (f32
 ///
 /// The window keeps its OS size across swaps, and a new terminal takes it with a polite own.
 pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: str, mut view: brex.rex.SessionView)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error, NoWindow } {
     let win = open_window(session_label)?
     defer win.close()
@@ -442,6 +442,7 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         view: view.clone(),
         shown: "",
     }
+    let shortcuts = brex.actions.Shortcuts.load(mut rex)?
     let terminal = match first_terminal(mut state, mut win, mut rex)? {
         .Some(terminal) => terminal,
         .None => return,
@@ -461,7 +462,7 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
     let poll = brex.rex.ControlPoll.open(rex)?
     defer poll.close()
 
-    let input = Input.new(window)
+    let input = Input.with_shortcuts(window, move shortcuts)
     update_title(mut state, mut win, terminal)
     win.set_visible(true)
     let drawn_at: u64 = 0
@@ -495,15 +496,37 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         // 4. Wait for keys, the mouse, more output, or the cursor's next blink.
         let wait = show_wait(terminal, input.window, output.drained, changed, now)
         if !terminal.ended && terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
+        input.poll(win, wait)
         let typed = std.bytes.Bytes.new()
-        if !input.handle(win, mut scene, mut terminal, wait, mut typed) { return }
+        let failure: Option<brex.rex.Error> = .None
+        let driven = drive_events(mut input, mut win, mut scene, mut terminal, mut rex, mut state, mut typed, std.sys.Clock.now(),
+            { block, mut open_rex, mut open_win =>
+                let result = try {
+                    attempt_open(path, session, mut open_win, mut open_rex, block)?
+                } catch {
+                    e => {
+                        failure = .Some(e)
+                        Attempt.Gone
+                    }
+                }
+                result
+            })?
+        if failure is .Some(err) { fail err }
+        let swapped = match driven {
+            .Closed => return,
+            .Done { swapped } => swapped,
+        }
+        if swapped {
+            watches.replace(win, terminal.stream, rex)
+            update_title(mut state, mut win, terminal)
+        }
 
         // 5. Follow any view change that arrived with the input before keys reach the terminal.
         if !follow_control(mut state, mut win, mut rex, mut poll, mut terminal, mut watches, mut input)? { return }
         if terminal.ended { continue }
 
         // 6. Make the terminal fit the window, before the keys reach it.
-        match step_six(mut terminal, mut rex, mut input, move typed, std.sys.Clock.now())? {
+        match load_fit_and_type(mut terminal, mut rex, mut input, move typed, std.sys.Clock.now())? {
             .Done => {}
             .Close => return,
             .Refresh(seen) => {
@@ -863,7 +886,10 @@ priv struct Input {
     pointer: (f32, f32),
     window: (f32, f32),       // its size
     window_reported: bool,    // the window has told us its size
-    used: bool,               // the last `handle` had a key or a click
+    used: bool,               // the current batch typed or clicked in the terminal
+    shortcuts: brex.actions.Shortcuts,
+    pending: u64,             // events in `events` not yet routed
+    at: u64,
 }
 
 fn Input.new(window: (f32, f32)) -> Input {
@@ -876,23 +902,44 @@ fn Input.new(window: (f32, f32)) -> Input {
         window,
         window_reported: false,
         used: false,
+        shortcuts: brex.actions.Shortcuts.from_bindings([]),
+        pending: 0u64,
+        at: 0u64,
     }
 }
 
-/// Waits up to `wait` ms for events and gives them to the pane. Adds what they type to `typed`.
-/// Returns false when the window should close.
-fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut t: Terminal, wait: u64, mut typed: std.bytes.Bytes) -> bool
-    needs { ui.WindowHost, std.sys.Clock } {
+fn Input.with_shortcuts(window: (f32, f32), move shortcuts: brex.actions.Shortcuts) -> Input {
+    let input = Input.new(window)
+    input.shortcuts = shortcuts
+    return input
+}
+
+/// Polls up to `wait` ms for host events into the input buffer, resetting the batch.
+fn Input.poll(mut i: Input, win: ui.Window, wait: u64) needs { ui.WindowHost } {
     let count = {
         let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut i.events, 0, MAX_EVENTS)
         win.poll(wait, mut room)
     }
-    let now = std.sys.Clock.now()
+    i.pending = count
+    i.at = 0u64
     i.used = false
+}
+
+priv enum Taken {
+    Closed,
+    Done,
+    Action { action: str, args: Option<std.json.Value> },
+}
+
+/// Routes buffered events until an action appears or the batch ends.
+/// Adds what the events type into `typed`.
+fn Input.take(mut i: Input, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut t: Terminal, mut typed: std.bytes.Bytes, now: u64) -> Taken
+    needs { ui.WindowHost } {
     let actions: Vec<ui.terminal.PaneAction> = []
-    for n in 0..count {
-        let event = ui.engine.HostEvent { t_ns: now, ..i.events[n] }
-        if event.kind == ui.engine.EV_QUIT { return false }
+    while i.at < i.pending {
+        let event = ui.engine.HostEvent { t_ns: now, ..i.events[i.at] }
+        i.at += 1u64
+        if event.kind == ui.engine.EV_QUIT { return Taken.Closed }
         if event.kind == ui.engine.EV_RESIZE {
             // Only the drawing area changes here. The terminal follows once Rex has resized it.
             let (width, height) = (event.a.to_f32() / HOST_FIXED, event.b.to_f32() / HOST_FIXED)
@@ -912,18 +959,124 @@ fn Input.handle(mut i: Input, win: ui.Window, mut scene: ui.Scene<Nothing>, mut 
             let (px, py) = i.pointer
             if bar_pointer(mut t, g, event.kind, px, py) { continue }
         }
-        let context = ui.terminal.InputContext { overlay_open: !(t.pane.overlay is .None), has_selection: t.pane.selection is .Some(_) }
-        let text = i.composed_text(win, event.kind)
-        let (x, y) = i.pointer
-        if ui.terminal.translate_host_event(event, t.pane.metrics, t.pane.term.size(), x, y, context, text, mut i.tracker) is .Some(what) {
-            if (what is .Key(key) && !(key.action is .Release)) || what is .Commit { .. } || what is .PointerDown { .. } || what is .Paste(_) { i.used = true }
-            t.pane.handle_input(what, now, mut actions)
+        match i.shortcuts.feed(swap_platform_mods(event)) {
+            .Wait | .Swallow => {}
+            .Forward { events } => {
+                for forwarded in events {
+                    i.feed_pane(win, mut t, swap_platform_mods(forwarded), now, mut actions, mut typed)
+                }
+            }
+            .Run { action, args, .. } => return Taken.Action { action, args },
         }
-        act(mut t.pane, win, now, mut actions, mut typed)
     }
     t.pane.tick(now, mut actions)
     act(mut t.pane, win, now, mut actions, mut typed)
-    true
+    return Taken.Done
+}
+
+/// Feeds one event to the pane, converting it the way translated host events are.
+fn Input.feed_pane(mut i: Input, win: ui.Window, mut t: Terminal, event: ui.engine.HostEvent, now: u64,
+    mut actions: Vec<ui.terminal.PaneAction>, mut typed: std.bytes.Bytes) needs { ui.WindowHost } {
+    let context = ui.terminal.InputContext { overlay_open: !(t.pane.overlay is .None), has_selection: t.pane.selection is .Some(_) }
+    let text = i.composed_text(win, event.kind)
+    let (x, y) = i.pointer
+    if ui.terminal.translate_host_event(event, t.pane.metrics, t.pane.term.size(), x, y, context, text, mut i.tracker) is .Some(what) {
+        if (what is .Key(key) && !(key.action is .Release)) || what is .Commit { .. } || what is .PointerDown { .. } || what is .Paste(_) { i.used = true }
+        t.pane.handle_input(what, now, mut actions)
+    }
+    act(mut t.pane, win, now, mut actions, mut typed)
+}
+
+/// The matcher speaks the primary modifier at bit 0 and ctrl at bit 3; other platforms swap them.
+fn swap_platform_mods(event: ui.engine.HostEvent) -> ui.engine.HostEvent {
+    if ui.terminal.HostPlatform.current() is .MacOs { return event }
+    let mods = event.mods
+    let swapped = ((mods & 1u32) << 3u32) | ((mods & 8u32) >> 3u32) | (mods & 0xFFFFFFF6u32)
+    return ui.engine.HostEvent { mods: swapped, ..event }
+}
+
+@derive(Copy) priv enum Driven {
+    Closed,
+    Done { swapped: bool },
+}
+
+/// Runs the buffered host events, performing shortcuts and following the view between them.
+/// Keys before a shortcut reach the terminal that had the focus; keys after reach the new one.
+fn drive_events(
+    mut input: Input,
+    mut win: ui.Window,
+    mut scene: ui.Scene<Nothing>,
+    mut terminal: Terminal,
+    mut rex: brex.rex.Control,
+    mut state: SessionState,
+    mut typed: std.bytes.Bytes,
+    now: u64,
+    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+) -> Driven
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let swapped = false
+    loop {
+        match input.take(mut win, mut scene, mut terminal, mut typed, now) {
+            .Closed => return Driven.Closed,
+            .Done => return Driven.Done { swapped },
+            .Action { action, args } => {
+                flush_typed(mut rex, state.session, terminal.block, mut typed)?
+                match brex.actions.perform(mut rex, state.session, state.view, action, args)? {
+                    .None => {}
+                    .Key(event) => {
+                        let actions: Vec<ui.terminal.PaneAction> = []
+                        input.feed_pane(win, mut terminal, event, now, mut actions, mut typed)
+                    }
+                    .View => {
+                        match read_view(mut rex, state.session)? {
+                            .None => return Driven.Closed,
+                            .Some(seen) => {
+                                state.view = seen
+                                let following = true
+                                while following {
+                                    match follow(state.view.clone(), terminal.block) {
+                                        .Close => return Driven.Closed,
+                                        .Keep => { following = false }
+                                        .Swap(block) => {
+                                            match open(block, mut rex, mut win) {
+                                                .Opened(new_terminal) => {
+                                                    let old = std.mem.replace(mut terminal, move new_terminal)
+                                                    old.close()
+                                                    terminal.fit.window = .Some(size_in(terminal.pane.metrics, input.window))
+                                                    input.used = false
+                                                    swapped = true
+                                                    following = false
+                                                }
+                                                .Retry(seen_again) => { state.view = seen_again }
+                                                .Gone => return Driven.Closed,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sends keys typed before a shortcut to the terminal that had the focus.
+fn flush_typed(mut rex: brex.rex.Control, session: str, block: str, mut typed: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    if typed.is_empty() { return }
+    let text = try {
+        typed.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            typed.clear()
+            return
+        }
+    }
+    rex.write(session, block, text)?
+    typed.clear()
 }
 
 /// The text of an event that carries a composed letter, such as `á` typed as ´ then a.
@@ -1674,7 +1827,7 @@ test "a refused step 6 request rereads the view instead of ending brex" {
         let input = brex.window.Input.new((300.0, 160.0))
         let typed = std.bytes.Bytes.new()
         typed.push_str("x")
-        let step = brex.window.step_six(mut t, mut c, mut input, move typed, 0u64)?
+        let step = brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)?
         match step {
             .Refresh(view) => {
                 assert view.revision == 6u64
@@ -1743,20 +1896,20 @@ test "a refused step 6 request maps conflict, session loss, and other errors" {
         let input = brex.window.Input.new((300.0, 160.0))
         let typed = std.bytes.Bytes.new()
         typed.push_str("x")
-        match brex.window.step_six(mut t, mut c, mut input, move typed, 0u64)? {
+        match brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)? {
             .Refresh(view) => assert view.revision == 7u64,
             .Done | .Close => assert false,
         }
         let typed = std.bytes.Bytes.new()
         typed.push_str("x")
-        match brex.window.step_six(mut t, mut c, mut input, move typed, 0u64)? {
+        match brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)? {
             .Close => {}
             .Done | .Refresh(_) => assert false,
         }
         let typed = std.bytes.Bytes.new()
         typed.push_str("x")
         let code = try {
-            brex.window.step_six(mut t, mut c, mut input, move typed, 0u64)?
+            brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)?
             "step"
         } catch {
             Error.Refused { code, .. } => code,
@@ -1816,3 +1969,195 @@ test "the title uses the program title, else the tab label, and the session labe
     assert brex.window.title_text("fallback", unnamed, .None) is .Some(text) && text == "work — fallback · tab 1/1 · block 1/1"
 }
 
+
+@derive(std.Json) priv struct FrameSent {
+    method: str,
+    payload: std.json.Value,
+}
+
+priv fn next_frame(server: std.os.Fd) -> Option<FrameSent> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        match http.ws_decode_frame(rx, 1_048_576) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                let msg = std.bytes.to_str(frame.payload) catch { std.Malformed { .. } => return .None }
+                let sent = std.json.decode<FrameSent>(msg) catch { std.json.Bad { .. } => return .None }
+                return .Some(sent)
+            }
+            .Incomplete => {
+                let got = std.sys.Net.recv_upto(server, mut rx, 1u64) catch { std.sys.IoError { .. } => return .None }
+                if got == 0u64 { return .None }
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn expect_sent(server: std.os.Fd, method: str, payload: str) needs { std.sys.Net } {
+    let .Some(sent) = next_frame(server) else { assert false; return }
+    assert sent.method == method
+    assert std.json.encode(sent.payload) == payload
+}
+
+priv const HOST_SHIFT: u32 = 2u32
+
+priv fn raw_ctrl() -> u32 {
+    if ui.terminal.HostPlatform.current() is .MacOs { return 8u32 }
+    return 1u32
+}
+
+priv fn text_host(ch: u8) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: ch.to_i32(), t_ns: 0u64 }
+}
+
+priv fn optional_test_terminal(block: str) -> Option<brex.window.Terminal> needs { std.sys.Unix, std.sys.Net } {
+    let pane = brex.older.new_pane(24, 80)
+    let aged = brex.older.opened(pane)
+    let scroll = brex.window.Scrollback {
+        aged,
+        history: .None,
+        scale: brex.scrollbar.Scale { rows: 0, bytes: 0 },
+    }
+    let pair = std.sys.Unix.pair() catch { std.sys.IoError { .. } => return .None }
+    let (ours, peer) = pair
+    std.sys.Net.close_quiet(move peer)
+    let stream = Stream {
+        socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() },
+        filter: Filter.new(7),
+    }
+    return .Some(brex.window.Terminal {
+        session: "s",
+        block: block.clone(),
+        stream: move stream,
+        pane,
+        scroll,
+        bar: brex.scrollbar.Scrollbar.new(),
+        fit: brex.window.Fit { terminal: pane.term.size() },
+        program_title: .None,
+        ended: false,
+    })
+}
+
+test "keys before a shortcut reach the old block, keys after reach the new one" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
+            keys: ["ctrl+space", "c"],
+            action: "client.tab.next",
+        }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+
+        let prefix = ui.engine.HostEvent {
+            kind: ui.engine.EV_KEY,
+            mods: raw_ctrl(),
+            a: ui.engine.HOST_KEY_SPACE,
+            b: 0,
+            t_ns: 0u64,
+        }
+        let release = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let events: [ui.engine.HostEvent; 5] = [text_host('a'), prefix, release, text_host('c'), text_host('b')]
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 5u64)
+        for n in 0u64..5u64 { room[n] = events[n] }
+        input.pending = 5u64
+
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        t.block = "b1"
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1", "b2"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            ok(1, "{\"bytes_written\":1}"),
+            ok(2, "{\"revision\":2}"),
+            ok(3, std.json.encode(view_of(2u64, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
+            ok(4, "{}"),
+            ok(5, "{}"),
+            ok(6, "{\"bytes_written\":1}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut c, mut state, mut typed, 0u64,
+            { block, mut _open_rex, mut _open_win =>
+                match optional_test_terminal(block) {
+                    .Some(next) => return brex.window.Attempt.Opened(move next),
+                    .None => return brex.window.Attempt.Gone,
+                }
+            })?
+        assert driven is .Done { swapped: true }
+        assert t.block == "b2"
+
+        let step = brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)?
+        assert step is .Done
+        expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
+        expect_sent(server, "session.focus_next_window", "{\"session_id\":\"s\",\"wrap\":true}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.own_block", "{\"session_id\":\"s\",\"block_ids\":[\"b2\"],\"mode\":\"take\"}")
+        expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b2\",\"args\":{\"columns\":33,\"rows\":8,\"cell_width_px\":8,\"cell_height_px\":18}}")
+        expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b2\",\"args\":{\"data\":\"b\"}}")
+    }
+}
+
+test "a shortcut alone does not take the terminal over" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
+            keys: ["ctrl+shift+t"],
+            action: "pane.zoom",
+        }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let letter: u8 = 't'
+        let event = ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT,
+            mods: raw_ctrl() | HOST_SHIFT,
+            a: 0,
+            b: letter.to_i32(),
+            t_ns: 0u64,
+        }
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
+        room[0] = event
+        input.pending = 1u64
+
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            ok(1, "{}"),
+            ok(2, std.json.encode(view_of(1u64, "b", brex.layout.TERMINAL, ["b"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut c, mut state, mut typed, 0u64,
+            { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
+        assert driven is .Done { swapped: false }
+        assert !input.used
+        assert c.next_id == 3u64
+    }
+}

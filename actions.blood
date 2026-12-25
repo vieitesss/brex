@@ -1,0 +1,645 @@
+/// Runs the key actions the window delivers for Rex.
+namespace brex.actions
+
+priv const SHELL_FLAVOR: str = "com.superlogical.terminal.shell"
+priv const TAB_NEW: str = "client.tab.new"
+priv const TAB_NEXT: str = "client.tab.next"
+priv const TAB_PREVIOUS: str = "client.tab.previous"
+priv const TAB_GOTO: str = "client.tab.goto"
+priv const TAB_CLOSE: str = "client.tab.close"
+priv const PANE_SPLIT: str = "pane.split"
+priv const PANE_FOCUS: str = "pane.focus"
+priv const PANE_ZOOM: str = "pane.zoom"
+priv const PANE_CLOSE: str = "pane.close"
+priv const PANE_SEND_KEY: str = "pane.send_key"
+priv const PANE_RESIZE: str = "pane.resize"
+priv const FORWARD: str = "client.key.forward"
+
+priv fn client_actions() -> Vec<brex.rex.KeymapAction> {
+    return [
+        brex.rex.KeymapAction { name: TAB_NEW, kind: "client", title: "New Tab" },
+        brex.rex.KeymapAction { name: TAB_NEXT, kind: "client", title: "Next Tab" },
+        brex.rex.KeymapAction { name: TAB_PREVIOUS, kind: "client", title: "Previous Tab" },
+        brex.rex.KeymapAction { name: TAB_GOTO, kind: "client", title: "Go to Tab" },
+        brex.rex.KeymapAction { name: TAB_CLOSE, kind: "client", title: "Close Tab" },
+        brex.rex.KeymapAction { name: PANE_SPLIT, kind: "client", title: "Split Pane" },
+        brex.rex.KeymapAction { name: PANE_FOCUS, kind: "client", title: "Focus Pane" },
+        brex.rex.KeymapAction { name: PANE_ZOOM, kind: "client", title: "Zoom Pane" },
+        brex.rex.KeymapAction { name: PANE_CLOSE, kind: "client", title: "Close Pane" },
+        brex.rex.KeymapAction { name: PANE_SEND_KEY, kind: "client", title: "Send Key" },
+        brex.rex.KeymapAction { name: PANE_RESIZE, kind: "client", title: "Resize Pane" },
+    ]
+}
+
+priv fn available_actions() -> Vec<str> {
+    return [TAB_NEW, TAB_NEXT, TAB_PREVIOUS, TAB_GOTO, TAB_CLOSE, PANE_SPLIT, PANE_FOCUS,
+        PANE_ZOOM, PANE_CLOSE, PANE_SEND_KEY, PANE_RESIZE, FORWARD]
+}
+
+priv fn keymap_request() -> brex.rex.KeymapRequest {
+    let layer = brex.rex.KeymapLayer {
+        name: "brex",
+        bindings: [
+            brex.rex.KeymapLayerBinding { keys: ["ctrl+shift+t"], action: TAB_NEW },
+            brex.rex.KeymapLayerBinding { keys: ["ctrl+shift+w"], action: PANE_CLOSE },
+        ],
+    }
+    return brex.rex.KeymapRequest {
+        actions: client_actions(),
+        server_actions: "none",
+        defaults: [layer],
+    }
+}
+
+/// The user's bindings for the actions this window can run.
+pub struct Shortcuts {
+    matcher: brex.keys.Matcher,
+}
+
+/// Asks Rex for the bindings and keeps the ones for the actions this module runs.
+pub fn Shortcuts.load(mut rex: brex.rex.Control) -> Shortcuts
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let resolved = rex.keymap(keymap_request())?
+    let bindings: Vec<brex.keys.Binding> = []
+    for binding in move resolved {
+        bindings.push(brex.keys.Binding {
+            keys: binding.keys,
+            action: binding.action,
+            args: binding.args,
+            mode: binding.mode,
+        })
+    }
+    Shortcuts.from_bindings(move bindings)
+}
+
+/// Builds shortcuts from already resolved bindings, keeping only our available actions.
+pub fn Shortcuts.from_bindings(move bindings: Vec<brex.keys.Binding>) -> Shortcuts {
+    return Shortcuts { matcher: brex.keys.Matcher.new(move bindings, available_actions()) }
+}
+
+/// Feeds one host event to the key matcher.
+pub fn Shortcuts.feed(mut s: Shortcuts, event: ui.engine.HostEvent) -> brex.keys.Outcome {
+    return s.matcher.feed(event)
+}
+
+/// What running one action means to the window.
+@derive(Copy) pub enum Effect {
+    None,
+    View,
+    Key(ui.engine.HostEvent),
+}
+
+/// Runs one resolved action, turning a refusal or bad arguments into a line on stderr.
+pub fn perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
+    action: str, args: Option<std.json.Value>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let result = try {
+        run(mut rex, session, view, action, args)?
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
+            complain(action, detail)
+            Effect.None
+        }
+        e => fail e,
+    }
+    result
+}
+
+priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
+    action: str, args: Option<std.json.Value>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    if action == TAB_NEW {
+        let cwd = focused_cwd(mut rex, session, view)?
+        rex.new_window(session, shell_layout(cwd))?
+        return Effect.View
+    }
+    if action == TAB_NEXT {
+        rex.focus_next_window(session, true)?
+        return Effect.View
+    }
+    if action == TAB_PREVIOUS {
+        rex.focus_previous_window(session, true)?
+        return Effect.View
+    }
+    if action == TAB_GOTO {
+        let index = match arg_u64(args, "index") {
+            .Some(index) => index,
+            .None => {
+                complain(action, "index must be a positive whole number")
+                return Effect.None
+            }
+        }
+        let windows = view.windows ?? []
+        if index < 1u64 || index > windows.len() {
+            return Effect.None
+        }
+        rex.focus_window(session, windows[index - 1u64].window_id.clone())?
+        return Effect.View
+    }
+    if action == TAB_CLOSE {
+        rex.close_window(session, true)?
+        return Effect.View
+    }
+    if action == PANE_SPLIT {
+        let direction = match arg_string(args, "direction") {
+            .Some(direction) => direction,
+            .None => {
+                complain(action, "direction must be left, right, up, or down")
+                return Effect.None
+            }
+        }
+        let (axis, side) = match split_side(direction) {
+            .Some(pair) => pair,
+            .None => {
+                complain(action, "direction must be left, right, up, or down")
+                return Effect.None
+            }
+        }
+        let cwd = focused_cwd(mut rex, session, view)?
+        rex.new_split(session, axis, side, shell_layout(cwd))?
+        return Effect.View
+    }
+    if action == PANE_FOCUS {
+        let direction = match arg_string(args, "direction") {
+            .Some(direction) => direction,
+            .None => {
+                complain(action, "direction must be left, right, up, or down")
+                return Effect.None
+            }
+        }
+        if !is_direction(direction) {
+            complain(action, "direction must be left, right, up, or down")
+            return Effect.None
+        }
+        rex.focus_direction(session, direction)?
+        return Effect.View
+    }
+    if action == PANE_ZOOM {
+        rex.zoom_block(session)?
+        return Effect.View
+    }
+    if action == PANE_CLOSE {
+        let focused = match brex.layout.focus(view) {
+            .Some(focused) => focused,
+            .None => return Effect.None,
+        }
+        rex.close_block(session, focused.block_id, true)?
+        return Effect.View
+    }
+    if action == PANE_SEND_KEY {
+        let text = match arg_string(args, "key") {
+            .Some(text) => text,
+            .None => {
+                complain(action, "key must be a key spelling")
+                return Effect.None
+            }
+        }
+        let key = match brex.keys.Key.parse(text) {
+            .Some(key) => key,
+            .None => {
+                complain(action, "key must be a key spelling")
+                return Effect.None
+            }
+        }
+        return match host_event(key) {
+            .Some(event) => Effect.Key(event),
+            .None => Effect.None,
+        }
+    }
+    if action == PANE_RESIZE || action == FORWARD {
+        return Effect.None
+    }
+    return Effect.None
+}
+
+fn arg_field(args: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let found = args.clone() ?? return .None
+    match found {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn arg_string(args: Option<std.json.Value>, key: str) -> Option<str> {
+    let value = arg_field(args, key) ?? return .None
+    match value {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn arg_u64(args: Option<std.json.Value>, key: str) -> Option<u64> {
+    let value = arg_field(args, key) ?? return .None
+    let text = match value {
+        .Number { value } => value.text.clone(),
+        _ => return .None,
+    }
+    return try { .Some(std.text.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn split_side(direction: str) -> Option<(str, str)> {
+    if direction == "right" { return .Some(("horizontal", "after")) }
+    if direction == "left" { return .Some(("horizontal", "before")) }
+    if direction == "down" { return .Some(("vertical", "after")) }
+    if direction == "up" { return .Some(("vertical", "before")) }
+    .None
+}
+
+fn is_direction(direction: str) -> bool {
+    return direction == "left" || direction == "right" || direction == "up" || direction == "down"
+}
+
+/// The shell layout for a new tab or split, with `cwd` when it is known.
+fn shell_layout(cwd: Option<str>) -> std.json.Value {
+    let block = std.json.object()
+    block.push("flavor", .Str { value: SHELL_FLAVOR.clone() })
+    if cwd is .Some(dir) {
+        let options = std.json.object()
+        options.push("cwd", .Str { value: dir.clone() })
+        block.push("options", options.finish())
+    }
+    let layout = std.json.object()
+    layout.push("block", block.finish())
+    return layout.finish()
+}
+
+priv fn focused_cwd(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Option<str>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let focused = match brex.layout.focus(view) {
+        .Some(focused) => focused,
+        .None => return .None,
+    }
+    if focused.creator_name != brex.layout.TERMINAL { return .None }
+    let cwd: Option<str> = try {
+        rex.process_cwd(session, focused.block_id)?
+    } catch {
+        brex.rex.Error.Refused { .. } => .None,
+        e => fail e,
+    }
+    return cwd
+}
+
+priv fn complain(action: str, detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("brex: ${action}: ${detail}")
+}
+
+/// Builds the host event that types `key` into the terminal.
+fn host_event(key: brex.keys.Key) -> Option<ui.engine.HostEvent> {
+    let mods = host_mods(key.mods)
+    if key.char is .Some(scalar) {
+        return .Some(ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT,
+            mods,
+            a: 0i32,
+            b: scalar.to_i32(),
+            t_ns: 0u64,
+        })
+    }
+    let code = host_key_code(key.name) ?? return .None
+    return .Some(ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY,
+        mods,
+        a: code,
+        b: 0i32,
+        t_ns: 0u64,
+    })
+}
+
+fn host_mods(mods: brex.keys.Mods) -> u32 {
+    if ui.terminal.HostPlatform.current() is .MacOs {
+        return (if mods.super { 1u32 } else { 0u32 })
+            | (if mods.shift { 2u32 } else { 0u32 })
+            | (if mods.alt { 4u32 } else { 0u32 })
+            | (if mods.ctrl { 8u32 } else { 0u32 })
+    }
+    return (if mods.super { 8u32 } else { 0u32 })
+        | (if mods.shift { 2u32 } else { 0u32 })
+        | (if mods.alt { 4u32 } else { 0u32 })
+        | (if mods.ctrl { 1u32 } else { 0u32 })
+}
+
+fn host_key_code(name: str) -> Option<i32> {
+    if name == "tab" { return .Some(ui.engine.HOST_KEY_TAB) }
+    if name == "enter" { return .Some(ui.engine.HOST_KEY_ENTER) }
+    if name == "escape" { return .Some(ui.engine.HOST_KEY_ESCAPE) }
+    if name == "space" { return .Some(ui.engine.HOST_KEY_SPACE) }
+    if name == "backspace" { return .Some(ui.engine.HOST_KEY_BACKSPACE) }
+    if name == "up" { return .Some(ui.engine.HOST_KEY_UP) }
+    if name == "down" { return .Some(ui.engine.HOST_KEY_DOWN) }
+    if name == "left" { return .Some(ui.engine.HOST_KEY_LEFT) }
+    if name == "right" { return .Some(ui.engine.HOST_KEY_RIGHT) }
+    if name == "f1" { return .Some(ui.engine.HOST_KEY_F1) }
+    if name == "f2" { return .Some(ui.engine.HOST_KEY_F2) }
+    if name == "f3" { return .Some(ui.engine.HOST_KEY_F3) }
+    if name == "f4" { return .Some(ui.engine.HOST_KEY_F4) }
+    if name == "f5" { return .Some(ui.engine.HOST_KEY_F5) }
+    if name == "f6" { return .Some(ui.engine.HOST_KEY_F6) }
+    if name == "f7" { return .Some(ui.engine.HOST_KEY_F7) }
+    if name == "f8" { return .Some(ui.engine.HOST_KEY_F8) }
+    if name == "f9" { return .Some(ui.engine.HOST_KEY_F9) }
+    if name == "f10" { return .Some(ui.engine.HOST_KEY_F10) }
+    if name == "f11" { return .Some(ui.engine.HOST_KEY_F11) }
+    if name == "f12" { return .Some(ui.engine.HOST_KEY_F12) }
+    if name == "delete" { return .Some(ui.engine.HOST_KEY_DELETE) }
+    if name == "home" { return .Some(ui.engine.HOST_KEY_HOME) }
+    if name == "end" { return .Some(ui.engine.HOST_KEY_END) }
+    if name == "pageup" { return .Some(ui.engine.HOST_KEY_PAGE_UP) }
+    if name == "pagedown" { return .Some(ui.engine.HOST_KEY_PAGE_DOWN) }
+    .None
+}
+
+
+namespace brex.rex
+
+@derive(std.Json) priv struct Sent {
+    method: str,
+    payload: std.json.Value,
+}
+
+priv fn next_sent(server: std.os.Fd) -> Option<Sent> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        match http.ws_decode_frame(rx, 1_048_576) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                let msg = std.bytes.to_str(frame.payload) catch { std.Malformed { .. } => return .None }
+                let sent = std.json.decode<Sent>(msg) catch { std.json.Bad { .. } => return .None }
+                return .Some(sent)
+            }
+            .Incomplete => {
+                let got = std.sys.Net.recv_upto(server, mut rx, 1u64) catch { std.sys.IoError { .. } => return .None }
+                if got == 0u64 { return .None }
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn sent_at(server: std.os.Fd, method: str, payload: str) -> bool needs { std.sys.Net } {
+    let .Some(sent) = next_sent(server) else { return false }
+    assert sent.method == method
+    assert std.json.encode(sent.payload) == payload
+    true
+}
+
+priv fn args_of(key: str, value: str) -> Option<std.json.Value> {
+    let decoded = std.json.decode<std.json.Value>(value) catch { std.json.Bad { .. } => return .None }
+    let object = std.json.object()
+    object.push(key, decoded)
+    return .Some(object.finish())
+}
+
+priv fn test_view(focus: str, creator: str, blocks: [str]) -> brex.rex.SessionView {
+    let built: Vec<brex.rex.Block> = []
+    for id in blocks {
+        built.push(brex.rex.Block {
+            block_id: .Some(id.clone()),
+            label: "",
+            creator_name: creator.clone(),
+        })
+    }
+    let focused: Option<str> = if focus.is_empty() { .None } else { .Some(focus.clone()) }
+    return brex.rex.SessionView {
+        revision: 1u64,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: .Some("w1"),
+        windows: .Some([brex.rex.Window {
+            window_id: "w1",
+            label: "one",
+            focused_block_id: focused,
+            layers: .Some([brex.rex.Layer {
+                layer_id: .Some("l1"),
+                kind: "tiled",
+                state: "normal",
+                blocks: .Some(move built),
+            }]),
+        }]),
+    }
+}
+
+priv fn tab_view() -> brex.rex.SessionView {
+    return brex.rex.SessionView {
+        revision: 1u64,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: .Some("w1"),
+        windows: .Some([
+            brex.rex.Window { window_id: "w1", label: "one", focused_block_id: .None, layers: .None },
+            brex.rex.Window { window_id: "w2", label: "two", focused_block_id: .None, layers: .None },
+        ]),
+    }
+}
+
+test "opening a window sends the keymap request with its actions, default layer, and no server actions" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{\"bindings\":[]}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let _ = brex.actions.Shortcuts.load(mut c)?
+        assert sent_at(server, "client.keymap", "{\"actions\":[{\"name\":\"client.tab.new\",\"kind\":\"client\",\"title\":\"New Tab\"},{\"name\":\"client.tab.next\",\"kind\":\"client\",\"title\":\"Next Tab\"},{\"name\":\"client.tab.previous\",\"kind\":\"client\",\"title\":\"Previous Tab\"},{\"name\":\"client.tab.goto\",\"kind\":\"client\",\"title\":\"Go to Tab\"},{\"name\":\"client.tab.close\",\"kind\":\"client\",\"title\":\"Close Tab\"},{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\"},{\"name\":\"pane.focus\",\"kind\":\"client\",\"title\":\"Focus Pane\"},{\"name\":\"pane.zoom\",\"kind\":\"client\",\"title\":\"Zoom Pane\"},{\"name\":\"pane.close\",\"kind\":\"client\",\"title\":\"Close Pane\"},{\"name\":\"pane.send_key\",\"kind\":\"client\",\"title\":\"Send Key\"},{\"name\":\"pane.resize\",\"kind\":\"client\",\"title\":\"Resize Pane\"}],\"server_actions\":\"none\",\"defaults\":[{\"name\":\"brex\",\"bindings\":[{\"keys\":[\"ctrl+shift+t\"],\"action\":\"client.tab.new\"},{\"keys\":[\"ctrl+shift+w\"],\"action\":\"pane.close\"}]}]}")
+    }
+}
+
+test "new tab asks for the focused directory and opens a shell window there" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"foreground\":{\"cwd\":\"/work/src\"}}"),
+            ok(2, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.actions.perform(mut c, "s", view, "client.tab.new", .None)? is .View
+        assert sent_at(server, "com.superlogical.terminal.process", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{}}")
+        assert sent_at(server, "session.new_window", "{\"session_id\":\"s\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":\"/work/src\"}}}}")
+    }
+}
+
+test "new tab without a known directory asks Rex's default" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([ok(1, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let view = test_view("b1", "com.superlogical.other", ["b1"])
+        assert brex.actions.perform(mut c, "s", view, "client.tab.new", .None)? is .View
+        assert sent_at(server, "session.new_window", "{\"session_id\":\"s\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}")
+    }
+}
+
+test "next, previous, close, zoom, and pane close send their exact calls" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"revision\":2}"),
+            ok(2, "{\"revision\":3}"),
+            ok(3, "{\"revision\":4}"),
+            ok(4, "{}"),
+            ok(5, "{\"revision\":6}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.actions.perform(mut c, "s", view, "client.tab.next", .None)? is .View
+        assert sent_at(server, "session.focus_next_window", "{\"session_id\":\"s\",\"wrap\":true}")
+        assert brex.actions.perform(mut c, "s", view, "client.tab.previous", .None)? is .View
+        assert sent_at(server, "session.focus_previous_window", "{\"session_id\":\"s\",\"wrap\":true}")
+        assert brex.actions.perform(mut c, "s", view, "client.tab.close", .None)? is .View
+        assert sent_at(server, "session.close_window", "{\"session_id\":\"s\",\"undoable\":true}")
+        assert brex.actions.perform(mut c, "s", view, "pane.zoom", .None)? is .View
+        assert sent_at(server, "session.zoom_block", "{\"session_id\":\"s\"}")
+        assert brex.actions.perform(mut c, "s", view, "pane.close", .None)? is .View
+        assert sent_at(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"undoable\":true}")
+    }
+}
+
+test "goto focuses the numbered tab and does nothing for a tab that is not there" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([ok(1, "{\"revision\":2}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let view = tab_view()
+        assert brex.actions.perform(mut c, "s", view, "client.tab.goto", args_of("index", "2"))? is .View
+        assert sent_at(server, "session.focus_window", "{\"session_id\":\"s\",\"window_id\":\"w2\"}")
+
+        assert brex.actions.perform(mut c, "s", view, "client.tab.goto", args_of("index", "3"))? is .None
+        assert brex.actions.perform(mut c, "s", view, "client.tab.goto", args_of("index", "0"))? is .None
+        assert c.next_id == 2u64
+    }
+}
+
+test "split maps direction to axis and side, with the focused directory" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"foreground\":{\"cwd\":\"/work\"}}"),
+            ok(2, "{}"),
+            ok(3, "{}"),
+            ok(4, "{}"),
+            ok(5, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let terminal = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.actions.perform(mut c, "s", terminal, "pane.split", args_of("direction", "\"right\""))? is .View
+        assert sent_at(server, "com.superlogical.terminal.process", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{}}")
+        assert sent_at(server, "session.new_split", "{\"session_id\":\"s\",\"direction\":\"horizontal\",\"side\":\"after\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":\"/work\"}}},\"focus\":true}")
+
+        let other = test_view("b1", "com.superlogical.other", ["b1"])
+        let cases: [str; 3] = ["\"left\"", "\"down\"", "\"up\""]
+        let expected: [str; 3] = [
+            "{\"session_id\":\"s\",\"direction\":\"horizontal\",\"side\":\"before\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}},\"focus\":true}",
+            "{\"session_id\":\"s\",\"direction\":\"vertical\",\"side\":\"after\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}},\"focus\":true}",
+            "{\"session_id\":\"s\",\"direction\":\"vertical\",\"side\":\"before\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}},\"focus\":true}",
+        ]
+        for i in 0u64..3u64 {
+            assert brex.actions.perform(mut c, "s", other, "pane.split", args_of("direction", cases[i]))? is .View
+            assert sent_at(server, "session.new_split", expected[i])
+        }
+    }
+}
+
+test "pane focus sends each direction to Rex" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"revision\":2}"),
+            ok(2, "{\"revision\":3}"),
+            ok(3, "{\"revision\":4}"),
+            ok(4, "{\"revision\":5}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        for direction in ["left", "right", "up", "down"] {
+            let arg = std.json.object()
+            arg.push("direction", .Str { value: direction.clone() })
+            assert brex.actions.perform(mut c, "s", view, "pane.focus", .Some(arg.finish()))? is .View
+            assert sent_at(server, "session.focus_direction", "{\"session_id\":\"s\",\"direction\":\"${direction}\"}")
+        }
+    }
+}
+
+test "actions that do nothing make no request" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.actions.perform(mut c, "s", view, "pane.resize", args_of("direction", "\"left\""))? is .None
+        assert brex.actions.perform(mut c, "s", view, "client.key.forward", .None)? is .None
+        assert brex.actions.perform(mut c, "s", view, "client.config.reload", .None)? is .None
+        assert c.next_id == 1u64
+    }
+}
+
+test "a refused action or unreadable arguments leave the window running and print one line" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([failed(1, "not_found", "gone\\nnow")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.actions.perform(mut c, "s", view, "pane.zoom", .None)? is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: pane.zoom: not_found: gone now\n"
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert brex.actions.perform(mut c, "s", view, "pane.split", args_of("direction", "\"sideways\""))? is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: pane.split: direction must be left, right, up, or down\n"
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert brex.actions.perform(mut c, "s", view, "client.tab.goto", args_of("index", "x"))? is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: client.tab.goto: index must be a positive whole number\n"
+        assert c.next_id == 2u64
+    }
+}
+
+priv fn pane_bytes(event: ui.engine.HostEvent) -> str {
+    let pane = brex.older.new_pane(24, 80)
+    let tracker = ui.terminal.InputTracker.new()
+    let context = ui.terminal.InputContext { overlay_open: false, has_selection: false }
+    let .Some(what) = ui.terminal.translate_host_event(event, pane.metrics, pane.term.size(), 0.0, 0.0, context, "", mut tracker) else {
+        return ""
+    }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    pane.handle_input(what, 0u64, mut actions)
+    let out = std.bytes.Bytes.new()
+    for action in actions {
+        if action is .SendBytes(bytes) { out.push_bytes(bytes.view_of()) }
+    }
+    return out.to_str() catch { std.Malformed { .. } => return "" }
+}
+
+test "send key types ctrl+space and alt+a into the terminal as if typed" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+
+        let space = brex.actions.perform(mut c, "s", view, "pane.send_key", args_of("key", "\"ctrl+space\""))?
+        let .Key(space_event) = space else { assert false; return }
+        assert pane_bytes(space_event) == "\u{0}"
+
+        let alt = brex.actions.perform(mut c, "s", view, "pane.send_key", args_of("key", "\"alt+a\""))?
+        let .Key(alt_event) = alt else { assert false; return }
+        assert pane_bytes(alt_event) == "\u{1b}a"
+    }
+}
+
