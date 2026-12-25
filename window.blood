@@ -289,6 +289,26 @@ priv fn settle(path: str, mut win: ui.Window, mut rex: brex.rex.Control, session
     }
 }
 
+priv enum Step {
+    Done,
+    Refresh(brex.rex.SessionView),
+    Close,
+}
+
+/// Makes one loading pass, fits the terminal, then sends the keys.
+priv fn step_six(mut t: Terminal, mut rex: brex.rex.Control, mut input: Input, move typed: std.bytes.Bytes, now: u64) -> Step
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    load_pass(mut t, mut rex, input.window)?
+
+    if input.window_reported { t.fit.window = .Some(size_in(t.pane.metrics, input.window)) }
+    let ask = t.fit.next(input.used, now)
+    if ask.own { rex.own(t.session, t.block, false)? }
+    if ask.size is .Some(size) { rex.resize(t.session, t.block, size)? }
+    if typed.len() > 0 && (try typed.to_str()) is .Ok(keys) { rex.write(t.session, t.block, keys)? }
+    .Done
+}
+
 /// Opens a window for the session and follows its focused block as focus, tabs, and blocks change.
 ///
 /// The window keeps its OS size across swaps, and a new terminal takes it with a polite own.
@@ -423,15 +443,12 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         if terminal.block != before { input.used = false }
         if terminal.ended { continue }
 
-        load_pass(mut terminal, mut rex, input.window)?
-
         // 6. Make the terminal fit the window, before the keys reach it.
-        if input.window_reported { terminal.fit.window = .Some(size_in(terminal.pane.metrics, input.window)) }
-        let ask = terminal.fit.next(input.used, std.sys.Clock.now())
-        if ask.own { rex.own(terminal.session, terminal.block, false)? }
-        if ask.size is .Some(size) { rex.resize(terminal.session, terminal.block, size)? }
-        // Rex takes only text, so input that is not UTF-8 cannot be sent.
-        if typed.len() > 0 && (try typed.to_str()) is .Ok(keys) { rex.write(terminal.session, terminal.block, keys)? }
+        match step_six(mut terminal, mut rex, mut input, move typed, std.sys.Clock.now())? {
+            .Done => {}
+            .Close => return,
+            .Refresh(seen) => { view = seen }
+        }
     }
 }
 
@@ -1569,6 +1586,35 @@ test "a destroyed session reads as gone, while other read errors still fail" {
             Error.Protocol(_) => "protocol",
         }
         assert code == "permission_denied"
+    }
+}
+
+test "a refused step 6 request rereads the view instead of ending brex" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let (c, server) = replies([
+            failed(1, "not_found", "closed"),
+            ok(2, std.json.encode(view_of(6, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let input = brex.window.Input.new((300.0, 160.0))
+        let typed = std.bytes.Bytes.new()
+        typed.push_str("x")
+        let step = brex.window.step_six(mut t, mut c, mut input, move typed, 0u64)?
+        match step {
+            .Refresh(view) => {
+                assert view.revision == 6u64
+                assert brex.layout.focus(view) is .Some(f) && f.block_id == "b2"
+            }
+            .Done | .Close => assert false,
+        }
+        assert c.next_id == 3u64
     }
 }
 
