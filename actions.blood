@@ -111,108 +111,131 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     action: str, args: Option<std.json.Value>) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
-    if action == TAB_NEW {
-        let cwd = focused_cwd(mut rex, session, view)?
-        rex.new_window(session, shell_layout(cwd))?
-        return Effect.View
-    }
-    if action == TAB_NEXT {
-        rex.focus_next_window(session, true)?
-        return Effect.View
-    }
-    if action == TAB_PREVIOUS {
-        rex.focus_previous_window(session, true)?
-        return Effect.View
-    }
-    if action == TAB_GOTO {
-        let index = match arg_u64(args, "index") {
-            .Some(index) => index,
-            .None => {
-                complain(action, "index must be a positive whole number")
-                return Effect.None
-            }
-        }
-        let windows = view.windows ?? []
-        if index < 1u64 || index > windows.len() {
-            return Effect.None
-        }
-        rex.focus_window(session, windows[index - 1u64].window_id.clone())?
-        return Effect.View
-    }
-    if action == TAB_CLOSE {
-        rex.close_window(session, true)?
-        return Effect.View
-    }
-    if action == PANE_SPLIT {
-        let direction = match arg_string(args, "direction") {
-            .Some(direction) => direction,
-            .None => {
-                complain(action, "direction must be left, right, up, or down")
-                return Effect.None
-            }
-        }
-        let (axis, side) = match split_side(direction) {
-            .Some(pair) => pair,
-            .None => {
-                complain(action, "direction must be left, right, up, or down")
-                return Effect.None
-            }
-        }
-        let cwd = focused_cwd(mut rex, session, view)?
-        rex.new_split(session, axis, side, shell_layout(cwd))?
-        return Effect.View
-    }
-    if action == PANE_FOCUS {
-        let direction = match arg_string(args, "direction") {
-            .Some(direction) => direction,
-            .None => {
-                complain(action, "direction must be left, right, up, or down")
-                return Effect.None
-            }
-        }
-        if !is_direction(direction) {
-            complain(action, "direction must be left, right, up, or down")
-            return Effect.None
-        }
-        rex.focus_direction(session, direction)?
-        return Effect.View
-    }
-    if action == PANE_ZOOM {
-        rex.zoom_block(session)?
-        return Effect.View
-    }
-    if action == PANE_CLOSE {
-        let focused = match brex.layout.focus(view) {
-            .Some(focused) => focused,
-            .None => return Effect.None,
-        }
-        rex.close_block(session, focused.block_id, true)?
-        return Effect.View
-    }
-    if action == PANE_SEND_KEY {
-        let text = match arg_string(args, "key") {
-            .Some(text) => text,
-            .None => {
-                complain(action, "key must be a key spelling")
-                return Effect.None
-            }
-        }
-        let key = match brex.keys.Key.parse(text) {
-            .Some(key) => key,
-            .None => {
-                complain(action, "key must be a key spelling")
-                return Effect.None
-            }
-        }
-        return match host_event(key) {
-            .Some(event) => Effect.Key(event),
-            .None => Effect.None,
-        }
-    }
-    if action == PANE_RESIZE || action == FORWARD {
-        return Effect.None
-    }
+    if action == TAB_NEW { return tab_new(mut rex, session, view)? }
+    if action == TAB_NEXT { return switch_tab(mut rex, session, true)? }
+    if action == TAB_PREVIOUS { return switch_tab(mut rex, session, false)? }
+    if action == TAB_GOTO { return tab_goto(mut rex, session, view, action, args)? }
+    if action == TAB_CLOSE { return close_tab(mut rex, session)? }
+    if action == PANE_SPLIT { return pane_split(mut rex, session, view, action, args)? }
+    if action == PANE_FOCUS { return pane_focus(mut rex, session, action, args)? }
+    if action == PANE_ZOOM { return pane_zoom(mut rex, session)? }
+    if action == PANE_CLOSE { return pane_close(mut rex, session, view)? }
+    if action == PANE_SEND_KEY { return send_key(action, args) }
     return Effect.None
+}
+
+priv fn tab_new(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Effect
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let cwd = focused_cwd(mut rex, session, view)?
+    rex.new_window(session, shell_layout(cwd))?
+    return Effect.View
+}
+
+priv fn switch_tab(mut rex: brex.rex.Control, session: str, forward: bool) -> Effect
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    if forward {
+        rex.focus_next_window(session, true)?
+    } else {
+        rex.focus_previous_window(session, true)?
+    }
+    return Effect.View
+}
+
+priv fn tab_goto(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
+    action: str, args: Option<std.json.Value>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let index = match arg_u64(args, "index") {
+        .Some(index) => index,
+        .None => {
+            complain(action, "index must be a positive whole number")
+            return Effect.None
+        }
+    }
+    let windows = view.windows ?? []
+    if index < 1u64 || index > windows.len() { return Effect.None }
+    rex.focus_window(session, windows[index - 1u64].window_id.clone())?
+    return Effect.View
+}
+
+priv fn close_tab(mut rex: brex.rex.Control, session: str) -> Effect
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    rex.close_window(session, true)?
+    return Effect.View
+}
+
+priv fn pane_split(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
+    action: str, args: Option<std.json.Value>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let direction = read_direction(action, args) ?? return Effect.None
+    let (axis, side) = match split_side(direction) {
+        .Some(pair) => pair,
+        .None => return Effect.None,
+    }
+    let cwd = focused_cwd(mut rex, session, view)?
+    rex.new_split(session, axis, side, shell_layout(cwd))?
+    return Effect.View
+}
+
+priv fn pane_focus(mut rex: brex.rex.Control, session: str, action: str,
+    args: Option<std.json.Value>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let direction = read_direction(action, args) ?? return Effect.None
+    rex.focus_direction(session, direction)?
+    return Effect.View
+}
+
+priv fn pane_zoom(mut rex: brex.rex.Control, session: str) -> Effect
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    rex.zoom_block(session)?
+    return Effect.View
+}
+
+priv fn pane_close(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Effect
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let focused = match brex.layout.focus(view) {
+        .Some(focused) => focused,
+        .None => return Effect.None,
+    }
+    rex.close_block(session, focused.block_id, true)?
+    return Effect.View
+}
+
+priv fn send_key(action: str, args: Option<std.json.Value>) -> Effect needs { std.sys.Stdio } {
+    let text = match arg_string(args, "key") {
+        .Some(text) => text,
+        .None => {
+            complain(action, "key must be a key spelling")
+            return Effect.None
+        }
+    }
+    let key = match brex.keys.Key.parse(text) {
+        .Some(key) => key,
+        .None => {
+            complain(action, "key must be a key spelling")
+            return Effect.None
+        }
+    }
+    return match host_event(key) {
+        .Some(event) => Effect.Key(event),
+        .None => Effect.None,
+    }
+}
+
+/// Reads the action's direction and rejects anything but left, right, up, or down.
+priv fn read_direction(action: str, args: Option<std.json.Value>) -> Option<str>
+    needs { std.sys.Stdio } {
+    let direction = match arg_string(args, "direction") {
+        .Some(direction) => direction,
+        .None => {
+            complain(action, "direction must be left, right, up, or down")
+            return .None
+        }
+    }
+    if !is_direction(direction) {
+        complain(action, "direction must be left, right, up, or down")
+        return .None
+    }
+    return .Some(direction)
 }
 
 fn arg_field(args: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
