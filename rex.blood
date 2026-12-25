@@ -43,13 +43,16 @@ priv const HELLO: str = """
 @derive(std.Json) priv struct Envelope { type: str, id: Option<str> = .None, error: Option<Failure> = .None }
 @derive(std.Json) priv struct EventOuter { payload: Named }
 @derive(std.Json) priv struct Named { type: str }
-@derive(std.Json) priv struct SessionEventEnvelope { payload: SessionEventBody }
+@derive(std.Json) priv struct SessionEventEnvelope { payload: SessionEventSlot }
+@derive(std.Json) priv struct SessionEventSlot { payload: SessionEventBody }
 @derive(std.Json) priv struct SessionEventBody { session_id: str, event: Named }
-@derive(std.Json) priv struct SessionRevisionEnvelope { payload: SessionRevisionBody }
+@derive(std.Json) priv struct SessionRevisionEnvelope { payload: SessionRevisionSlot }
+@derive(std.Json) priv struct SessionRevisionSlot { payload: SessionRevisionBody }
 @derive(std.Json) priv struct SessionRevisionBody { session_id: str, event: RevisionEvent }
 @derive(std.Json) priv struct RevisionEvent { type: str, payload: Revision }
 @derive(std.Json, Copy) priv struct Revision { revision: u64 = 0 }
-@derive(std.Json) priv struct DestroyedEnvelope { payload: DestroyedBody }
+@derive(std.Json) priv struct DestroyedEnvelope { payload: DestroyedSlot }
+@derive(std.Json) priv struct DestroyedSlot { payload: DestroyedBody }
 @derive(std.Json) priv struct DestroyedBody { session_id: str }
 @derive(std.Json) priv struct Failure { code: str, message: str }
 @derive(std.Json, Copy) priv struct Response<T> { payload: T }
@@ -512,7 +515,7 @@ fn Control.call<A: std.Json, R: std.Json>(mut c: Control, method: str, move payl
     }
 }
 
-/// All session events buffered since the last call, reading any already waiting on the socket.
+/// All session events buffered since the last call.
 pub fn Control.events(mut c: Control) -> Vec<SessionEvent> needs { std.sys.Net, std.sys.Random } fails { Error } {
     while c.socket.take()? is .Some(bytes) {
         c.accept(bytes)?
@@ -520,15 +523,37 @@ pub fn Control.events(mut c: Control) -> Vec<SessionEvent> needs { std.sys.Net, 
     std.mem.replace(mut c.events, [])
 }
 
+/// Reads anything already waiting on the control socket and buffers its session events.
+pub fn Control.pull(mut c: Control) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    loop {
+        while c.socket.take()? is .Some(bytes) { c.accept(bytes)? }
+        if !control_ready(c)? { break }
+        c.socket.read_more()?
+    }
+}
+
+fn control_ready(c: Control) -> bool needs { std.sys.Poll } fails { Error } {
+    let ready = try {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let read = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, c.socket.fd.borrow(), std.sys.Token { raw: 0 }, read)?
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(0))?
+        events.any { e => e.token.raw == 0 }
+    } catch { e => fail .Io(e) }
+    ready
+}
+
 /// Keeps the events we follow and skips every other one.
 fn Control.remember(mut c: Control, msg: str) -> () fails { Error } {
     if c.session_id.is_empty() { return }
     let outer = decode<EventOuter>(msg)?.payload
     if outer.type == "session_event" {
-        let body = decode<SessionEventEnvelope>(msg)?.payload
+        let body = decode<SessionEventEnvelope>(msg)?.payload.payload
         if body.session_id != c.session_id { return }
         if body.event.type == "session_view_changed" {
-            let event = decode<SessionRevisionEnvelope>(msg)?.payload.event
+            let event = decode<SessionRevisionEnvelope>(msg)?.payload.payload.event
             c.events.push(SessionEvent.ViewChanged { revision: event.payload.revision })
         } else if body.event.type == "session_destroyed" {
             c.events.push(SessionEvent.Destroyed)
@@ -536,7 +561,7 @@ fn Control.remember(mut c: Control, msg: str) -> () fails { Error } {
         return
     }
     if outer.type == "session_destroyed" {
-        let body = decode<DestroyedEnvelope>(msg)?.payload
+        let body = decode<DestroyedEnvelope>(msg)?.payload.payload
         if body.session_id == c.session_id { c.events.push(SessionEvent.Destroyed) }
     }
 }
