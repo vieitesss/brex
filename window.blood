@@ -3422,6 +3422,137 @@ test "clicking a tab or + leaves terminal input unused" {
     }
 }
 
+test "right and middle clicks on a tab or + do nothing" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let tabs = brex.layout.tabs(tabs_view(1u64, "w1", ["w1", "w2"]))
+        let window: (f32, f32) = (300.0, 160.0)
+        let y = brex.tabbar.HEIGHT / 2.0
+        let right = 1u32 << ui.engine.BUTTON_SHIFT
+        let middle = 2u32 << ui.engine.BUTTON_SHIFT
+        let xs: [f32; 3] = [50.0, 200.0, 300.0 - brex.tabbar.PLUS_WIDTH / 2.0]
+
+        for mods in [right, middle] {
+            for x in xs {
+                let bar = brex.tabbar.State.new()
+                let down = pointer_event(ui.engine.EV_DOWN, x, y)
+                let up = pointer_event(ui.engine.EV_UP, x, y)
+                down.mods = mods
+                up.mods = mods
+                t.pane.dirty = false
+                let input = take_pointer_bar(mut t, tabs, mut bar, window, [down, up])
+                assert !input.used
+                assert !t.pane.dirty
+                assert t.pane.drag is .None
+                assert t.pane.selection is .None
+            }
+        }
+    }
+}
+
+test "right and middle clicks over the tab bar keep a pane drag" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let window: (f32, f32) = (300.0, 160.0)
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        let start_x = t.pane.metrics.pad_x + t.pane.metrics.cell_w * 3.0 + 1.0
+        let start_y = brex.tabbar.HEIGHT + t.pane.metrics.pad_y + t.pane.metrics.cell_h * 3.0 + 1.0
+        let right = 1u32 << ui.engine.BUTTON_SHIFT
+        let middle = 2u32 << ui.engine.BUTTON_SHIFT
+
+        let _ = take_pointer(mut t, window, [pointer_event(ui.engine.EV_DOWN, start_x, start_y)])
+        assert t.pane.drag is .LocalSelecting { .. }
+        for mods in [right, middle] {
+            let down = pointer_event(ui.engine.EV_DOWN, 200.0, bar_y)
+            let up = pointer_event(ui.engine.EV_UP, 200.0, bar_y)
+            down.mods = mods
+            up.mods = mods
+            let _ = take_pointer(mut t, window, [down, up])
+            assert t.pane.drag is .LocalSelecting { .. }
+        }
+    }
+}
+
+test "right and middle clicks over the tab bar keep a scrollbar drag" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        for n in 0..20 { pane.term.feed_str("line $n\r\n") }
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let window: (f32, f32) = (300.0, 120.0)
+        let g = brex.window.bar_metrics(t, window)
+        let x = g.zone_left() + 1.0
+        let start_y = brex.tabbar.HEIGHT + g.thumb_top() + 2.0
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        let right = 1u32 << ui.engine.BUTTON_SHIFT
+        let middle = 2u32 << ui.engine.BUTTON_SHIFT
+
+        let _ = take_pointer(mut t, window, [pointer_event(ui.engine.EV_DOWN, x, start_y)])
+        assert t.bar.dragging()
+        for mods in [right, middle] {
+            let down = pointer_event(ui.engine.EV_DOWN, 150.0, bar_y)
+            let up = pointer_event(ui.engine.EV_UP, 150.0, bar_y)
+            down.mods = mods
+            up.mods = mods
+            let _ = take_pointer(mut t, window, [down, up])
+            assert t.bar.dragging()
+        }
+    }
+}
+
+test "clicks on a scrolled tab strip give the id of the tab drawn there" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let tabs = brex.layout.tabs(tabs_view(1u64, "w1", ids))
+        let bar = brex.tabbar.State { first: 2u64, pointer: .None }
+        let m = brex.tabbar.layout(tabs.len(), 300.0, bar.first)
+        assert m.first == 2u64
+        assert m.tab_w == brex.tabbar.MIN_TAB_WIDTH
+        assert m.tab_w * 4.0 > m.visible_w
+
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let y = brex.tabbar.HEIGHT / 2.0
+        let half_x = (m.tab_w * 3.0 + m.visible_w) / 2.0
+        let xs: [f32; 4] = [m.tab_w * 0.5, m.tab_w * 1.5, m.tab_w * 2.5, half_x]
+        let want: [str; 4] = ["w3", "w4", "w5", "w6"]
+
+        for n in 0u64..4u64 {
+            let input = brex.window.Input.new((300.0, 160.0))
+            let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
+            room[0] = pointer_event(ui.engine.EV_DOWN, xs[n], y)
+            room[1] = pointer_event(ui.engine.EV_UP, xs[n], y)
+            input.pending = 2u64
+            let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut t, tabs, mut bar, mut typed, 0u64)
+            match taken {
+                .SelectTab(window_id) => assert window_id == want[n],
+                _ => assert false,
+            }
+            assert !input.used
+        }
+        assert typed.is_empty()
+    }
+}
+
 test "clicking the active tab does nothing" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let pane = brex.older.new_pane(8, 20)
