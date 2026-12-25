@@ -147,7 +147,7 @@ pub enum Effect {
     None,
     View,
     Key(ui.engine.HostEvent),
-    Steps(Vec<Effect>),
+    Actions(Vec<brex.rex.ClientAction>),
 }
 
 /// Runs one resolved action, turning a refusal or bad arguments into a line on stderr.
@@ -238,14 +238,13 @@ priv fn server_action(mut rex: brex.rex.Control, session: str, view: brex.rex.Se
     let sent_args: Option<std.json.Value> = if rex.is_block_action(action) { .None } else { args }
     let wanted = rex.action(session, block_id, action, sent_args, "key")?
 
-    let steps: Vec<Effect> = []
+    let pending: Vec<brex.rex.ClientAction> = []
     for client in move wanted {
         if !known_action(rex, client.action) { continue }
-        let effect = perform(mut rex, session, view, client.action, client.args)?
-        steps.push(effect)
+        pending.push(client)
     }
-    if steps.is_empty() { return Effect.None }
-    return Effect.Steps(steps)
+    if pending.is_empty() { return Effect.None }
+    return Effect.Actions(pending)
 }
 
 /// Performs another client's `client.perform` request when we know the action and session.
@@ -827,8 +826,14 @@ test "a server action runs its client actions in order and skips unknown names" 
         defer c.close()
         let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
         let effect = brex.actions.perform(mut c, "s", view, "dev_layout", args_of("bet", "2"))?
-        assert effect is .Steps(_)
+        let .Actions(pending) = effect else { assert false; return }
+        assert pending.len() == 2u64
+        assert pending[0].action == "client.tab.next"
+        assert pending[1].action == "client.tab.previous"
         assert sent_at(server, "client.action", "{\"action\":\"dev_layout\",\"args\":{\"bet\":2},\"origin\":\"key\",\"session_id\":\"s\",\"block_id\":\"b1\"}")
+        for step in pending {
+            assert brex.actions.perform(mut c, "s", view, step.action, step.args)? is .View
+        }
         assert sent_at(server, "session.focus_next_window", "{\"session_id\":\"s\",\"wrap\":true}")
         assert sent_at(server, "session.focus_previous_window", "{\"session_id\":\"s\",\"wrap\":true}")
         assert c.next_id == 4u64
