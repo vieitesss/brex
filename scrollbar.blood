@@ -1,0 +1,580 @@
+/// The scrollbar beside the terminal. It only does the arithmetic and remembers the drag.
+/// The window feeds it pointer positions and scroll offsets, so tests need neither a window nor Rex.
+namespace brex.scrollbar
+
+pub const BAR_W: f32 = 6.0
+pub const ACTIVE_W: f32 = 10.0
+pub const RIGHT_GAP: f32 = 4.0
+pub const HIT_SLACK: f32 = 4.0
+pub const MIN_THUMB_H: f32 = 24.0
+pub const BASE_ALPHA: f32 = 0.28
+pub const ACTIVE_ALPHA: f32 = 0.55
+pub const RADIUS: f32 = 3.0
+
+/// Rows per byte of text loaded from Rex, used to estimate how many rows are still to load.
+/// Only `add` is called for lines that arrive from Rex, never for new output, so lines printed
+/// after opening don't change the estimate of the part still in Rex.
+@derive(Copy)
+pub struct Scale {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+pub fn Scale.new(rows: u64, bytes: u64) -> Scale {
+    Scale { rows, bytes }
+}
+
+/// Rows for `bytes_left` of not-yet-loaded text, rounded to the nearest row.
+pub fn Scale.estimate(s: Scale, bytes_left: u64) -> u64 {
+    if s.rows == 0u64 || s.bytes == 0u64 || bytes_left == 0u64 { return 0u64 }
+    let raw: f64 = s.rows.to_f64() * bytes_left.to_f64() / s.bytes.to_f64()
+    if raw <= 0.0 { 0u64 } else if raw >= 18_446_744_073_709_551_615.0 { 18_446_744_073_709_551_615u64 } else { (raw + 0.5).to_u64() }
+}
+
+/// Adds rows and bytes that came from Rex as older text.
+pub fn Scale.add(mut s: Scale, rows: u64, bytes: u64) {
+    s.rows = sat_add(s.rows, rows)
+    s.bytes = sat_add(s.bytes, bytes)
+}
+
+/// Everything the bar needs to know about one picture of the terminal, in points and rows.
+@derive(Copy)
+pub struct Metrics {
+    pub window_w: f32,
+    pub window_h: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub cell_w: f32,
+    pub cols: u64,       // what the window was sized for, for leaving text selectable
+    pub viewport: u64,   // rows on screen
+    pub loaded: u64,     // scrollback rows already in the pane
+    pub older: u64,      // estimated scrollback rows still in Rex
+    pub offset: u64,     // the pane's current scroll offset
+    pub alt: bool,       // alternate screen
+}
+
+@derive(Copy)
+pub struct Reply {
+    pub consumed: bool,
+    pub move_to: Option<u64>,
+}
+
+@derive(Copy)
+priv struct Drag {
+    grab_dy: f32, // pointer y minus thumb top when grabbed
+    top: f32,     // where the grabbed thumb is drawn; follows the pointer
+    target: u64,  // wanted scroll offset; unchanged when total estimate shifts
+}
+
+@derive(Copy)
+pub struct Scrollbar {
+    hover: bool,
+    drag: Option<Drag>,
+    held: bool, // a press on the bar has not had its release yet
+}
+
+pub fn Scrollbar.new() -> Scrollbar {
+    Scrollbar { hover: false, drag: .None, held: false }
+}
+
+pub fn Scrollbar.dragging(b: Scrollbar) -> bool {
+    b.drag is .Some(_)
+}
+
+/// True from a press on the bar until its release, even after a cancel ended the drag.
+pub fn Scrollbar.captured(b: Scrollbar) -> bool {
+    b.held
+}
+
+pub fn Scrollbar.active(b: Scrollbar) -> bool {
+    b.hover || b.dragging()
+}
+
+pub fn Scrollbar.target(b: Scrollbar) -> Option<u64> {
+    match b.drag {
+        .Some(d) => .Some(d.target),
+        .None => .None,
+    }
+}
+
+/// Top of the thumb as drawn. While grabbed it stays under the pointer, even over rows that
+/// are not loaded yet or outside the window.
+pub fn Scrollbar.thumb_top(b: Scrollbar, g: Metrics) -> f32 {
+    match b.drag {
+        .Some(d) => clamp(d.top, g.track_top(), g.track_top() + g.travel()),
+        .None => g.thumb_top(),
+    }
+}
+
+pub fn Scrollbar.set_hover(mut b: Scrollbar, over: bool) {
+    b.hover = over
+}
+
+pub fn Scrollbar.release(mut b: Scrollbar) {
+    b.drag = .None
+    b.held = false
+}
+
+/// Ends the drag without moving the view, as focus loss or the alternate screen does. The press
+/// stays captured until its release so the pane never sees half of a bar click.
+pub fn Scrollbar.cancel(mut b: Scrollbar) {
+    b.drag = .None
+    b.hover = false
+}
+
+/// Printed output adds rows below the viewport while scrolled back, which shifts the pane's
+/// offset up by as many rows. Shift the drag target by the same amount so the shown text stays
+/// put; at the bottom (offset 0) the view follows new lines instead.
+pub fn Scrollbar.after_output(mut b: Scrollbar, before: u64, after: u64) {
+    if before == 0u64 || after <= before { return }
+    match b.drag {
+        .Some(d) => {
+            let next = Drag { grab_dy: d.grab_dy, top: d.top, target: sat_add(d.target, after - before) }
+            b.drag = .Some(next)
+        }
+        .None => {}
+    }
+}
+
+pub fn Metrics.scrollable(g: Metrics) -> u64 {
+    sat_add(g.loaded, g.older)
+}
+
+pub fn Metrics.visible(g: Metrics) -> bool {
+    !g.alt && g.viewport > 0u64 && g.track_height() > 0.0 && g.scrollable() > 0u64
+}
+
+pub fn Metrics.track_top(g: Metrics) -> f32 {
+    nonneg(g.pad_y)
+}
+
+pub fn Metrics.track_height(g: Metrics) -> f32 {
+    nonneg(g.window_h - 2.0 * nonneg(g.pad_y))
+}
+
+pub fn Metrics.track_bottom(g: Metrics) -> f32 {
+    g.track_top() + g.track_height()
+}
+
+pub fn Metrics.thumb_height(g: Metrics) -> f32 {
+    let track = g.track_height()
+    let scrollable = g.scrollable()
+    if track <= 0.0 || g.viewport == 0u64 || scrollable == 0u64 { return 0.0 }
+    let total: f64 = scrollable.to_f64() + g.viewport.to_f64()
+    let raw: f32 = (g.viewport.to_f64() / total).to_f32() * track
+    if raw < MIN_THUMB_H {
+        if track < MIN_THUMB_H { track } else { MIN_THUMB_H }
+    } else if raw > track {
+        track
+    } else {
+        raw
+    }
+}
+
+pub fn Metrics.travel(g: Metrics) -> f32 {
+    let track = g.track_height()
+    let thumb = g.thumb_height()
+    if track > thumb { track - thumb } else { 0.0 }
+}
+
+pub fn Metrics.thumb_top(g: Metrics) -> f32 {
+    let scrollable = g.scrollable()
+    if scrollable == 0u64 { return g.track_top() }
+    let clamped: u64 = if g.offset > scrollable { scrollable } else { g.offset }
+    let pos: f32 = ((scrollable - clamped).to_f64() / scrollable.to_f64()).to_f32()
+    g.track_top() + pos * g.travel()
+}
+
+/// Left edge of the visible bar (points); the right edge is `window_w - RIGHT_GAP`.
+pub fn Metrics.bar_left(g: Metrics, active: bool) -> f32 {
+    let w: f32 = if active { ACTIVE_W } else { BAR_W }
+    g.window_w - RIGHT_GAP - w
+}
+
+/// Left edge of the strip that takes the pointer for the bar. It can reach into the padding but
+/// stops at the text's right edge, so the last text column stays selectable.
+pub fn Metrics.zone_left(g: Metrics) -> f32 {
+    let text_right: f32 = nonneg(g.pad_x) + nonneg(g.cell_w) * g.cols.to_f32()
+    let bar_left: f32 = g.bar_left(false)
+    let slack_left: f32 = bar_left - HIT_SLACK
+    let clear_of_text: f32 = if text_right > slack_left { text_right } else { slack_left }
+    if bar_left < clear_of_text { bar_left } else { clear_of_text }
+}
+
+pub fn Metrics.over(g: Metrics, x: f32, y: f32) -> bool {
+    if !g.visible() { return false }
+    x >= g.zone_left() && x <= g.window_w
+        && y >= g.track_top() && y <= g.track_bottom()
+}
+
+pub fn Metrics.over_thumb(g: Metrics, y: f32) -> bool {
+    if !g.visible() { return false }
+    let top = g.thumb_top()
+    y >= top && y <= top + g.thumb_height()
+}
+
+pub fn Metrics.bar_width(active: bool) -> f32 {
+    if active { ACTIVE_W } else { BAR_W }
+}
+
+pub fn Metrics.alpha(active: bool) -> f32 {
+    if active { ACTIVE_ALPHA } else { BASE_ALPHA }
+}
+
+pub fn Scrollbar.press(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
+    if !g.over(x, y) {
+        b.held = false
+        b.drag = .None
+        return Reply { consumed: false, move_to: .None }
+    }
+    b.held = true
+    b.hover = true
+    let thumb_top = g.thumb_top()
+    let thumb_h = g.thumb_height()
+    if g.over_thumb(y) {
+        // Grabbing the thumb leaves the view where it is.
+        let target: u64 = std.num.min(g.offset, g.scrollable())
+        b.drag = .Some(Drag { grab_dy: y - thumb_top, top: thumb_top, target })
+        return Reply { consumed: true, move_to: .None }
+    }
+
+    // Pressing the track puts the thumb's middle under the pointer.
+    let grab_dy: f32 = thumb_h / 2.0
+    let bottom: f32 = g.track_top() + g.travel()
+    let top: f32 = clamp(y - grab_dy, g.track_top(), bottom)
+    let target: u64 = offset_at(g, top)
+    b.drag = .Some(Drag { grab_dy, top, target })
+    Reply { consumed: true, move_to: .Some(target) }
+}
+
+pub fn Scrollbar.moved(mut b: Scrollbar, g: Metrics, x: f32, y: f32) -> Reply {
+    let d = match b.drag {
+        .Some(d) => d,
+        .None => return Reply { consumed: false, move_to: .None },
+    }
+    let bottom: f32 = g.track_top() + g.travel()
+    let top: f32 = clamp(y - d.grab_dy, g.track_top(), bottom)
+    let target: u64 = offset_at(g, top)
+    b.drag = .Some(Drag { grab_dy: d.grab_dy, top, target })
+    Reply { consumed: true, move_to: .Some(target) }
+}
+
+/// Rows that must still be loaded for `target` to be reachable, bounded by the estimate.
+pub fn needed_rows(target: u64, loaded: u64, older: u64) -> u64 {
+    if target <= loaded { return 0u64 }
+    std.num.min(target - loaded, older)
+}
+
+/// How many bytes to ask Rex for to load `rows` more, at least as much as already loaded and
+/// never more than `most`.
+pub fn request_bytes(scale: Scale, rows: u64, base: u64, most: u64) -> u64 {
+    let floor: u64 = std.num.min(most, base)
+    if rows == 0u64 || scale.rows == 0u64 || scale.bytes == 0u64 { return floor }
+    let raw: f64 = rows.to_f64() * scale.bytes.to_f64() / scale.rows.to_f64()
+    let need: u64 = if raw >= most.to_f64() {
+        most
+    } else if raw <= 0.0 {
+        0u64
+    } else {
+        std.num.min(most, std.f64.ceil(raw).to_u64())
+    }
+    if need > floor { need } else { floor }
+}
+
+/// Draws the bar over the open view. The caller has already hidden Blood's own bar.
+pub fn draw<Msg>(b: Scrollbar, g: Metrics, fg: ui.Color, mut v: ui.View<Msg>) {
+    if !g.visible() { return }
+    let active: bool = b.active()
+    let fill: ui.Color = ui.Color { r: fg.r, g: fg.g, b: fg.b, a: fg.a * Metrics.alpha(active) }
+    let w: f32 = Metrics.bar_width(active)
+    let h: f32 = g.thumb_height()
+    let at = ui.Rect.new(-RIGHT_GAP, b.thumb_top(g), w, h)
+    v.col("brex_scrollbar", ui.Box.fill()) { mut v =>
+        v.decorative()
+        let _ = v.paint_rect(ui.PaintRect {
+            at,
+            fill,
+            radius: RADIUS,
+            pin_x: ui.Pin.End,
+            pin_y: ui.Pin.Start,
+        })
+    }
+}
+
+priv fn offset_at(g: Metrics, thumb_top: f32) -> u64 {
+    let scrollable = g.scrollable()
+    let travel = g.travel()
+    if scrollable == 0u64 || travel <= 0.0 { return 0u64 }
+    let frac: f32 = clamp((thumb_top - g.track_top()) / travel, 0.0, 1.0)
+    let toward_live: f64 = (1.0 - frac).to_f64()
+    let raw: f64 = toward_live * scrollable.to_f64()
+    let rounded: u64 = (raw + 0.5).to_u64()
+    std.num.min(scrollable, rounded)
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > 18_446_744_073_709_551_615u64 - b { 18_446_744_073_709_551_615u64 } else { a + b }
+}
+
+priv fn nonneg(v: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { v } else { 0.0 }
+}
+
+priv fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d < 0.5
+}
+
+priv fn sample() -> Metrics {
+    Metrics {
+        window_w: 800.0,
+        window_h: 600.0,
+        pad_x: 10.0,
+        pad_y: 8.0,
+        cell_w: 8.4,
+        cols: 92,
+        viewport: 24,
+        loaded: 76,
+        older: 0,
+        offset: 0,
+        alt: false,
+    }
+}
+
+test "the bar is at the right edge, 6 pt wide, at least 24 pt tall, and stronger when active" {
+    let g = sample()
+    assert near(g.track_top(), 8.0)
+    assert near(g.track_height(), 584.0)
+    assert near(g.bar_left(false), 800.0 - 4.0 - 6.0)
+    assert near(g.bar_left(true), 800.0 - 4.0 - 10.0)
+    assert g.bar_left(true) < g.bar_left(false)
+    assert Metrics.alpha(true) > Metrics.alpha(false)
+
+    // One row above the screen among 24 on screen: 24/25 of the track, but never under 24 pt.
+    let tiny = Metrics { viewport: 24, loaded: 2_000, older: 0, ..g }
+    assert near(tiny.thumb_height(), MIN_THUMB_H)
+    // Window height drives the track even when the terminal's viewport belongs to another size.
+    let other = Metrics { viewport: 50, loaded: 100, older: 0, ..g }
+    assert near(other.track_height(), 584.0)
+    assert other.thumb_height() > MIN_THUMB_H && other.thumb_height() <= other.track_height()
+}
+
+test "visible whenever rows are above the screen, loaded or only estimated, never on alternate" {
+    let base = sample()
+    assert base.visible()
+    let unloaded = Metrics { loaded: 0, older: 40, offset: 0, ..base }
+    assert unloaded.visible()
+    let loaded = Metrics { loaded: 40, older: 0, offset: 0, ..base }
+    assert loaded.visible()
+    let none = Metrics { loaded: 0, older: 0, ..base }
+    assert !none.visible()
+    let alt = Metrics { alt: true, loaded: 40, older: 40, ..base }
+    assert !alt.visible() && !alt.over(796.0, 20.0)
+}
+
+test "size and position count loaded plus estimated rows, and are exact once all loaded" {
+    let base = sample()
+    let with_estimate = Metrics { loaded: 100, older: 900, offset: 0, ..base }
+    let exact = Metrics { loaded: 1000, older: 0, offset: 0, ..base }
+    assert near(with_estimate.thumb_height(), exact.thumb_height())
+    assert near(with_estimate.thumb_top(), exact.thumb_top())
+
+    let backwards = Metrics { loaded: 100, older: 900, offset: 500, ..base }
+    let exact_back = Metrics { loaded: 1000, older: 0, offset: 500, ..base }
+    assert near(backwards.thumb_top(), exact_back.thumb_top())
+
+    let small = Metrics { loaded: 100, older: 0, offset: 0, ..base }
+    let big = Metrics { loaded: 100, older: 900, offset: 0, ..base }
+    assert big.thumb_height() < small.thumb_height()
+    assert big.thumb_top() > small.thumb_top()
+}
+
+test "the scale learns only from Rex text, and added rows refine the estimate" {
+    let s = Scale.new(10, 100)
+    assert s.estimate(1000) == 100
+    assert s.estimate(0) == 0
+    s.add(10, 100)
+    assert s.rows == 20 && s.bytes == 200 && s.estimate(1000) == 100
+    // Different line lengths change rows per byte, so the estimate changes only as Rex text arrives.
+    s.add(10, 0)
+    assert s.estimate(1000) == 150
+}
+
+test "pressing the thumb grabs without moving the view; pressing the track centers the thumb" {
+    let g = Metrics { offset: 300, loaded: 500, ..sample() }
+    let b = Scrollbar.new()
+    let top = g.thumb_top()
+    let on_thumb = b.press(g, 796.0, top + 4.0)
+    assert on_thumb.consumed && on_thumb.move_to is .None && b.dragging()
+    assert b.target() == .Some(300)
+    assert b.active()
+
+    let track_press_y: f32 = g.track_top() + 20.0
+    let b2 = Scrollbar.new()
+    let r = b2.press(g, 796.0, track_press_y)
+    assert r.consumed && b2.dragging()
+    assert near(b2.thumb_top(g) + g.thumb_height() / 2.0, track_press_y)
+    match r.move_to {
+        .Some(offset) => {
+            let after = Metrics { offset, ..g }
+            let center = after.thumb_top() + after.thumb_height() / 2.0
+            assert near(center, track_press_y)
+        }
+        .None => assert false
+    }
+}
+
+test "dragging follows the pointer outside the window; ends show live or the first line" {
+    let g = sample()
+    let b = Scrollbar.new()
+    let top = g.thumb_top()
+    let _ = b.press(g, 796.0, top + 2.0)
+    assert b.dragging()
+
+    let above = b.moved(g, 796.0, -100.0)
+    assert above.consumed && above.move_to == .Some(g.scrollable())
+    assert near(b.thumb_top(g), g.track_top())
+    assert near(Metrics { offset: g.scrollable(), ..g }.thumb_top(), g.track_top())
+
+    let below = b.moved(g, 796.0, g.window_h + 100.0)
+    assert below.consumed && below.move_to == .Some(0u64)
+    let bottom = Metrics { offset: 0, ..g }
+    assert near(b.thumb_top(g) + bottom.thumb_height(), bottom.track_top() + bottom.track_height())
+    assert near(bottom.thumb_top() + bottom.thumb_height(), bottom.track_top() + bottom.track_height())
+}
+
+test "while grabbed the thumb stays under the pointer over unloaded rows" {
+    let g = Metrics { loaded: 100, older: 900, offset: 100, viewport: 24, ..sample() }
+    let b = Scrollbar.new()
+    let _ = b.press(g, 796.0, g.thumb_top() + 2.0)
+    let _ = b.moved(g, 796.0, -50.0)
+    assert near(b.thumb_top(g), g.track_top())
+
+    // Loading changes the estimate, but the grabbed thumb stays with the pointer.
+    let loaded_more = Metrics { loaded: 200, older: 500, offset: 100, ..g }
+    assert near(b.thumb_top(loaded_more), loaded_more.track_top())
+    let middle_y: f32 = g.track_top() + g.travel() / 2.0
+    let _ = b.moved(g, 796.0, middle_y + 2.0)
+    let corrected = Metrics { older: 500, loaded: 200, viewport: 24, ..g }
+    assert near(b.thumb_top(corrected), middle_y)
+}
+
+test "a different estimate while grabbed does not move the drag target" {
+    let g = sample()
+    let b = Scrollbar.new()
+    let track_y = g.track_top() + 150.0
+    let _ = b.press(g, 796.0, track_y)
+    let want = b.target() ?? 0u64
+    assert want > 0u64
+
+    let corrected = Metrics { older: 500, loaded: 100, ..g }
+    assert b.target() == .Some(want)
+    // The view still goes to the same offset; thumb follows when the pointer moves.
+    let moved = b.moved(corrected, 796.0, track_y)
+    assert moved.move_to is .Some(_)
+}
+
+test "loading asks for enough bytes for the point, at least older_bytes and at most MOST" {
+    assert needed_rows(100, 40, 200) == 60
+    assert needed_rows(40, 40, 200) == 0
+    assert needed_rows(300, 40, 100) == 100
+
+    let scale = Scale.new(100, 10_000) // 100 bytes per row
+    let most: u64 = 4_000_000
+    assert request_bytes(scale, 10, 5_000, most) == 5_000 // at least older_bytes
+    assert request_bytes(scale, 100, 1_000, most) == 10_000 // enough for the point
+    assert request_bytes(scale, 100_000, 1_000, most) == most // capped
+    assert request_bytes(Scale.new(0, 0), 100, 3_000, most) == 3_000
+}
+
+test "moving the pointer back down stops further loading" {
+    let g = sample()
+    let b = Scrollbar.new()
+    let _ = b.press(g, 796.0, g.track_top() + 100.0)
+    let far = b.target() ?? 0u64
+    assert needed_rows(far, 40, 100) > 0u64
+    let middle = g.track_top() + g.travel()
+    let r = b.moved(g, 796.0, middle)
+    match r.move_to {
+        .Some(near_live) => assert needed_rows(near_live, 40, 100) == 0u64
+        .None => assert false
+    }
+}
+
+test "output while grabbed keeps the shown text, unless at the live bottom" {
+    let g = Metrics { offset: 300, loaded: 300, ..sample() }
+    let b = Scrollbar.new()
+    let thumb_y = g.thumb_top() + 2.0
+    let _ = b.press(g, 796.0, thumb_y)
+    assert b.target() == .Some(300)
+    b.after_output(300, 305)
+    assert b.target() == .Some(305)
+
+    let bottom = Scrollbar.new()
+    let gb = Metrics { offset: 0, ..sample() }
+    let _ = bottom.press(gb, 796.0, gb.track_bottom() - 2.0)
+    // Pressing the track near the bottom at 0 stays at live bottom and follows new lines.
+    if bottom.dragging() {
+        assert bottom.target() == .Some(0u64)
+        bottom.after_output(0, 5)
+        assert bottom.target() == .Some(0u64)
+    }
+}
+
+test "release, focus loss, and alternate screen end the drag without moving the view" {
+    let g = sample()
+    let b = Scrollbar.new()
+    let _ = b.press(g, 796.0, g.thumb_top() + 2.0)
+    assert b.dragging()
+    b.release()
+    assert !b.dragging() && b.target() is .None
+
+    let b2 = Scrollbar.new()
+    let _ = b2.press(g, 796.0, g.thumb_top() + 2.0)
+    b2.cancel()
+    assert !b2.dragging() && b2.target() is .None && !b2.active()
+}
+
+test "a press stays captured until release, even after a cancel" {
+    let g = sample()
+    let b = Scrollbar.new()
+    let _ = b.press(g, 796.0, g.thumb_top() + 2.0)
+    assert b.captured()
+    b.cancel()
+    assert b.captured() && !b.dragging() && !b.active()
+    b.release()
+    assert !b.captured()
+
+    let b2 = Scrollbar.new()
+    let _ = b2.press(g, 796.0, g.thumb_top() + 2.0)
+    assert !b2.press(g, 10.0, 10.0).consumed
+    assert !b2.captured() && !b2.dragging()
+}
+
+test "the hit strip is wider than the bar but leaves the last text column selectable" {
+    let g = sample()
+    let text_right: f32 = g.pad_x + g.cell_w * g.cols.to_f32()
+    assert g.zone_left() >= text_right
+    assert g.zone_left() <= g.bar_left(false)
+    assert g.zone_left() <= g.bar_left(true) || g.bar_left(true) < text_right
+    assert g.over(799.0, 20.0)
+    assert !g.over(text_right - 0.5, 20.0)
+
+    // With more padding the strip stays in the padding, clear of the last column.
+    let wide = Metrics { window_w: 900.0, pad_x: 30.0, ..g }
+    let wide_right: f32 = wide.pad_x + wide.cell_w * wide.cols.to_f32()
+    assert wide.zone_left() >= wide_right
+    assert wide.over(wide.window_w - 1.0, 20.0)
+    assert !wide.over(wide_right - 0.5, 20.0)
+
+    // With narrow padding it may reach into the last column only where the bar itself does.
+    let narrow = Metrics { pad_x: 2.0, cols: 94, ..g }
+    let narrow_right: f32 = narrow.pad_x + narrow.cell_w * narrow.cols.to_f32()
+    assert narrow.zone_left() == narrow.bar_left(false)
+    assert narrow_right > narrow.bar_left(false) // the bar itself overlaps the last column here
+    assert narrow.zone_left() >= narrow_right - narrow.cell_w // the rest of the last column stays selectable
+}
