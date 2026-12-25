@@ -214,6 +214,24 @@ priv enum Attempt {
     Failed(brex.rex.Error),
 }
 
+priv enum Opener {
+    Rex { path: str, session: str },
+    Detached,
+    Gone,
+}
+
+priv fn Opener.open(o: Opener, block: str, mut rex: brex.rex.Control, mut win: ui.Window) -> Attempt
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    match o {
+        .Rex { path, session } => return attempt_open(path, session, mut win, mut rex, block),
+        .Detached => match brex.rex.optional_test_terminal(block) {
+            .Some(next) => return Attempt.Opened(move next),
+            .None => return Attempt.Gone,
+        },
+        .Gone => return Attempt.Gone,
+    }
+}
+
 /// Whether the view still focuses the terminal `block`.
 priv fn focuses_terminal(view: brex.rex.SessionView, block: str) -> bool {
     match brex.layout.focus(view) {
@@ -296,8 +314,8 @@ priv fn sync_events(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
 /// the current terminal for other blocks. Clears watches, closes the old stream, and watches the
 /// new one at each swap. Resets input use when it swaps. Returns false when the window should close.
 priv fn follow_view(mut live: Live, mut rex: brex.rex.Control, mut input: Input,
-    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> bool
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random }
+    mut opener: Opener) -> bool
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
     loop {
         match follow(live.state.view, live.terminal.block) {
@@ -307,7 +325,7 @@ priv fn follow_view(mut live: Live, mut rex: brex.rex.Control, mut input: Input,
                 return true
             }
             .Swap(block) => {
-                match move open(block, mut rex, mut live.win) {
+                match opener.open(block, mut rex, mut live.win) {
                     .Opened(new_terminal) => {
                         live.watches.clear()
                         let old = std.mem.replace(mut live.terminal, move new_terminal)
@@ -327,18 +345,15 @@ priv fn follow_view(mut live: Live, mut rex: brex.rex.Control, mut input: Input,
     }
 }
 
-/// Follows the view with the real Rex opener.
-priv fn follow_current(mut live: Live, mut rex: brex.rex.Control, mut input: Input) -> bool
+/// Follows the view with the opener this window was given.
+priv fn follow_current(mut live: Live, mut rex: brex.rex.Control, mut input: Input, mut opener: Opener) -> bool
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
-    let path = live.state.path.clone()
-    let session = live.state.session.clone()
-    return follow_view(mut live, mut rex, mut input,
-        { block, mut open_rex, mut open_win => attempt_open(path, session, mut open_win, mut open_rex, block) })?
+    follow_view(mut live, mut rex, mut input, mut opener)?
 }
 
 /// Pulls control events, rereads the view once when they are newer, and follows it.
-priv fn follow_control(mut live: Live, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll, mut input: Input) -> bool
+priv fn follow_control(mut live: Live, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll, mut input: Input, mut opener: Opener) -> bool
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
     rex.pull(mut poll)?
@@ -346,7 +361,7 @@ priv fn follow_control(mut live: Live, mut rex: brex.rex.Control, mut poll: brex
         .Some(seen) => seen,
         .None => return false,
     }
-    follow_current(mut live, mut rex, mut input)?
+    follow_current(mut live, mut rex, mut input, mut opener)?
 }
 
 priv enum Step {
@@ -537,13 +552,11 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
     live.win.set_visible(true)
     let drawn_at: u64 = 0
     let typed = std.bytes.Bytes.new()
+    let opener = Opener.Rex { path: path.clone(), session: session.clone() }
     loop {
         // 1. Follow the session's view before doing anything with the terminal.
-        if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
-        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(),
-            { block, mut open_rex, mut open_win =>
-                attempt_open(path, session, mut open_win, mut open_rex, block)
-            })? { return }
+        if !follow_control(mut live, mut rex, mut poll, mut input, mut opener)? { return }
+        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(), mut opener)? { return }
 
         // 2. What the program printed. Stop to draw now and then, even if it never stops printing.
         let output = read_output(mut live.win, mut rex, mut live.terminal, mut live.state, mut live.watches, input.window)?
@@ -556,11 +569,8 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
             }
         }
         if output.ended || brex.rex.Control.pending(rex) {
-            if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
-            if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(),
-                { block, mut open_rex, mut open_win =>
-                    attempt_open(path, session, mut open_win, mut open_rex, block)
-                })? { return }
+            if !follow_control(mut live, mut rex, mut poll, mut input, mut opener)? { return }
+            if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(), mut opener)? { return }
         }
 
         // 3. Draw it.
@@ -578,21 +588,15 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         if !typed.is_empty() { wait = 0u64 }
         if !live.terminal.ended && live.terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
         input.poll(live.win, wait)
-        let driven = drive_events(mut live, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(),
-            { block, mut open_rex, mut open_win =>
-                attempt_open(path, session, mut open_win, mut open_rex, block)
-            })?
+        let driven = drive_events(mut live, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(), mut opener)?
         match driven {
             .Closed => return,
             .Done => {}
         }
 
         // 5. Follow any view change that arrived with the input before keys reach the terminal.
-        if !follow_control(mut live, mut rex, mut poll, mut input)? { return }
-        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(),
-            { block, mut open_rex, mut open_win =>
-                attempt_open(path, session, mut open_win, mut open_rex, block)
-            })? { return }
+        if !follow_control(mut live, mut rex, mut poll, mut input, mut opener)? { return }
+        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, std.sys.Clock.now(), mut opener)? { return }
         if live.terminal.ended { continue }
 
         // 6. Make the terminal fit the window, before the keys reach it.
@@ -602,7 +606,7 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
             .Refresh(seen) => {
                 let before = live.terminal.block.clone()
                 live.state.view = seen
-                if !follow_current(mut live, mut rex, mut input)? { return }
+                if !follow_current(mut live, mut rex, mut input, mut opener)? { return }
                 if live.terminal.block == before {
                     let g = bar_metrics(live.terminal, input.window)
                     bar_cancel(mut live.terminal, g)
@@ -1089,9 +1093,9 @@ priv fn apply_effect(
     mut typed: std.bytes.Bytes,
     move effect: brex.actions.Effect,
     now: u64,
-    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    mut opener: Opener,
 ) -> bool
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
     return match effect {
         .None => true,
@@ -1104,14 +1108,14 @@ priv fn apply_effect(
             .None => false,
             .Some(seen) => {
                 live.state.view = seen
-                follow_view(mut live, mut rex, mut input, open)?
+                follow_view(mut live, mut rex, mut input, mut opener)?
             }
         }
         .Actions(pending) => {
             for step in move pending {
-                let effect = brex.actions.perform(mut rex, live.state.session, live.state.view,
+                let next = brex.actions.perform(mut rex, live.state.session, live.state.view,
                     shortcuts, step.action, step.args)?
-                if !apply_effect(mut live, mut input, shortcuts, mut rex, mut typed, move effect, now, open)? {
+                if !apply_effect(mut live, mut input, shortcuts, mut rex, mut typed, move next, now, mut opener)? {
                     break false
                 }
             } else {
@@ -1129,16 +1133,16 @@ priv fn drain_performs(
     mut rex: brex.rex.Control,
     mut typed: std.bytes.Bytes,
     now: u64,
-    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    mut opener: Opener,
 ) -> bool
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
     loop {
         let pending = rex.take_performs()
         if pending.is_empty() { return true }
         for request in pending {
             let effect = brex.actions.serve_perform(mut rex, live.state.session, live.state.view, shortcuts, request)?
-            if !apply_effect(mut live, mut input, shortcuts, mut rex, mut typed, effect, now, open)? {
+            if !apply_effect(mut live, mut input, shortcuts, mut rex, mut typed, effect, now, mut opener)? {
                 return false
             }
         }
@@ -1153,13 +1157,13 @@ priv fn service_rex(
     mut rex: brex.rex.Control,
     mut typed: std.bytes.Bytes,
     now: u64,
-    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    mut opener: Opener,
 ) -> bool
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
     let released = refresh_shortcuts(mut shortcuts, mut rex)?
     feed_released(mut input, live.win, mut live.terminal, released, mut typed, now)
-    drain_performs(mut live, mut input, shortcuts, mut rex, mut typed, now, open)?
+    drain_performs(mut live, mut input, shortcuts, mut rex, mut typed, now, mut opener)?
 }
 
 /// Runs the buffered host events, performing shortcuts and following the view between them.
@@ -1173,12 +1177,12 @@ fn drive_events(
     mut rex: brex.rex.Control,
     mut typed: std.bytes.Bytes,
     now: u64,
-    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    mut opener: Opener,
 ) -> Driven
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
     loop {
-        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, now, open)? {
+        if !service_rex(mut live, mut input, mut shortcuts, mut rex, mut typed, now, mut opener)? {
             return Driven.Closed
         }
 
@@ -1191,7 +1195,7 @@ fn drive_events(
                     .Close => return Driven.Closed,
                     .Refresh(seen) => {
                         live.state.view = seen
-                        if !follow_view(mut live, mut rex, mut input, open)? {
+                        if !follow_view(mut live, mut rex, mut input, mut opener)? {
                             return Driven.Closed
                         }
                     }
@@ -1199,7 +1203,7 @@ fn drive_events(
 
                 let effect = brex.actions.perform_bound(mut rex, live.state.session,
                     live.state.view, shortcuts, action, args, key, prefix)?
-                if !apply_effect(mut live, mut input, shortcuts, mut rex, mut typed, effect, now, open)? {
+                if !apply_effect(mut live, mut input, shortcuts, mut rex, mut typed, effect, now, mut opener)? {
                     return Driven.Closed
                 }
             }
@@ -2167,8 +2171,12 @@ priv fn optional_test_terminal(block: str) -> Option<brex.window.Terminal> needs
     })
 }
 
+priv fn test_opener(_block: str) -> brex.window.Opener {
+    return brex.window.Opener.Detached
+}
+
 test "keys before a shortcut reach the old block, keys after reach the new one" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
             keys: ["ctrl+space", "c"],
             action: "client.tab.next",
@@ -2224,12 +2232,7 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
         defer live.win.close()
         defer live.terminal.close()
         let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { block, mut _open_rex, mut _open_win =>
-                match optional_test_terminal(block) {
-                    .Some(next) => return brex.window.Attempt.Opened(move next),
-                    .None => return brex.window.Attempt.Gone,
-                }
-            })?
+            mut test_opener("b2"))?
         assert driven is .Done
         assert live.terminal.block == "b2"
 
@@ -2247,7 +2250,7 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
 }
 
 test "a shortcut alone does not take the terminal over" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
             keys: ["ctrl+shift+t"],
             action: "pane.zoom",
@@ -2292,7 +2295,7 @@ test "a shortcut alone does not take the terminal over" {
         defer live.win.close()
         defer live.terminal.close()
         let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
+            mut brex.window.Opener.Gone)?
         assert driven is .Done
         assert !input.used
         assert c.next_id == 3u64
@@ -2300,7 +2303,7 @@ test "a shortcut alone does not take the terminal over" {
 }
 
 test "client actions from a server action run against the view each one leaves" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let input = brex.window.Input.new((300.0, 160.0))
         let letter: u8 = 't'
         let event = ui.engine.HostEvent {
@@ -2348,12 +2351,7 @@ test "client actions from a server action run against the view each one leaves" 
         defer live.win.close()
         defer live.terminal.close()
         let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { block, mut _open_rex, mut _open_win =>
-                match optional_test_terminal(block) {
-                    .Some(next) => return brex.window.Attempt.Opened(move next),
-                    .None => return brex.window.Attempt.Gone,
-                }
-            })?
+            mut test_opener("b2"))?
         assert driven is .Done
         assert live.terminal.block == "b2"
         expect_sent(server, "client.action", "{\"action\":\"dev_layout\",\"args\":{\"bet\":2},\"origin\":\"key\",\"session_id\":\"s\",\"block_id\":\"b1\"}")
@@ -2366,7 +2364,7 @@ test "client actions from a server action run against the view each one leaves" 
 }
 
 test "a refused write before a shortcut rereads the view and carries on" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
             keys: ["ctrl+shift+t"],
             action: "pane.zoom",
@@ -2416,12 +2414,7 @@ test "a refused write before a shortcut rereads the view and carries on" {
         defer live.win.close()
         defer live.terminal.close()
         let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { block, mut _open_rex, mut _open_win =>
-                match optional_test_terminal(block) {
-                    .Some(next) => return brex.window.Attempt.Opened(move next),
-                    .None => return brex.window.Attempt.Gone,
-                }
-            })?
+            mut test_opener("b2"))?
         assert driven is .Done
         assert live.terminal.block == "b2"
         assert typed.is_empty()
@@ -2434,7 +2427,7 @@ test "a refused write before a shortcut rereads the view and carries on" {
 }
 
 test "a session lost while flushing keys closes the window without an error" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
             keys: ["ctrl+shift+t"],
             action: "pane.zoom",
@@ -2479,7 +2472,7 @@ test "a session lost while flushing keys closes the window without an error" {
         defer live.win.close()
         defer live.terminal.close()
         let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
+            mut brex.window.Opener.Gone)?
         assert driven is .Closed
         expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
         assert c.next_id == 2u64
@@ -2487,7 +2480,7 @@ test "a session lost while flushing keys closes the window without an error" {
 }
 
 test "a swap moves the window watches to the new stream" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let win = ui.Window.open(300.0, 160.0, "watches", .Dark, .Headless { scale: .Scale1x })
         assert win.is_open()
 
@@ -2546,12 +2539,7 @@ test "a swap moves the window watches to the new stream" {
         defer live.terminal.close()
         defer live.watches.clear()
         let driven = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { block, mut _open_rex, mut _open_win =>
-                match optional_test_terminal(block) {
-                    .Some(next) => return brex.window.Attempt.Opened(move next),
-                    .None => return brex.window.Attempt.Gone,
-                }
-            })?
+            mut test_opener("b2"))?
         assert driven is .Done
         assert live.terminal.block == "b2"
         assert live.watches.wakes.len() == 2u64
@@ -2641,7 +2629,7 @@ test "blur resets shortcut repeat state" {
 }
 
 test "a changed keymap hash reloads and sends held sequence keys to the terminal" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
             keys: ["ctrl+space", "c"],
             action: "client.tab.next",
@@ -2689,23 +2677,13 @@ test "a changed keymap hash reloads and sends held sequence keys to the terminal
         defer live.terminal.close()
 
         let first = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { block, mut _open_rex, mut _open_win =>
-                match optional_test_terminal(block) {
-                    .Some(next) => return brex.window.Attempt.Opened(move next),
-                    .None => return brex.window.Attempt.Gone,
-                }
-            })?
+            mut test_opener("b2"))?
         assert first is .Done
         assert typed.is_empty()
 
         let _ = brex.rex.Control.view(mut c, "s")?
         let second = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { block, mut _open_rex, mut _open_win =>
-                match optional_test_terminal(block) {
-                    .Some(next) => return brex.window.Attempt.Opened(move next),
-                    .None => return brex.window.Attempt.Gone,
-                }
-            })?
+            mut test_opener("b2"))?
         assert second is .Done
         let .Some(view_sent) = next_sent(server) else { assert false; return }
         assert view_sent.method == "session.view"
@@ -2717,7 +2695,7 @@ test "a changed keymap hash reloads and sends held sequence keys to the terminal
 }
 
 test "an unchanged keymap hash keeps shortcuts and their held keys" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
             keys: ["ctrl+space", "c"],
             action: "client.tab.next",
@@ -2764,22 +2742,12 @@ test "an unchanged keymap hash keeps shortcuts and their held keys" {
         defer live.terminal.close()
 
         let first = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { block, mut _open_rex, mut _open_win =>
-                match optional_test_terminal(block) {
-                    .Some(next) => return brex.window.Attempt.Opened(move next),
-                    .None => return brex.window.Attempt.Gone,
-                }
-            })?
+            mut test_opener("b2"))?
         assert first is .Done
 
         let _ = brex.rex.Control.view(mut c, "s")?
         let second = brex.window.drive_events(mut live, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64,
-            { block, mut _open_rex, mut _open_win =>
-                match optional_test_terminal(block) {
-                    .Some(next) => return brex.window.Attempt.Opened(move next),
-                    .None => return brex.window.Attempt.Gone,
-                }
-            })?
+            mut test_opener("b2"))?
         assert second is .Done
         assert typed.is_empty()
         assert c.next_id == 2u64
