@@ -2358,3 +2358,85 @@ test "a swap moves the window watches to the new stream" {
         assert watches.wakes.len() == 2u64
     }
 }
+
+test "blur abandons a half-typed shortcut sequence and drops its keys" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
+            keys: ["ctrl+space", "c"],
+            action: "client.tab.next",
+        }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let prefix = ui.engine.HostEvent {
+            kind: ui.engine.EV_KEY,
+            mods: raw_ctrl(),
+            a: ui.engine.HOST_KEY_SPACE,
+            b: 0,
+            t_ns: 0u64,
+        }
+        let blur = ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let events: [ui.engine.HostEvent; 3] = [prefix, blur, text_host('c')]
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 3u64)
+        for n in 0u64..3u64 { room[n] = events[n] }
+        input.pending = 3u64
+
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let taken = brex.window.Input.take(mut input, mut win, mut scene, mut t, mut typed, 0u64)
+        assert taken is .Done
+        let typed_text = typed.to_str() catch { std.Malformed { .. } => { assert false; return } }
+        assert typed_text == "c"
+    }
+}
+
+test "blur resets shortcut repeat state" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
+            keys: ["ctrl+shift+t"],
+            action: "client.tab.next",
+        }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.with_shortcuts((300.0, 160.0), move shortcuts)
+        let letter: u8 = 't'
+        let shortcut = ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT,
+            mods: raw_ctrl() | HOST_SHIFT,
+            a: 0,
+            b: letter.to_i32(),
+            t_ns: 0u64,
+        }
+        let blur = ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let repeat = ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT,
+            mods: raw_ctrl() | HOST_SHIFT | ui.engine.MOD_REPEAT,
+            a: 0,
+            b: letter.to_i32(),
+            t_ns: 0u64,
+        }
+        let events: [ui.engine.HostEvent; 3] = [shortcut, blur, repeat]
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 3u64)
+        for n in 0u64..3u64 { room[n] = events[n] }
+        input.pending = 3u64
+
+        let pane = brex.older.new_pane(24, 80)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let first = brex.window.Input.take(mut input, mut win, mut scene, mut t, mut typed, 0u64)
+        assert first is .Action { .. }
+        let second = brex.window.Input.take(mut input, mut win, mut scene, mut t, mut typed, 0u64)
+        assert second is .Done
+    }
+}
