@@ -203,6 +203,7 @@ priv enum Attempt {
     Opened(Terminal),
     Retry(brex.rex.SessionView),
     Gone,
+    Failed(brex.rex.Error),
 }
 
 /// Whether the view still focuses the terminal `block`.
@@ -213,31 +214,51 @@ priv fn focuses_terminal(view: brex.rex.SessionView, block: str) -> bool {
     }
 }
 
+priv enum Refusal {
+    SessionLost,
+    Reread,
+    Other(brex.rex.Error),
+}
+
+/// Classifies a refused Rex request: a lost session closes, a vanished or conflicting block
+/// rereads the view, and anything else fails the window.
+priv fn classify_refusal(code: str, message: str) -> Refusal {
+    if code == "session_not_found" { return Refusal.SessionLost }
+    if code == "not_found" || code == "conflict" { return Refusal.Reread }
+    return Refusal.Other(brex.rex.Error.Refused { code: code.clone(), message: message.clone() })
+}
+
 /// Opens a block, rereading the view if it vanished while opening.
 priv fn attempt_open(path: str, session: str, mut win: ui.Window, mut rex: brex.rex.Control, block: str) -> Attempt
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
-    fails { brex.rex.Error } {
-    try {
-        match Terminal.open(path, mut win, mut rex, session, block)? {
-            .Some(terminal) => return Attempt.Opened(move terminal),
-            .None => {}
-        }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    let opened: Option<Terminal> = try {
+        Terminal.open(path, mut win, mut rex, session, block)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
-            if code == "session_not_found" { return Attempt.Gone }
-            if code != "not_found" && code != "conflict" {
-                fail brex.rex.Error.Refused { code, message }
+            match classify_refusal(code, message) {
+                .SessionLost => return Attempt.Gone,
+                .Reread => .None,
+                .Other(err) => return Attempt.Failed(err),
             }
         }
-        e => fail e,
+        e => return Attempt.Failed(e),
+    }
+    match opened {
+        .Some(terminal) => return Attempt.Opened(move terminal),
+        .None => {}
     }
 
-    match read_view(mut rex, session)? {
+    let seen: Option<brex.rex.SessionView> = try {
+        read_view(mut rex, session)?
+    } catch {
+        e => return Attempt.Failed(e),
+    }
+    match seen {
         .None => Attempt.Gone,
-        .Some(seen) => {
-            match follow(seen, block) {
-                .Keep if focuses_terminal(seen, block) => Attempt.Gone,
-                .Close | .Keep | .Swap(_) => Attempt.Retry(seen),
+        .Some(view) => {
+            match follow(view, block) {
+                .Keep if focuses_terminal(view, block) => Attempt.Gone,
+                .Close | .Keep | .Swap(_) => Attempt.Retry(view),
             }
         }
     }
@@ -264,11 +285,12 @@ priv fn sync_events(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
 }
 
 /// Follows the view: closes with no blocks, swaps when another terminal takes focus, and keeps
-/// the current terminal for other blocks. Resets input use when it swaps. Returns false when the
-/// window should close.
+/// the current terminal for other blocks. Clears watches, closes the old stream, and watches the
+/// new one at each swap. Resets input use when it swaps. Returns false when the window should close.
 priv fn follow_view(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
-    mut terminal: Terminal, mut watches: Watches, mut input: Input) -> bool
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+    mut terminal: Terminal, mut watches: Watches, mut input: Input,
+    open: (str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> bool
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     loop {
         match follow(state.view, terminal.block) {
@@ -278,10 +300,10 @@ priv fn follow_view(mut state: SessionState, mut win: ui.Window, mut rex: brex.r
                 return true
             }
             .Swap(block) => {
-                match move attempt_open(state.path, state.session, mut win, mut rex, block)? {
+                match move open(block, mut rex, mut win) {
                     .Opened(new_terminal) => {
                         watches.clear()
-                        let old = std.mem.replace(mut terminal, new_terminal)
+                        let old = std.mem.replace(mut terminal, move new_terminal)
                         old.close()
                         terminal.fit.window = .Some(size_in(terminal.pane.metrics, input.window))
                         watches.replace(win, terminal.stream, rex)
@@ -291,10 +313,22 @@ priv fn follow_view(mut state: SessionState, mut win: ui.Window, mut rex: brex.r
                     }
                     .Retry(seen) => { state.view = seen }
                     .Gone => return false,
+                    .Failed(err) => fail err,
                 }
             }
         }
     }
+}
+
+/// Follows the view with the real Rex opener.
+priv fn follow_current(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
+    mut terminal: Terminal, mut watches: Watches, mut input: Input) -> bool
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+    fails { brex.rex.Error } {
+    let path = state.path.clone()
+    let session = state.session.clone()
+    return follow_view(mut state, mut win, mut rex, mut terminal, mut watches, mut input,
+        { block, mut open_rex, mut open_win => attempt_open(path, session, mut open_win, mut open_rex, block) })?
 }
 
 /// Pulls control events, rereads the view once when they are newer, and follows it.
@@ -307,7 +341,7 @@ priv fn follow_control(mut state: SessionState, mut win: ui.Window, mut rex: bre
         .Some(seen) => seen,
         .None => return false,
     }
-    follow_view(mut state, mut win, mut rex, mut terminal, mut watches, mut input)?
+    follow_current(mut state, mut win, mut rex, mut terminal, mut watches, mut input)?
 }
 
 priv enum Step {
@@ -316,13 +350,14 @@ priv enum Step {
     Close,
 }
 
-/// Makes one loading pass, fits the terminal, then sends the keys.
+/// Makes one loading pass, fits the terminal, then sends the keys and clears the buffer.
 ///
 /// A block can close between following the view and these requests. When Rex refuses with
 /// not_found or conflict, reread the view so the caller can follow it. Keys are dropped.
-priv fn load_fit_and_type(mut t: Terminal, mut rex: brex.rex.Control, mut input: Input, move typed: std.bytes.Bytes, now: u64) -> Step
+priv fn load_fit_and_type(mut t: Terminal, mut rex: brex.rex.Control, mut input: Input, mut typed: std.bytes.Bytes, now: u64) -> Step
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
+    defer typed.clear()
     let result = try {
         load_pass(mut t, mut rex, input.window)?
 
@@ -330,19 +365,29 @@ priv fn load_fit_and_type(mut t: Terminal, mut rex: brex.rex.Control, mut input:
         let ask = t.fit.next(input.used, now)
         if ask.own { rex.own(t.session, t.block, false)? }
         if ask.size is .Some(size) { rex.resize(t.session, t.block, size)? }
-        if typed.len() > 0 && (try typed.to_str()) is .Ok(keys) { rex.write(t.session, t.block, keys)? }
+        if !typed.is_empty() {
+            let text: Option<str> = try {
+                .Some(typed.to_str()?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match text {
+                .Some(keys) => rex.write(t.session, t.block, keys)?,
+                .None => {}
+            }
+        }
         .Done
     } catch {
         brex.rex.Error.Refused { code, message } => {
-            if code == "not_found" || code == "conflict" {
-                match read_view(mut rex, t.session)? {
-                    .Some(view) => .Refresh(view),
-                    .None => .Close,
+            match classify_refusal(code, message) {
+                .SessionLost => .Close,
+                .Reread => {
+                    match read_view(mut rex, t.session)? {
+                        .Some(view) => .Refresh(view),
+                        .None => .Close,
+                    }
                 }
-            } else if code == "session_not_found" {
-                .Close
-            } else {
-                fail brex.rex.Error.Refused { code, message }
+                .Other(err) => fail err,
             }
         }
         e => fail e,
@@ -408,10 +453,11 @@ priv fn first_terminal(mut state: SessionState, mut win: ui.Window, mut rex: bre
             .None => return .None,
         }
         if !focused.is_terminal() { return .None }
-        match move attempt_open(state.path, state.session, mut win, mut rex, focused.block_id)? {
+        match move attempt_open(state.path, state.session, mut win, mut rex, focused.block_id) {
             .Opened(terminal) => return .Some(terminal),
             .Retry(seen) => { state.view = seen }
             .Gone => return .None,
+            .Failed(err) => fail err,
         }
     }
 }
@@ -498,27 +544,13 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         if !terminal.ended && terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
         input.poll(win, wait)
         let typed = std.bytes.Bytes.new()
-        let failure: Option<brex.rex.Error> = .None
         let driven = drive_events(mut input, mut win, mut scene, mut terminal, mut watches, mut rex, mut state, mut typed, std.sys.Clock.now(),
             { block, mut open_rex, mut open_win =>
-                let result = try {
-                    attempt_open(path, session, mut open_win, mut open_rex, block)?
-                } catch {
-                    e => {
-                        failure = .Some(e)
-                        Attempt.Gone
-                    }
-                }
-                result
+                attempt_open(path, session, mut open_win, mut open_rex, block)
             })?
-        if failure is .Some(err) { fail err }
-        let swapped = match driven {
+        match driven {
             .Closed => return,
-            .Done { swapped } => swapped,
-        }
-        if swapped {
-            watches.replace(win, terminal.stream, rex)
-            update_title(mut state, mut win, terminal)
+            .Done => {}
         }
 
         // 5. Follow any view change that arrived with the input before keys reach the terminal.
@@ -526,13 +558,13 @@ pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: s
         if terminal.ended { continue }
 
         // 6. Make the terminal fit the window, before the keys reach it.
-        match load_fit_and_type(mut terminal, mut rex, mut input, move typed, std.sys.Clock.now())? {
+        match load_fit_and_type(mut terminal, mut rex, mut input, mut typed, std.sys.Clock.now())? {
             .Done => {}
             .Close => return,
             .Refresh(seen) => {
                 let before = terminal.block.clone()
                 state.view = seen
-                if !follow_view(mut state, mut win, mut rex, mut terminal, mut watches, mut input)? { return }
+                if !follow_current(mut state, mut win, mut rex, mut terminal, mut watches, mut input)? { return }
                 if terminal.block == before {
                     let g = bar_metrics(terminal, input.window)
                     bar_cancel(mut terminal, g)
@@ -997,11 +1029,12 @@ fn swap_platform_mods(event: ui.engine.HostEvent) -> ui.engine.HostEvent {
 
 @derive(Copy) priv enum Driven {
     Closed,
-    Done { swapped: bool },
+    Done,
 }
 
 /// Runs the buffered host events, performing shortcuts and following the view between them.
-/// Keys before a shortcut reach the terminal that had the focus; keys after reach the new one.
+/// Keys before a shortcut fit, own, and write to the terminal that had the focus; keys after
+/// reach the new one.
 fn drive_events(
     mut input: Input,
     mut win: ui.Window,
@@ -1016,14 +1049,21 @@ fn drive_events(
 ) -> Driven
     needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
-    let _ = watches.wakes.len()
-    let swapped = false
     loop {
         match input.take(mut win, mut scene, mut terminal, mut typed, now) {
             .Closed => return Driven.Closed,
-            .Done => return Driven.Done { swapped },
+            .Done => return Driven.Done,
             .Action { action, args } => {
-                flush_typed(mut rex, state.session, terminal.block, mut typed)?
+                match load_fit_and_type(mut terminal, mut rex, mut input, mut typed, now)? {
+                    .Done => {}
+                    .Close => return Driven.Closed,
+                    .Refresh(seen) => {
+                        state.view = seen
+                        if !follow_view(mut state, mut win, mut rex, mut terminal, mut watches, mut input, open)? {
+                            return Driven.Closed
+                        }
+                    }
+                }
                 match brex.actions.perform(mut rex, state.session, state.view, action, args)? {
                     .None => {}
                     .Key(event) => {
@@ -1035,26 +1075,8 @@ fn drive_events(
                             .None => return Driven.Closed,
                             .Some(seen) => {
                                 state.view = seen
-                                let following = true
-                                while following {
-                                    match follow(state.view.clone(), terminal.block) {
-                                        .Close => return Driven.Closed,
-                                        .Keep => { following = false }
-                                        .Swap(block) => {
-                                            match open(block, mut rex, mut win) {
-                                                .Opened(new_terminal) => {
-                                                    let old = std.mem.replace(mut terminal, move new_terminal)
-                                                    old.close()
-                                                    terminal.fit.window = .Some(size_in(terminal.pane.metrics, input.window))
-                                                    input.used = false
-                                                    swapped = true
-                                                    following = false
-                                                }
-                                                .Retry(seen_again) => { state.view = seen_again }
-                                                .Gone => return Driven.Closed,
-                                            }
-                                        }
-                                    }
+                                if !follow_view(mut state, mut win, mut rex, mut terminal, mut watches, mut input, open)? {
+                                    return Driven.Closed
                                 }
                             }
                         }
@@ -1063,22 +1085,6 @@ fn drive_events(
             }
         }
     }
-}
-
-/// Sends keys typed before a shortcut to the terminal that had the focus.
-fn flush_typed(mut rex: brex.rex.Control, session: str, block: str, mut typed: std.bytes.Bytes)
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    if typed.is_empty() { return }
-    let text = try {
-        typed.to_str()?
-    } catch {
-        std.Malformed { .. } => {
-            typed.clear()
-            return
-        }
-    }
-    rex.write(session, block, text)?
-    typed.clear()
 }
 
 /// The text of an event that carries a composed letter, such as `á` typed as ´ then a.
@@ -1829,7 +1835,7 @@ test "a refused step 6 request rereads the view instead of ending brex" {
         let input = brex.window.Input.new((300.0, 160.0))
         let typed = std.bytes.Bytes.new()
         typed.push_str("x")
-        let step = brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)?
+        let step = brex.window.load_fit_and_type(mut t, mut c, mut input, mut typed, 0u64)?
         match step {
             .Refresh(view) => {
                 assert view.revision == 6u64
@@ -1898,20 +1904,20 @@ test "a refused step 6 request maps conflict, session loss, and other errors" {
         let input = brex.window.Input.new((300.0, 160.0))
         let typed = std.bytes.Bytes.new()
         typed.push_str("x")
-        match brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)? {
+        match brex.window.load_fit_and_type(mut t, mut c, mut input, mut typed, 0u64)? {
             .Refresh(view) => assert view.revision == 7u64,
             .Done | .Close => assert false,
         }
         let typed = std.bytes.Bytes.new()
         typed.push_str("x")
-        match brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)? {
+        match brex.window.load_fit_and_type(mut t, mut c, mut input, mut typed, 0u64)? {
             .Close => {}
             .Done | .Refresh(_) => assert false,
         }
         let typed = std.bytes.Bytes.new()
         typed.push_str("x")
         let code = try {
-            brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)?
+            brex.window.load_fit_and_type(mut t, mut c, mut input, mut typed, 0u64)?
             "step"
         } catch {
             Error.Refused { code, .. } => code,
@@ -2103,10 +2109,10 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
                     .None => return brex.window.Attempt.Gone,
                 }
             })?
-        assert driven is .Done { swapped: true }
+        assert driven is .Done
         assert t.block == "b2"
 
-        let step = brex.window.load_fit_and_type(mut t, mut c, mut input, move typed, 0u64)?
+        let step = brex.window.load_fit_and_type(mut t, mut c, mut input, mut typed, 0u64)?
         assert step is .Done
         expect_sent(server, "session.own_block", "{\"session_id\":\"s\",\"block_ids\":[\"b1\"],\"mode\":\"take\"}")
         expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":8,\"cell_width_px\":8,\"cell_height_px\":18}}")
@@ -2165,7 +2171,7 @@ test "a shortcut alone does not take the terminal over" {
         let watches = brex.window.Watches { wakes: [] }
         let driven = brex.window.drive_events(mut input, mut win, mut scene, mut t, mut watches, mut c, mut state, mut typed, 0u64,
             { _block, mut _open_rex, mut _open_win => brex.window.Attempt.Gone })?
-        assert driven is .Done { swapped: false }
+        assert driven is .Done
         assert !input.used
         assert c.next_id == 3u64
     }
@@ -2227,7 +2233,7 @@ test "a refused write before a shortcut rereads the view and carries on" {
                     .None => return brex.window.Attempt.Gone,
                 }
             })?
-        assert driven is .Done { swapped: true }
+        assert driven is .Done
         assert t.block == "b2"
         assert typed.is_empty()
         expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
@@ -2355,7 +2361,7 @@ test "a swap moves the window watches to the new stream" {
                     .None => return brex.window.Attempt.Gone,
                 }
             })?
-        assert driven is .Done { swapped: true }
+        assert driven is .Done
         assert t.block == "b2"
         assert watches.wakes.len() == 2u64
     }
