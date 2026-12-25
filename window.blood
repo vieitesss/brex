@@ -9,7 +9,6 @@ priv const MAX_DROP_NS: u64 = 100_000_000
 priv const MAX_WAIT_MS: u64 = 1_000
 priv const MAX_EVENTS: u64 = 32
 priv const MAX_COMPOSED: u64 = 1_024
-priv const HOST_FIXED: f32 = 16.0 // host event coordinates are in sixteenths of a point
 priv const FONT_SIZE: f32 = 13.0 // terminal text size in points; tab labels share it
 priv const OPEN_W: f32 = 800.0
 priv const OPEN_H: f32 = 600.0
@@ -579,92 +578,6 @@ fn PickInput.poll(mut i: PickInput, win: ui.Window, wait: u64) needs { ui.Window
     i.at = 0u64
 }
 
-priv struct PickScreen {
-    state: brex.picker.State,
-    window: (f32, f32),
-}
-
-priv enum PickAction {
-    None,
-    Redraw,
-    Choose(brex.picker.Row),
-    Close,
-    Closed,
-}
-
-/// Routes one host event to the picker without touching Rex or the window.
-fn PickScreen.feed(mut p: PickScreen, event: ui.engine.HostEvent) -> PickAction {
-    if event.kind == ui.engine.EV_QUIT { return .Closed }
-    if event.kind == ui.engine.EV_RESIZE {
-        let width = event.a.to_f32() / HOST_FIXED
-        let height = event.b.to_f32() / HOST_FIXED
-        p.window = (width, height)
-        let _ = brex.picker.State.reveal(mut p.state, height)
-        return .Redraw
-    }
-    if event.kind == ui.engine.EV_SCROLL {
-        let delta = (0.0 - event.a.to_f32() - event.b.to_f32()) / HOST_FIXED
-        let moved = if ui.engine.wheel_precise(event.mods) {
-            brex.picker.State.track(mut p.state, p.window.1, delta)
-        } else {
-            p.state.carry = 0.0
-            let step = if delta > 0.0 { 1i64 } else if delta < 0.0 { -1i64 } else { 0i64 }
-            brex.picker.State.scroll(mut p.state, p.window.1, step)
-        }
-        if moved { return .Redraw }
-        return .None
-    }
-    if event.kind == ui.engine.EV_DOWN {
-        let button = ui.engine.button_from_mods(event.mods)
-        if button is .Left {
-            let x = event.a.to_f32() / HOST_FIXED
-            let y = event.b.to_f32() / HOST_FIXED
-            let changed = brex.picker.State.clear_message(mut p.state)
-            match brex.picker.State.click(mut p.state, x, y, p.window.0, p.window.1) {
-                .Some(row) => return .Choose(row),
-                .None => { if changed { return .Redraw } }
-            }
-        }
-        return .None
-    }
-    if event.kind == ui.engine.EV_TEXT {
-        let changed = brex.picker.State.clear_message(mut p.state)
-        if event.b > 0 {
-            let text = std.text.from_scalar(event.b.to_u32())
-            if brex.picker.State.insert(mut p.state, text) { changed = true }
-            if brex.picker.State.reveal(mut p.state, p.window.1) { changed = true }
-        }
-        if changed { return .Redraw }
-        return .None
-    }
-    if event.kind == ui.engine.EV_KEY {
-        let named = event.a
-        let chord = (event.mods & (brex.keys.BIT_CTRL | brex.keys.BIT_ALT | brex.keys.BIT_SUPER)) != 0u32
-        if named == ui.engine.HOST_KEY_ESCAPE && !chord { return .Close }
-        let changed = brex.picker.State.clear_message(mut p.state)
-        if named == ui.engine.HOST_KEY_ENTER && !chord {
-            match brex.picker.State.selected(p.state) {
-                .Some(row) => return .Choose(row),
-                .None => { if changed { return .Redraw } }
-            }
-        }
-        if named == ui.engine.HOST_KEY_BACKSPACE && !chord {
-            if brex.picker.State.backspace(mut p.state) { changed = true }
-            if brex.picker.State.reveal(mut p.state, p.window.1) { changed = true }
-        } else if (named == ui.engine.HOST_KEY_UP || named == ui.engine.HOST_KEY_DOWN) && !chord {
-            let delta = if named == ui.engine.HOST_KEY_UP { -1i64 } else { 1i64 }
-            if brex.picker.State.move_by(mut p.state, delta) { changed = true }
-            if brex.picker.State.reveal(mut p.state, p.window.1) { changed = true }
-        } else if named == ui.engine.HOST_KEY_SPACE && !chord {
-            if brex.picker.State.insert(mut p.state, " ") { changed = true }
-            if brex.picker.State.reveal(mut p.state, p.window.1) { changed = true }
-        }
-        if changed { return .Redraw }
-        return .None
-    }
-    return .None
-}
-
 /// Returns whether the picker comes back after a session ends, resetting it for the next choice.
 priv fn after_session(mut state: brex.picker.State, reason: SessionEnd, window_h: f32) -> bool {
     let stay = match reason {
@@ -721,7 +634,7 @@ priv fn complain_pick(action: str, detail: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("brex: ${action}: ${detail}")
 }
 
-priv fn refresh_picker_sessions(mut screen: PickScreen, mut rex: brex.rex.Control) -> bool
+priv fn refresh_picker_sessions(mut screen: brex.picker.PickScreen, mut rex: brex.rex.Control) -> bool
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let sessions = rex.sessions()?
     let changed = brex.picker.State.set_sessions(mut screen.state, move sessions)
@@ -742,7 +655,7 @@ priv fn enter_picker(mut rex: brex.rex.Control, session_id: Option<str>, attache
     sessions
 }
 
-priv fn enter_after_session(mut screen: PickScreen, mut win: ui.Window, mut rex: brex.rex.Control,
+priv fn enter_after_session(mut screen: brex.picker.PickScreen, mut win: ui.Window, mut rex: brex.rex.Control,
     session_id: str, attached: bool) needs { ui.WindowHost, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let sessions = enter_picker(mut rex, .Some(session_id.clone()), attached)?
     let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
@@ -791,7 +704,7 @@ priv fn open_choice(row: brex.picker.Row, mut rex: brex.rex.Control) -> ChoiceOu
 priv fn run_session_next(session: str, session_label: str, path: str, mut win: ui.Window,
     mut rex: brex.rex.Control, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
     mut poll: brex.rex.ControlPoll, fixed: Option<(f32, f32)>, from: SessionFrom,
-    mut screen: PickScreen, mut scene: ui.Scene<Nothing>) -> WindowNext
+    mut screen: brex.picker.PickScreen, mut scene: ui.Scene<Nothing>) -> WindowNext
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
     let outcome = try {
@@ -886,7 +799,7 @@ priv fn window_loop(label: str, path: str, mut rex: brex.rex.Control, opening: W
     let poll = brex.rex.ControlPoll.open(rex)?
     defer poll.close()
 
-    let screen = PickScreen { state: brex.picker.State.new(), window: (OPEN_W, OPEN_H) }
+    let screen = brex.picker.PickScreen { state: brex.picker.State.new(), window: (OPEN_W, OPEN_H) }
     let scene = ui.Scene.open<Nothing>(512, OPEN_W, OPEN_H)
     defer scene.close()
     scene.prefer(.Instant)
@@ -926,7 +839,7 @@ priv fn window_loop(label: str, path: str, mut rex: brex.rex.Control, opening: W
 }
 
 priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll,
-    mut screen: PickScreen, mut input: PickInput, mut scene: ui.Scene<Nothing>, mut watches: Watches) -> WindowNext
+    mut screen: brex.picker.PickScreen, mut input: PickInput, mut scene: ui.Scene<Nothing>, mut watches: Watches) -> WindowNext
     needs { ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     watches.control(win, rex)
@@ -957,7 +870,7 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
             let event = ui.engine.HostEvent { t_ns: 0u64, ..input.events[input.at] }
             input.at += 1u64
             if event.kind == ui.engine.EV_RESIZE {
-                size_pick_scene(mut scene, (event.a.to_f32() / HOST_FIXED, event.b.to_f32() / HOST_FIXED))
+                size_pick_scene(mut scene, (event.a.to_f32() / brex.picker.HOST_FIXED, event.b.to_f32() / brex.picker.HOST_FIXED))
             }
             match screen.feed(event) {
                 .None => {}
@@ -1304,7 +1217,7 @@ fn tabbar_pointer(mut t: Terminal, mut bar: brex.tabbar.State, tabs: [brex.layou
 
 /// Gives one wheel event over the tab bar its scroll amount.
 fn tabbar_scroll(mut bar: brex.tabbar.State, tabs: [brex.layout.Tab], event: ui.engine.HostEvent, window_w: f32) -> bool {
-    let delta = (0.0 - event.a.to_f32() - event.b.to_f32()) / HOST_FIXED
+    let delta = (0.0 - event.a.to_f32() - event.b.to_f32()) / brex.picker.HOST_FIXED
     if ui.engine.wheel_precise(event.mods) {
         return brex.tabbar.State.track(mut bar, tabs, window_w, delta)
     }
@@ -1587,7 +1500,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
 
         if event.kind == ui.engine.EV_RESIZE {
             // Only the drawing area changes here. The terminal follows once Rex has resized it.
-            let (width, height) = (event.a.to_f32() / HOST_FIXED, event.b.to_f32() / HOST_FIXED)
+            let (width, height) = (event.a.to_f32() / brex.picker.HOST_FIXED, event.b.to_f32() / brex.picker.HOST_FIXED)
             i.window = (width, height)
             i.window_reported = true
             scene.input_with(mut t.pane, ui.Input.Resize { width, height }, draw_pane, on_nothing)
@@ -1611,7 +1524,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
         }
 
         if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
-            i.pointer = (event.a.to_f32() / HOST_FIXED, event.b.to_f32() / HOST_FIXED)
+            i.pointer = (event.a.to_f32() / brex.picker.HOST_FIXED, event.b.to_f32() / brex.picker.HOST_FIXED)
             let button = ui.engine.button_from_mods(event.mods)
             match tabbar_pointer(mut t, mut bar, tabs, event.kind, button, i.pointer, i.window) {
                 .Pass => {}
@@ -1641,7 +1554,7 @@ fn Input.feed_pane(mut i: Input, win: ui.Window, mut t: Terminal, event: ui.engi
     let text = i.composed_text(win, event.kind)
     let (x, window_y) = i.pointer
     let y = brex.tabbar.pane_y(window_y)
-    let bar_fixed = (brex.tabbar.HEIGHT * HOST_FIXED).to_i32()
+    let bar_fixed = (brex.tabbar.HEIGHT * brex.picker.HOST_FIXED).to_i32()
     let pane_event = if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
         ui.engine.HostEvent { b: event.b - bar_fixed, ..event }
     } else {
@@ -3328,7 +3241,7 @@ test "the picker arms a fresh Rex wake every time it starts" {
         let poll = brex.rex.ControlPoll.open(c)?
         defer poll.close()
 
-        let screen = brex.window.PickScreen { state: brex.picker.State.new(), window: (320.0, 240.0) }
+        let screen = brex.picker.PickScreen { state: brex.picker.State.new(), window: (320.0, 240.0) }
         let input = brex.window.PickInput.new()
         let scene = ui.Scene.open<brex.window.Nothing>(512, 320.0, 240.0)
         defer scene.close()
@@ -3627,7 +3540,7 @@ test "an unchanged keymap hash keeps shortcuts and their held keys" {
 }
 
 priv fn pointer_event(kind: u32, x: f32, y: f32) -> ui.engine.HostEvent {
-    let fixed: f32 = brex.window.HOST_FIXED
+    let fixed: f32 = brex.picker.HOST_FIXED
     ui.engine.HostEvent {
         kind,
         mods: 0u32,
@@ -3646,7 +3559,7 @@ priv fn precise_scroll_event(a: i32, b: i32) -> ui.engine.HostEvent {
 }
 
 priv fn resize_event(width: f32, height: f32) -> ui.engine.HostEvent {
-    let fixed: f32 = brex.window.HOST_FIXED
+    let fixed: f32 = brex.picker.HOST_FIXED
     ui.engine.HostEvent {
         kind: ui.engine.EV_RESIZE,
         mods: 0u32,
@@ -4577,58 +4490,6 @@ test "Gone returns to the picker with empty text, while Closed quits" {
     }
 
     assert !brex.window.after_session(mut state, brex.window.SessionEnd.Closed, 600.0)
-}
-
-test "picker input types, erases a multibyte character, moves, chooses, and closes" {
-    let sessions: Vec<brex.rex.Session> = [
-        brex.rex.Session { session_id: "s1", label: "dev" },
-        brex.rex.Session { session_id: "s2", label: "notes" },
-    ]
-    let state = brex.picker.State.new()
-    let _ = brex.picker.State.set_sessions(mut state, move sessions)
-    let p = brex.window.PickScreen { state, window: (800.0, 600.0) }
-
-    assert p.feed(text_host(101u8)) is .Redraw
-    let accent = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 0xE9i32, t_ns: 0u64 }
-    assert p.feed(accent) is .Redraw
-    assert p.state.text == "e\u{e9}"
-
-    let back = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_BACKSPACE, b: 0, t_ns: 0u64 }
-    assert p.feed(back) is .Redraw
-    assert p.state.text == "e"
-
-    let down = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_DOWN, b: 0, t_ns: 0u64 }
-    assert p.feed(down) is .Redraw
-    match brex.picker.State.selected(p.state) {
-        .Some(row) => match row {
-            .Session { session_id, .. } => assert session_id == "s2",
-            _ => assert false,
-        },
-        .None => assert false,
-    }
-
-    let enter = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ENTER, b: 0, t_ns: 0u64 }
-    match p.feed(enter) {
-        .Choose(row) => match row {
-            .Session { session_id, .. } => assert session_id == "s2",
-            _ => assert false,
-        },
-        _ => assert false,
-    }
-
-    let space = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_SPACE, b: 0, t_ns: 0u64 }
-    assert p.feed(space) is .Redraw
-    assert p.state.text == "e "
-
-    let _ = brex.picker.State.set_message(mut p.state, "refused")
-    assert p.feed(text_host(120u8)) is .Redraw
-    assert p.state.message == ""
-
-    let esc = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ESCAPE, b: 0, t_ns: 0u64 }
-    assert p.feed(esc) is .Close
-
-    let quit = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
-    assert p.feed(quit) is .Closed
 }
 
 test "a session opened by name leads to the picker on Gone and quits on Closed" {
