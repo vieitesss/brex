@@ -840,6 +840,21 @@ test "a server action runs its client actions in order and skips unknown names" 
     }
 }
 
+test "a server action skips server actions in its client_actions" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"bindings\":[],\"actions\":[{\"name\":\"com.example.reset\",\"kind\":\"block\",\"title\":\"Reset\"}],\"config\":{\"generation\":1,\"hash\":\"h\"}}"),
+            ok(2, "{\"result\":null,\"client_actions\":[{\"action\":\"com.example.reset\"}]}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let _ = brex.actions.Shortcuts.load(mut c)?
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.actions.perform(mut c, "s", view, "dev_layout", .None)? is .None
+        assert c.next_id == 3u64
+    }
+}
+
 test "a prompt arriving during client.action is answered before its response" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([
@@ -912,6 +927,31 @@ test "a perform request for an unknown action is refused" {
         assert pending.len() == 1u64
         assert brex.actions.serve_perform(mut c, "s", view, pending[0].clone())? is .None
         assert sent_at(server, "client.reply", "{\"call_id\":\"p1\",\"error\":{\"code\":\"not_supported\",\"message\":\"brex does not handle session.select\"}}")
+        assert c.next_id == 2u64
+    }
+}
+
+test "a perform request for a server action is refused" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"bindings\":[],\"actions\":[{\"name\":\"com.example.reset\",\"kind\":\"block\",\"title\":\"Reset\"}],\"config\":{\"generation\":1,\"hash\":\"h\"}}"),
+            "{\"type\":\"event\",\"payload\":{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"p1\",\"action\":\"com.example.reset\",\"session_id\":\"s\",\"origin\":\"api\"}}}",
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let _ = brex.actions.Shortcuts.load(mut c)?
+        let .Some(initial) = next_sent(server) else { assert false; return }
+        assert initial.method == "client.keymap"
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        brex.rex.Control.pull(mut c, mut poll)?
+        let _ = brex.rex.Control.events(mut c)?
+        let pending = brex.rex.Control.take_performs(mut c)
+        assert pending.len() == 1u64
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, ok(2, "{\"result\":null,\"client_actions\":[]}"), .None))?
+        let view = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.actions.serve_perform(mut c, "s", view, pending[0].clone())? is .None
+        assert sent_at(server, "client.reply", "{\"call_id\":\"p1\",\"error\":{\"code\":\"not_supported\",\"message\":\"brex does not handle com.example.reset\"}}")
         assert c.next_id == 2u64
     }
 }
