@@ -257,9 +257,26 @@ pub fn Control.attach(mut c: Control, session_id: str, window: Option<str>) -> O
 
 /// Attaches to a session and returns the view Rex sends with the attachment.
 pub fn Control.attach_view(mut c: Control, session_id: str) -> SessionView needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let previous = c.session_id.clone()
+    let switched = previous != session_id
+    let saved: Vec<SessionEvent> = if switched { std.mem.replace(mut c.events, []) } else { [] }
     c.watch(session_id)
-    let args = AttachArgs { session_id: session_id.clone() }
-    c.call<AttachArgs, Attached>("session.attach", args)?.view
+    let view = try {
+        c.call<AttachArgs, Attached>("session.attach", AttachArgs { session_id: session_id.clone() })?.view
+    } catch {
+        Error.Refused { code, message } => {
+            if switched {
+                c.watch(previous)
+                for event in move saved { c.events.push(event) }
+            }
+            fail Error.Refused { code: code.clone(), message: message.clone() }
+        }
+        e => {
+            if switched { c.watch(previous) }
+            fail e
+        }
+    }
+    view
 }
 
 /// Reads the session's windows, layers, blocks, and focus.
@@ -284,6 +301,11 @@ pub fn window_named(view: SessionView, name: str) -> Option<Window> needs {} fai
 
 fn Control.watch(mut c: Control, session_id: str) {
     c.session_id = session_id.clone()
+}
+
+/// Restores which session's events the control connection follows without sending a request.
+pub fn Control.watch_session(mut c: Control, session_id: str) {
+    c.watch(session_id)
 }
 
 /// The index of the window that `name` means: its label, else its position from 1, else the
@@ -1522,5 +1544,29 @@ test "session list events set the list flag while another session's view change 
         assert events.len() == 1u64 && events[0] == SessionEvent.Destroyed
         assert c.take_sessions_changed()
         assert !c.take_sessions_changed()
+    }
+}
+
+test "switching sessions clears old events and ignores late events for the old session" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            view_event(5),
+            ok(1, "{\"view\":${target}}"),
+            view_event(6),
+            ok(2, target),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.ViewChanged { revision: 4 })
+
+        let attached = c.attach_view("t")?
+        assert attached.label == "work"
+        assert c.events.len() == 0u64
+
+        let seen = c.view("t")?
+        assert seen.revision == 2u64
+        assert c.events.len() == 0u64
     }
 }
