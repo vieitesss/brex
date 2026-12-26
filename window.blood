@@ -956,16 +956,16 @@ priv fn carry_pending(mut live: Live, pending: Vec<brex.rex.ClientAction>, start
 
 priv fn run_queued(mut live: Live, mut win: ui.Window, mut input: Input,
     mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control,
-    mut typed: std.bytes.Bytes, move queued: Vec<brex.rex.ClientAction>,
+    mut typed: std.bytes.Bytes, move queued: Vec<brex.rex.ClientAction>, now: u64,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> Option<SessionEnd>
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let at = 0u64
     while at < queued.len() {
         let step = queued[at].clone()
         let effect = brex.actions.perform(mut rex, live.state.session, live.state.view,
             shortcuts, step.action, step.args)?
-        match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, move effect, std.sys.Clock.now(), open)? {
+        match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, move effect, now, open)? {
             .Some(reason) => return .Some(reason),
             .None => {}
         }
@@ -1222,7 +1222,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         if !queued_started {
             queued_started = true
             let batch = std.mem.replace(mut queued, [])
-            match run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, move batch, open_rex)? {
+            match run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, move batch, std.sys.Clock.now(), open_rex)? {
                 .Some(reason) => return session_finished(mut live, reason, input.window),
                 .None => {}
             }
@@ -1915,22 +1915,9 @@ priv fn apply_effect(
             }
         }
         .Actions(pending) => {
-            let at = 0u64
-            while at < pending.len() {
-                let step = pending[at].clone()
-                let next = brex.actions.perform(mut rex, live.state.session, live.state.view,
-                    shortcuts, step.action, step.args)?
-                match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, move next, now, open)? {
-                    .Some(reason) => return .Some(reason),
-                    .None => {}
-                }
-                if live.next_session is .Some(_) {
-                    carry_pending(mut live, pending, at + 1u64)
-                    return .None
-                }
-                at += 1u64
-            }
-            .None
+            let outcome = run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex,
+                mut typed, move pending, now, open)?
+            if live.next_session is .Some(_) { .None } else { outcome }
         }
         .Pick => {
             if live.overlay is .Some(_) {
@@ -5219,7 +5206,7 @@ test "actions queued after session.select run in the new session on its view" {
             brex.rex.ClientAction { action: "client.tab.new", args: .None },
         ]
 
-        let ended = brex.window.run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, move queue, gone_open)?
+        let ended = brex.window.run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, move queue, 0u64, gone_open)?
         match ended {
             .Some(reason) => assert reason is .Gone,
             .None => assert false,
@@ -5248,7 +5235,7 @@ test "actions queued after session.select run in the new session on its view" {
         t_t.block = "b2"
         let live_t = brex.window.Live { state: state_t, terminal: t_t, watches: brex.window.Watches { wakes: [] } }
         defer live_t.terminal.close()
-        let ended_t = brex.window.run_queued(mut live_t, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, move pending, gone_open)?
+        let ended_t = brex.window.run_queued(mut live_t, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, move pending, 0u64, gone_open)?
         assert ended_t is .None
         expect_sent(server, "com.superlogical.terminal.process", "{\"session_id\":\"t\",\"block_id\":\"b2\",\"args\":{}}")
         expect_sent(server, "session.new_window", "{\"session_id\":\"t\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}")
@@ -5300,7 +5287,7 @@ test "a refused select between queued actions lets the later actions run in the 
             brex.rex.ClientAction { action: "client.tab.new", args: .None },
         ]
 
-        let ended = brex.window.run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, move queue, gone_open)?
+        let ended = brex.window.run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, move queue, 0u64, gone_open)?
         assert ended is .None
         assert live.next_session is .None
         assert live.state.session == "s"
