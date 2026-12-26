@@ -235,21 +235,8 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     if action == FORWARD { return Effect.None }
     if action == SESSION_PICK { return Effect.Pick }
     if action == SESSION_SELECT {
-        match session_select(mut rex, session, view, action, args)? {
-            .Same(effect) => return effect,
-            .Switched { session_id, label, view: next_view } => {
-                release_session(mut rex, session)?
-                return Effect.Select { session_id, label, view: next_view }
-            }
-            .Invalid(message) => {
-                complain(action, message)
-                return Effect.None
-            }
-            .Refused { code, message } => {
-                complain(action, "${code}: ${message}")
-                return Effect.None
-            }
-        }
+        let result = session_select(mut rex, session, view, action, args)?
+        return finish_session_select(mut rex, session, action, .None, move result)?
     }
     if action == RELOAD {
         rex.config_reload()?
@@ -322,27 +309,8 @@ pub fn serve_perform(mut rex: brex.rex.Control, session: str, view: brex.rex.Ses
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     if request.action == SESSION_SELECT {
-        match session_select(mut rex, session, view, request.action, request.args)? {
-            .Same(effect) => {
-                rex.reply_result(request.call_id, std.json.Value.Null)?
-                return effect
-            }
-            .Switched { session_id, label, view: next_view } => {
-                rex.reply_result(request.call_id, std.json.Value.Null)?
-                release_session(mut rex, session)?
-                return Effect.Select { session_id, label, view: next_view }
-            }
-            .Invalid(message) => {
-                complain(request.action, message)
-                rex.reply_error(request.call_id, "invalid_args", message)?
-                return Effect.None
-            }
-            .Refused { code, message } => {
-                complain(request.action, "${code}: ${message}")
-                rex.reply_error(request.call_id, code, message)?
-                return Effect.None
-            }
-        }
+        let result = session_select(mut rex, session, view, request.action, request.args)?
+        return finish_session_select(mut rex, session, request.action, .Some(request.call_id.clone()), move result)?
     }
     let same_session = match request.session_id.clone() {
         .Some(id) => id == session,
@@ -371,6 +339,32 @@ priv enum SelectResult {
     Switched { session_id: str, label: str, view: brex.rex.SessionView },
     Invalid(str),
     Refused { code: str, message: str },
+}
+
+priv fn finish_session_select(mut rex: brex.rex.Control, session: str, action: str,
+    call_id: Option<str>, move result: SelectResult) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    match result {
+        .Same(effect) => {
+            if call_id is .Some(id) { rex.reply_result(id, std.json.Value.Null)? }
+            effect
+        }
+        .Switched { session_id, label, view } => {
+            if call_id is .Some(id) { rex.reply_result(id, std.json.Value.Null)? }
+            release_session(mut rex, session)?
+            Effect.Select { session_id, label, view }
+        }
+        .Invalid(message) => {
+            complain(action, message)
+            if call_id is .Some(id) { rex.reply_error(id, "invalid_args", message)? }
+            Effect.None
+        }
+        .Refused { code, message } => {
+            complain(action, "${code}: ${message}")
+            if call_id is .Some(id) { rex.reply_error(id, code, message)? }
+            Effect.None
+        }
+    }
 }
 
 fn normalize_detail(message: str) -> str {
