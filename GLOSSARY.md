@@ -19,3 +19,11 @@ _Avoid_: pane, split
 **Focus**:
 The **Block** that receives the keys. Rex keeps one per session, shared by all its clients.
 _Avoid_: active block, selection
+
+**Session**:
+A named set of **Tabs** that Rex keeps running. A **Window** shows one at a time.
+_Avoid_: workspace, project
+
+**Session picker**:
+The list in a **Window** for opening, creating and switching **Sessions**.
+_Avoid_: session list, switcher
