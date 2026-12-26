@@ -661,12 +661,24 @@ priv fn complain_pick(action: str, detail: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("brex: ${action}: ${detail}")
 }
 
-priv fn refresh_picker_sessions(mut screen: brex.picker.PickScreen, mut rex: brex.rex.Control) -> bool
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let sessions = rex.sessions()?
+priv fn show_picker_refusal(mut screen: brex.picker.PickScreen, action: str, code: str, message: str)
+    needs { std.sys.Stdio } {
+    let detail = refusal_detail(code, message)
+    complain_pick(action, detail)
+    let _ = brex.picker.State.set_message(mut screen.state, detail)
+    let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+}
+
+priv fn set_picker_sessions(mut screen: brex.picker.PickScreen, move sessions: Vec<brex.rex.Session>) -> bool {
     let changed = brex.picker.State.set_sessions(mut screen.state, move sessions)
     let moved = brex.picker.State.reveal(mut screen.state, screen.window.1)
     changed || moved
+}
+
+priv fn refresh_picker_sessions(mut screen: brex.picker.PickScreen, mut rex: brex.rex.Control) -> bool
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let sessions = rex.sessions()?
+    set_picker_sessions(mut screen, move sessions)
 }
 
 /// Asks for the current session list and list-change events when the picker appears, detaching a
@@ -682,11 +694,10 @@ priv fn enter_picker(mut rex: brex.rex.Control, session_id: Option<str>, attache
     sessions
 }
 
-priv fn enter_after_session(mut screen: brex.picker.PickScreen, mut win: ui.Window, mut rex: brex.rex.Control,
-    session_id: str, attached: bool) needs { ui.WindowHost, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let sessions = enter_picker(mut rex, .Some(session_id.clone()), attached)?
-    let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
-    let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+priv fn enter_picker_screen(mut screen: brex.picker.PickScreen, mut win: ui.Window, mut rex: brex.rex.Control,
+    session_id: Option<str>, attached: bool) needs { ui.WindowHost, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let sessions = enter_picker(mut rex, session_id, attached)?
+    let _ = set_picker_sessions(mut screen, move sessions)
     let _ = win.set_title("brex")
 }
 
@@ -779,7 +790,7 @@ priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
                     screen = move kept
                     screen.window = size
                     size_pick_scene(mut scene, size)
-                    enter_after_session(mut screen, mut win, mut rex, session_id, true)?
+                    enter_picker_screen(mut screen, mut win, mut rex, .Some(session_id), true)?
                     return WindowNext.Picker
                 }
                 screen = move kept
@@ -788,16 +799,13 @@ priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
             let next = next_after_session(mut screen.state, reason, size.1)
             if next is .Picker {
                 size_pick_scene(mut scene, size)
-                enter_after_session(mut screen, mut win, mut rex, session_id, true)?
+                enter_picker_screen(mut screen, mut win, mut rex, .Some(session_id.clone()), true)?
             }
             next
         }
         .Refused { session_id, action, attached, code, message } => {
-            enter_after_session(mut screen, mut win, mut rex, session_id, attached)?
-            let detail = refusal_detail(code, message)
-            complain_pick(action, detail)
-            let _ = brex.picker.State.set_message(mut screen.state, detail)
-            let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+            enter_picker_screen(mut screen, mut win, mut rex, .Some(session_id), attached)?
+            show_picker_refusal(mut screen, action, code, message)
             size_pick_scene(mut scene, screen.window)
             WindowNext.Picker
         }
@@ -846,16 +854,18 @@ priv fn overlay_choice(mut live: Live, mut rex: brex.rex.Control,
         .Refused { session_id, action, attached, code, message } => {
             let _ = attached
             let sessions = enter_picker(mut rex, .Some(session_id), false)?
-            let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
-            let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
-            let detail = refusal_detail(code, message)
-            complain_pick(action, detail)
-            let _ = brex.picker.State.set_message(mut screen.state, detail)
-            let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+            let _ = set_picker_sessions(mut screen, move sessions)
+            show_picker_refusal(mut screen, action, code, message)
             live.overlay_dirty = true
             OverlayEvent.Keep
         }
     }
+}
+
+priv fn handle_picker_resize(mut scene: ui.Scene<Nothing>, mut screen: brex.picker.PickScreen,
+    event: ui.engine.HostEvent) needs { ui.WindowHost } {
+    let _ = screen.feed(event)
+    size_pick_scene(mut scene, screen.window)
 }
 
 priv fn overlay_event(mut live: Live, mut input: Input, mut shortcuts: brex.actions.Shortcuts,
@@ -863,11 +873,9 @@ priv fn overlay_event(mut live: Live, mut input: Input, mut shortcuts: brex.acti
     event: ui.engine.HostEvent) -> OverlayEvent
     needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     if event.kind == ui.engine.EV_RESIZE {
-        let (width, height) = (event.a.to_f32() / brex.picker.HOST_FIXED, event.b.to_f32() / brex.picker.HOST_FIXED)
-        input.window = (width, height)
+        handle_picker_resize(mut scene, mut screen, event)
+        input.window = screen.window
         input.window_reported = true
-        size_pick_scene(mut scene, (width, height))
-        let _ = screen.feed(event)
         live.overlay_dirty = true
         return OverlayEvent.Keep
     }
@@ -1034,10 +1042,7 @@ priv fn window_loop(label: str, path: str, mut rex: brex.rex.Control, opening: W
 
     let next = match opening {
         .Picker => {
-            let sessions = enter_picker(mut rex, .None, false)?
-            let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
-            let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
-            let _ = win.set_title("brex")
+            enter_picker_screen(mut screen, mut win, mut rex, .None, false)?
             WindowNext.Picker
         }
         .Session { session_id, view } => WindowNext.Session {
@@ -1099,7 +1104,9 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
             let event = ui.engine.HostEvent { t_ns: 0u64, ..input.events[input.at] }
             input.at += 1u64
             if event.kind == ui.engine.EV_RESIZE {
-                size_pick_scene(mut scene, (event.a.to_f32() / brex.picker.HOST_FIXED, event.b.to_f32() / brex.picker.HOST_FIXED))
+                handle_picker_resize(mut scene, mut screen, event)
+                need_draw = true
+                continue
             }
             match screen.feed(event) {
                 .None => {}
@@ -1128,11 +1135,8 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
                         }
                     }
                     .Refused { session_id, action, attached, code, message } => {
-                        enter_after_session(mut screen, mut win, mut rex, session_id, attached)?
-                        let detail = refusal_detail(code, message)
-                        complain_pick(action, detail)
-                        let _ = brex.picker.State.set_message(mut screen.state, detail)
-                        let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+                        enter_picker_screen(mut screen, mut win, mut rex, .Some(session_id), attached)?
+                        show_picker_refusal(mut screen, action, code, message)
                         size_pick_scene(mut scene, screen.window)
                         dirty = true
                     }
@@ -1939,7 +1943,7 @@ priv fn apply_effect(
                 let sessions = rex.attach_all()?
                 let _ = rex.take_sessions_changed()
                 let screen = brex.picker.PickScreen { state: brex.picker.State.new(), window: input.window }
-                let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
+                let _ = set_picker_sessions(mut screen, move sessions)
                 let _ = brex.picker.State.set_text(mut screen.state, "")
                 let _ = brex.picker.State.clear_message(mut screen.state)
                 let _ = brex.picker.State.select_session(mut screen.state, live.state.session)
