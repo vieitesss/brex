@@ -19,6 +19,7 @@ pub struct Splits {
     priv slots: Vec<Slot> = Vec.new_linear<Slot>(),
     priv lines: Vec<brex.terminal.Rect> = [],
     priv app_focused: bool = true,
+    priv pending_keys: Vec<str> = [],
 }
 
 pub fn Splits.new() -> Splits {
@@ -72,6 +73,7 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
     let empty = std.mem.replace(mut s.slots, move next)
     close_slots(move empty)
     drop_slots(mut s, move old_slots)
+    adopt_pending(mut s)
     s.lines = lines
     sync_focus(mut s, mut win, now)
     return open
@@ -93,6 +95,7 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
                 .None => {}
             }
             s.slots[ix].told_focus = wanted
+            adopt_pending(mut s)
             return
         }
     }
@@ -333,7 +336,14 @@ priv fn drop_slots(mut s: Splits, move slots: Vec<Slot>) needs { std.sys.Net, st
         let brex.splits.Slot { live, .. } = move old
         match move live {
             .Some(t) => {
-                if brex.terminal.Terminal.has_unsent_keys(t) { adopt_focused(mut s, t) }
+                if brex.terminal.Terminal.has_unsent_keys(t) {
+                    match brex.terminal.Terminal.take_unsent(mut t) {
+                        .Some(text) => {
+                            if !text.is_empty() { s.pending_keys.push(text) }
+                        }
+                        .None => {}
+                    }
+                }
                 brex.terminal.Terminal.close(move t)
             }
             .None => {}
@@ -341,19 +351,30 @@ priv fn drop_slots(mut s: Splits, move slots: Vec<Slot>) needs { std.sys.Net, st
     }
 }
 
-priv fn adopt_focused(mut s: Splits, from: brex.terminal.Terminal) needs { std.sys.Net, std.sys.Random } {
-    for i in 0u64..s.slots.len_linear() {
-        if s.slots[i].focused && s.slots[i].live is .Some(_) {
-            let live = std.mem.replace(mut s.slots[i].live, .None)
+priv fn adopt_pending(mut s: Splits) needs { std.sys.Net, std.sys.Random } {
+    if s.pending_keys.len() == 0u64 { return }
+
+    match focused_index(s.slots) {
+        .Some(ix) => {
+            if !s.slots[ix].terminal {
+                s.pending_keys = []
+                return
+            }
+            if s.slots[ix].live is .None { return }
+
+            let live = std.mem.replace(mut s.slots[ix].live, .None)
             match move live {
                 .Some(t) => {
-                    brex.terminal.Terminal.adopt_unsent(mut t, from)
-                    put_live(mut s, i, move t)
+                    for i in 0u64..s.pending_keys.len() {
+                        brex.terminal.Terminal.adopt_unsent_text(mut t, s.pending_keys[i])
+                    }
+                    s.pending_keys = []
+                    put_live(mut s, ix, move t)
                 }
                 .None => {}
             }
-            return
         }
+        .None => { s.pending_keys = [] },
     }
 }
 
@@ -376,6 +397,13 @@ priv fn close_slots(move slots: Vec<Slot>) needs { std.sys.Net, std.sys.Random }
 priv fn slot_index(slots: Vec<Slot>, block_id: str) -> Option<u64> {
     for i in 0u64..slots.len_linear() {
         if slots[i].block_id == block_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn focused_index(slots: Vec<Slot>) -> Option<u64> {
+    for i in 0u64..slots.len_linear() {
+        if slots[i].focused { return .Some(i) }
     }
     .None
 }
@@ -740,6 +768,77 @@ test "unsent keys of a closed terminal go to the terminal focused next" {
         assert s.update(mut win, only_b, 0u64).is_empty()
         assert test_splits_slot_rect(s, "a") is .None
         assert test_splits_unsent(s, "b") == "k"
+    }
+}
+
+test "unsent keys survive a tab switch until the focused terminal is added" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let first = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, first, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        s.feed_event(mut win, test_splits_text('k'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "k"
+
+        let next = test_splits_shown([
+            test_splits_block("c", "c", true, true, rect_a),
+            test_splits_block("d", "d", true, false, rect_b),
+        ])
+        let opening = s.update(mut win, next, 0u64)
+        assert opening.len() == 2u64 && opening[0] == "c" && opening[1] == "d"
+        assert test_splits_slot_rect(s, "a") is .None
+        assert test_splits_slot_rect(s, "b") is .None
+
+        s.add(mut win, test_terminal("d", (4, 12))?, 0u64)
+        assert test_splits_unsent(s, "d") == ""
+        s.add(mut win, test_terminal("c", (4, 12))?, 0u64)
+        assert test_splits_unsent(s, "c") == "k"
+        assert test_splits_unsent(s, "d") == ""
+    }
+}
+
+test "unsent keys are dropped when the next focused block is not a terminal" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let rect_n = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let first = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, first, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        s.feed_event(mut win, test_splits_text('k'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "k"
+
+        let notes = test_splits_shown([
+            test_splits_block("c", "c", true, false, rect_a),
+            test_splits_block("d", "d", true, false, rect_b),
+            test_splits_block("n", "notes", false, true, rect_n),
+        ])
+        assert s.update(mut win, notes, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("c", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("d", (4, 12))?, 0u64)
+        assert test_splits_unsent(s, "c") == ""
+        assert test_splits_unsent(s, "d") == ""
     }
 }
 
