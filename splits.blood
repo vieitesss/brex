@@ -11,12 +11,14 @@ priv struct Slot {
     priv focused: bool,
     priv rect: brex.terminal.Rect,
     priv live: Option<brex.terminal.Terminal> = .None,
+    priv told_focus: bool = true,
 }
 
 /// The terminals shown in the active tab.
 pub struct Splits {
     priv slots: Vec<Slot> = Vec.new_linear<Slot>(),
     priv lines: Vec<brex.terminal.Rect> = [],
+    priv app_focused: bool = true,
 }
 
 pub fn Splits.new() -> Splits {
@@ -26,7 +28,7 @@ pub fn Splits.new() -> Splits {
 /// Follows the active tab's blocks: closes terminals no longer shown, moves the rest to their
 /// new rectangles, adopts the new separation lines, and returns the blocks whose terminal must
 /// be opened.
-pub fn Splits.update(mut s: Splits, _win: ui.Window, shown: brex.layout.Shown, _now: u64) -> Vec<str>
+pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown, now: u64) -> Vec<str>
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let lines = shown.lines.clone()
     let old_slots: Vec<Slot> = std.mem.replace(mut s.slots, Vec.new_linear<Slot>())
@@ -34,8 +36,10 @@ pub fn Splits.update(mut s: Splits, _win: ui.Window, shown: brex.layout.Shown, _
     let open: Vec<str> = []
 
     for block in shown.blocks {
-        let live: Option<brex.terminal.Terminal> = if block.terminal && slot_index(old_slots, block.block_id) is .Some(ix) {
+        let old_ix: Option<u64> = if block.terminal { slot_index(old_slots, block.block_id) } else { .None }
+        let live_and_told: (Option<brex.terminal.Terminal>, bool) = if old_ix is .Some(ix) {
             let kept = std.mem.replace(mut old_slots[ix].live, .None)
+            let told = old_slots[ix].told_focus
             match move kept {
                 .Some(t) => {
                     if !same_rect(block.rect, old_slots[ix].rect) {
@@ -43,13 +47,14 @@ pub fn Splits.update(mut s: Splits, _win: ui.Window, shown: brex.layout.Shown, _
                         brex.terminal.Terminal.window_reported(mut t)
                         brex.terminal.Terminal.redraw(mut t)
                     }
-                    .Some(move t)
+                    (.Some(move t), told)
                 }
-                .None => .None
+                .None => (.None, true)
             }
         } else {
-            .None
+            (.None, true)
         }
+        let (live, told) = live_and_told
 
         let slot = Slot {
             block_id: block.block_id.clone(),
@@ -58,23 +63,28 @@ pub fn Splits.update(mut s: Splits, _win: ui.Window, shown: brex.layout.Shown, _
             focused: block.focused,
             rect: block.rect,
             live: move live,
+            told_focus: told,
         }
         if slot.terminal && slot.live is .None { open.push(slot.block_id.clone()) }
         next.push_linear(move slot)
     }
 
-    close_slots(move old_slots)
-    close_slots(std.mem.replace(mut s.slots, move next))
+    let empty = std.mem.replace(mut s.slots, move next)
+    close_slots(move empty)
+    drop_slots(mut s, move old_slots)
     s.lines = lines
+    sync_focus(mut s, mut win, now)
     return open
 }
 
 /// Attaches a terminal the window opened for a shown terminal block.
-pub fn Splits.add(mut s: Splits, _win: ui.Window, move t: brex.terminal.Terminal, _now: u64)
+pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Terminal, now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let block = brex.terminal.Terminal.block(t)
     if slot_index(s.slots, block) is .Some(ix) {
         if s.slots[ix].terminal && s.slots[ix].live is .None {
+            let wanted = s.app_focused && s.slots[ix].focused
+            if !wanted { brex.terminal.Terminal.set_focus(mut t, mut win, false, now) }
             brex.terminal.Terminal.place(mut t, s.slots[ix].rect)
             brex.terminal.Terminal.window_reported(mut t)
             let displaced = std.mem.replace(mut s.slots[ix].live, .Some(move t))
@@ -82,11 +92,112 @@ pub fn Splits.add(mut s: Splits, _win: ui.Window, move t: brex.terminal.Terminal
                 .Some(old) => brex.terminal.Terminal.close(move old),
                 .None => {}
             }
+            s.slots[ix].told_focus = wanted
             return
         }
     }
 
     brex.terminal.Terminal.close(move t)
+}
+
+/// Tells the terminals whether the app window has keyboard focus.
+pub fn Splits.set_focus(mut s: Splits, mut win: ui.Window, focused: bool, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    s.app_focused = focused
+    sync_focus(mut s, mut win, now)
+}
+
+/// Feeds one host event to the focused terminal, if the focused block has one.
+pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    if is_pointer_event(event.kind) { return }
+
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].focused {
+            if s.slots[i].terminal && s.slots[i].live is .Some(_) {
+                let live = std.mem.replace(mut s.slots[i].live, .None)
+                match move live {
+                    .Some(t) => {
+                        brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now)
+                        put_live(mut s, i, move t)
+                    }
+                    .None => {}
+                }
+            }
+            return
+        }
+    }
+}
+
+priv fn is_pointer_event(kind: u32) -> bool {
+    kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP || kind == ui.engine.EV_SCROLL
+}
+
+priv fn sync_focus(mut s: Splits, mut win: ui.Window, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        if !(s.app_focused && s.slots[i].focused) {
+            set_slot_focus(mut s, i, mut win, false, now)
+        }
+    }
+    for i in 0u64..s.slots.len_linear() {
+        if s.app_focused && s.slots[i].focused {
+            set_slot_focus(mut s, i, mut win, true, now)
+        }
+    }
+}
+
+priv fn set_slot_focus(mut s: Splits, i: u64, mut win: ui.Window, wanted: bool, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    if s.slots[i].told_focus == wanted || s.slots[i].live is .None { return }
+
+    let live = std.mem.replace(mut s.slots[i].live, .None)
+    match move live {
+        .Some(t) => {
+            brex.terminal.Terminal.set_focus(mut t, mut win, wanted, now)
+            put_live(mut s, i, move t)
+            s.slots[i].told_focus = wanted
+        }
+        .None => {}
+    }
+}
+
+priv fn put_live(mut s: Splits, i: u64, move t: brex.terminal.Terminal)
+    needs { std.sys.Net, std.sys.Random } {
+    let old = std.mem.replace(mut s.slots[i].live, .Some(move t))
+    match move old {
+        .Some(previous) => brex.terminal.Terminal.close(move previous),
+        .None => {}
+    }
+}
+
+priv fn drop_slots(mut s: Splits, move slots: Vec<Slot>) needs { std.sys.Net, std.sys.Random } {
+    for old in move slots {
+        let brex.splits.Slot { live, .. } = move old
+        match move live {
+            .Some(t) => {
+                if brex.terminal.Terminal.has_unsent_keys(t) { adopt_focused(mut s, t) }
+                brex.terminal.Terminal.close(move t)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn adopt_focused(mut s: Splits, from: brex.terminal.Terminal) needs { std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].focused && s.slots[i].live is .Some(_) {
+            let live = std.mem.replace(mut s.slots[i].live, .None)
+            match move live {
+                .Some(t) => {
+                    brex.terminal.Terminal.adopt_unsent(mut t, from)
+                    put_live(mut s, i, move t)
+                }
+                .None => {}
+            }
+            return
+        }
+    }
 }
 
 /// Closes every terminal still attached.
@@ -114,6 +225,21 @@ priv fn slot_index(slots: Vec<Slot>, block_id: str) -> Option<u64> {
 
 priv fn same_rect(a: brex.terminal.Rect, b: brex.terminal.Rect) -> bool {
     a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+priv fn take_slot_live(mut s: Splits, block: str) -> Option<brex.terminal.Terminal> {
+    match slot_index(s.slots, block) {
+        .Some(ix) => std.mem.replace(mut s.slots[ix].live, .None),
+        .None => .None,
+    }
+}
+
+priv fn put_slot_live(mut s: Splits, block: str, move t: brex.terminal.Terminal)
+    needs { std.sys.Net, std.sys.Random } {
+    match slot_index(s.slots, block) {
+        .Some(ix) => put_live(mut s, ix, move t),
+        .None => brex.terminal.Terminal.close(move t),
+    }
 }
 
 namespace brex.rex
@@ -155,6 +281,157 @@ priv fn test_splits_placed(s: brex.splits.Splits, block: str, rect: brex.termina
     }
 }
 
+priv fn test_splits_text(ch: u8) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: ch.to_i32(), t_ns: 0u64 }
+}
+
+priv fn test_splits_feed(mut s: brex.splits.Splits, block: str, text: str)
+    needs { std.sys.Net, std.sys.Random } {
+    let live = brex.splits.take_slot_live(mut s, block)
+    match move live {
+        .Some(t) => {
+            test_feed(mut t, text)
+            brex.splits.put_slot_live(mut s, block, move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn test_splits_unsent(s: brex.splits.Splits, block: str) -> str {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_unsent_text(t),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+test "keys go only to the focused terminal, and are dropped on a block that is not one" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let rect_n = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        s.feed_event(mut win, test_splits_text('x'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "x"
+        assert test_splits_unsent(s, "b") == ""
+
+        let switch_b = test_splits_shown([
+            test_splits_block("a", "a", true, false, rect_a),
+            test_splits_block("b", "b", true, true, rect_b),
+        ])
+        assert s.update(mut win, switch_b, 0u64).is_empty()
+        s.feed_event(mut win, test_splits_text('y'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "x"
+        assert test_splits_unsent(s, "b") == "y"
+
+        let notes_focused = test_splits_shown([
+            test_splits_block("a", "a", true, false, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+            test_splits_block("n", "notes", false, true, rect_n),
+        ])
+        assert s.update(mut win, notes_focused, 0u64).is_empty()
+        s.feed_event(mut win, test_splits_text('z'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "x"
+        assert test_splits_unsent(s, "b") == "y"
+    }
+}
+
+test "only the focused terminal is told it has keyboard focus, and none while the app is unfocused" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "a", "\u{1b}[?1004h")
+        test_splits_feed(mut s, "b", "\u{1b}[?1004h")
+
+        s.set_focus(mut win, false, 0u64)
+        assert test_splits_unsent(s, "a") == "\u{1b}[O"
+        assert test_splits_unsent(s, "b") == ""
+
+        let switch_b = test_splits_shown([
+            test_splits_block("a", "a", true, false, rect_a),
+            test_splits_block("b", "b", true, true, rect_b),
+        ])
+        assert s.update(mut win, switch_b, 0u64).is_empty()
+        assert test_splits_unsent(s, "a") == "\u{1b}[O"
+        assert test_splits_unsent(s, "b") == ""
+
+        s.set_focus(mut win, true, 0u64)
+        assert test_splits_unsent(s, "a") == "\u{1b}[O"
+        assert test_splits_unsent(s, "b") == "\u{1b}[I"
+
+        let switch_a = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, switch_a, 0u64).is_empty()
+        assert test_splits_unsent(s, "a") == "\u{1b}[O\u{1b}[I"
+        assert test_splits_unsent(s, "b") == "\u{1b}[I\u{1b}[O"
+
+        s.set_focus(mut win, false, 0u64)
+        assert test_splits_unsent(s, "a") == "\u{1b}[O\u{1b}[I\u{1b}[O"
+        assert test_splits_unsent(s, "b") == "\u{1b}[I\u{1b}[O"
+    }
+}
+
+test "unsent keys of a closed terminal go to the terminal focused next" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        s.feed_event(mut win, test_splits_text('k'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "k"
+        assert test_splits_unsent(s, "b") == ""
+
+        let only_b = test_splits_shown([
+            test_splits_block("b", "b", true, true, rect_b),
+        ])
+        assert s.update(mut win, only_b, 0u64).is_empty()
+        assert test_splits_slot_rect(s, "a") is .None
+        assert test_splits_unsent(s, "b") == "k"
+    }
+}
+
 test "update keeps shown terminals, moves them, and asks to open new ones" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
@@ -172,30 +449,30 @@ test "update keeps shown terminals, moves them, and asks to open new ones" {
             test_splits_block("t", "notes", false, false, rect_t),
         ])
 
-        let to_open = s.update(win, first, 0u64)
+        let to_open = s.update(mut win, first, 0u64)
         assert to_open.len() == 2u64 && to_open[0] == "a" && to_open[1] == "b"
 
         let again = test_splits_shown([
             test_splits_block("a", "a", true, true, rect_a),
             test_splits_block("b", "b", true, false, rect_b),
         ])
-        let still_open = s.update(win, again, 0u64)
+        let still_open = s.update(mut win, again, 0u64)
         assert still_open.len() == 2u64 && still_open[0] == "a" && still_open[1] == "b"
 
-        s.add(win, test_terminal("a", (8, 20))?, 0u64)
+        s.add(mut win, test_terminal("a", (8, 20))?, 0u64)
         let only_b = test_splits_shown([
             test_splits_block("a", "a", true, true, rect_a),
             test_splits_block("b", "b", true, false, rect_b),
         ])
-        let pending_b = s.update(win, only_b, 0u64)
+        let pending_b = s.update(mut win, only_b, 0u64)
         assert pending_b.len() == 1u64 && pending_b[0] == "b"
 
-        s.add(win, test_terminal("b", (8, 20))?, 0u64)
+        s.add(mut win, test_terminal("b", (8, 20))?, 0u64)
         let attached = test_splits_shown([
             test_splits_block("a", "a", true, true, rect_a),
             test_splits_block("b", "b", true, false, rect_b),
         ])
-        assert s.update(win, attached, 0u64).is_empty()
+        assert s.update(mut win, attached, 0u64).is_empty()
         assert test_splits_placed(s, "a", rect_a)
         assert test_splits_placed(s, "b", rect_b)
 
@@ -205,21 +482,21 @@ test "update keeps shown terminals, moves them, and asks to open new ones" {
             test_splits_block("a", "renamed", true, true, moved_a),
             test_splits_block("b", "b", true, false, moved_b),
         ])
-        assert s.update(win, moved, 0u64).is_empty()
+        assert s.update(mut win, moved, 0u64).is_empty()
         assert test_splits_placed(s, "a", moved_a)
         assert test_splits_placed(s, "b", moved_b)
 
         let removed_b = test_splits_shown([
             test_splits_block("a", "renamed", true, true, moved_a),
         ])
-        assert s.update(win, removed_b, 0u64).is_empty()
+        assert s.update(mut win, removed_b, 0u64).is_empty()
         assert test_splits_slot_rect(s, "b") is .None
 
         let back = test_splits_shown([
             test_splits_block("a", "renamed", true, true, moved_a),
             test_splits_block("b", "b", true, false, moved_b),
         ])
-        let reopen = s.update(win, back, 0u64)
+        let reopen = s.update(mut win, back, 0u64)
         assert reopen.len() == 1u64 && reopen[0] == "b"
     }
 }
