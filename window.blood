@@ -396,14 +396,6 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
     }
 }
 
-/// Follows the view with the opener this window was given.
-priv fn follow_current(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut input: Input,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random }
-    fails { brex.rex.Error } {
-    follow_view(mut live, mut win, mut rex, mut input, open)?
-}
-
 /// Pulls control events, rereads the view once when they are newer, and follows it.
 priv fn follow_control(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll, mut input: Input,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
@@ -414,7 +406,7 @@ priv fn follow_control(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Con
         .Some(seen) => seen,
         .None => return .Gone,
     }
-    follow_current(mut live, mut win, mut rex, mut input, open)?
+    follow_view(mut live, mut win, mut rex, mut input, open)?
 }
 
 priv enum Step {
@@ -1105,6 +1097,78 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     outcome
 }
 
+/// Follows the view, then serves pending Rex work. Stops when either leaves the session.
+priv fn follow_and_service(
+    mut live: Live,
+    mut win: ui.Window,
+    mut rex: brex.rex.Control,
+    mut poll: brex.rex.ControlPoll,
+    mut input: Input,
+    mut shortcuts: brex.actions.Shortcuts,
+    mut scene: ui.Scene<Nothing>,
+    mut typed: std.bytes.Bytes,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+) -> SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    match follow_control(mut live, mut win, mut rex, mut poll, mut input, open)? {
+        .Continue => {}
+        outcome => return outcome,
+    }
+    service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(), open)?
+}
+
+/// The clock reading and frame state a draw leaves for the wait.
+@derive(Copy) priv struct Drawn {
+    now: u64,
+    changed: bool,
+}
+
+/// Draws the picker overlay when open, otherwise the terminal frame. Returns the wait inputs, or
+/// `.None` when the open overlay was taken away.
+priv fn draw_pass(mut live: Live, mut win: ui.Window, mut scene: ui.Scene<Nothing>,
+    mut drawn_at: u64, window: (f32, f32)) -> Option<Drawn>
+    needs { ui.WindowHost, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let changed = live.terminal.pane.dirty || live.terminal.pane.has_pending_snapshot() || win.has_pending_submit()
+    if live.overlay is .Some(_) {
+        if live.overlay_dirty {
+            let held = std.mem.replace(mut live.overlay, .None)
+            let .Some(screen) = held else { return .None }
+            draw_picker(mut win, mut scene, screen.state, screen.window)
+            live.overlay = .Some(move screen)
+            live.overlay_dirty = false
+        }
+        changed = false
+        drawn_at = now
+    } else if changed && now - drawn_at >= FRAME_NS {
+        let next_terminal = draw(mut win, mut scene, move live.terminal,
+            live.state.tabs, live.state.bar_name.clone(), live.state.tabs_bar, window)
+        live.terminal = move next_terminal
+        drawn_at = now
+        changed = false
+    }
+    .Some(Drawn { now, changed })
+}
+
+/// Waits for keys, the mouse, more output, or the cursor's next blink, then runs the events.
+priv fn wait_for_input(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control,
+    mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, mut input: Input,
+    mut typed: std.bytes.Bytes, now: u64, changed: bool, drained: bool,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let wait = if live.overlay is .Some(_) {
+        MAX_WAIT_MS
+    } else {
+        show_wait(live.terminal, input.window, drained, changed, now)
+    }
+    if !typed.is_empty() { wait = 0u64 }
+    if live.overlay is .None && !live.terminal.ended && live.terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
+    input.poll(win, wait)
+    drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(), open)?
+}
+
 /// One pass of the session loop: run queued actions, follow the view, read output, draw, wait for
 /// input, follow view changes again, then fit and send queued keys.
 priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control,
@@ -1122,11 +1186,7 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
     }
 
     // 1. Follow the session's view before doing anything with the terminal.
-    match follow_control(mut live, mut win, mut rex, mut poll, mut input, open)? {
-        .Continue => {}
-        outcome => return outcome,
-    }
-    match service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(), open)? {
+    match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, mut typed, open)? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -1142,57 +1202,27 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
         }
     }
     if session_work_pending(mut live, mut rex)? || output.ended {
-        match follow_control(mut live, mut win, mut rex, mut poll, mut input, open)? {
-            .Continue => {}
-            outcome => return outcome,
-        }
-        match service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(), open)? {
+        match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, mut typed, open)? {
             .Continue => {}
             outcome => return outcome,
         }
     }
 
     // 3. Draw it, or the picker over it while the picker is open.
-    let now = std.sys.Clock.now()
-    let changed = live.terminal.pane.dirty || live.terminal.pane.has_pending_snapshot() || win.has_pending_submit()
-    if live.overlay is .Some(_) {
-        if live.overlay_dirty {
-            let held = std.mem.replace(mut live.overlay, .None)
-            let .Some(screen) = held else { return .Gone }
-            draw_picker(mut win, mut scene, screen.state, screen.window)
-            live.overlay = .Some(move screen)
-            live.overlay_dirty = false
-        }
-        changed = false
-        drawn_at = now
-    } else if changed && now - drawn_at >= FRAME_NS {
-        let next_terminal = draw(mut win, mut scene, move live.terminal,
-            live.state.tabs, live.state.bar_name.clone(), live.state.tabs_bar, input.window)
-        live.terminal = move next_terminal
-        drawn_at = now
-        changed = false
+    let drawn = match draw_pass(mut live, mut win, mut scene, mut drawn_at, input.window) {
+        .Some(drawn) => drawn,
+        .None => return .Gone,
     }
 
     // 4. Wait for keys, the mouse, more output, or the cursor's next blink.
-    let wait = if live.overlay is .Some(_) {
-        MAX_WAIT_MS
-    } else {
-        show_wait(live.terminal, input.window, output.drained, changed, now)
-    }
-    if !typed.is_empty() { wait = 0u64 }
-    if live.overlay is .None && !live.terminal.ended && live.terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
-    input.poll(win, wait)
-    match drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(), open)? {
+    match wait_for_input(mut live, mut win, mut rex, mut shortcuts, mut scene, mut input, mut typed,
+        drawn.now, drawn.changed, output.drained, open)? {
         .Continue => {}
         outcome => return outcome,
     }
 
     // 5. Follow any view change that arrived with the input before keys reach the terminal.
-    match follow_control(mut live, mut win, mut rex, mut poll, mut input, open)? {
-        .Continue => {}
-        outcome => return outcome,
-    }
-    match service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut typed, std.sys.Clock.now(), open)? {
+    match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, mut typed, open)? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -1206,7 +1236,7 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
         .Refresh(seen) => {
             let before = live.terminal.block.clone()
             live.state.view = seen
-            match follow_current(mut live, mut win, mut rex, mut input, open)? {
+            match follow_view(mut live, mut win, mut rex, mut input, open)? {
                 .Continue => {}
                 outcome => return outcome,
             }
