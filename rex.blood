@@ -181,6 +181,8 @@ pub linear struct Control {
     next_id: u64,
     session_id: str,
     events: Vec<SessionEvent>,
+    rollback_session: Option<str>,
+    rollback_events: Vec<SessionEvent>,
     keymap_changed: Option<str>,
     sessions_changed: bool,
     performs: Vec<PerformRequest>,
@@ -198,6 +200,8 @@ pub fn Control.open(path: str) -> Control needs { std.sys.Unix, std.sys.Net, std
         next_id: 1,
         session_id: "",
         events: [],
+        rollback_session: .None,
+        rollback_events: [],
         keymap_changed: .None,
         sessions_changed: false,
         performs: [],
@@ -246,27 +250,22 @@ pub fn Control.attach_all(mut c: Control) -> Vec<Session> needs { std.sys.Net, s
 }
 
 /// Attaches to a session and returns the view Rex sends with the attachment.
+///
+/// On success the previous session's events stay buffered until `commit_switch` or
+/// `rollback_switch` decides whether the switch sticks.
 pub fn Control.attach_view(mut c: Control, session_id: str) -> SessionView needs { std.sys.Net, std.sys.Random } fails { Error } {
     let previous = c.session_id.clone()
     let switched = previous != session_id
-    let saved: Vec<SessionEvent> = if switched { std.mem.replace(mut c.events, []) } else { [] }
+    if switched { c.begin_switch(previous) }
     c.watch(session_id)
-    let view = try {
+    try {
         c.call<AttachArgs, Attached>("session.attach", AttachArgs { session_id: session_id.clone() })?.view
     } catch {
-        Error.Refused { code, message } => {
-            if switched {
-                c.watch(previous)
-                for event in move saved { c.events.push(event) }
-            }
-            fail Error.Refused { code: code.clone(), message: message.clone() }
-        }
         e => {
-            if switched { c.watch(previous) }
+            if switched { c.rollback_switch() }
             fail e
         }
     }
-    view
 }
 
 /// Reads the session's windows, layers, blocks, and focus.
@@ -292,6 +291,28 @@ pub fn window_named(view: SessionView, name: str) -> Window fails { brex.window.
 /// Restores which session's events the control connection follows without sending a request.
 pub fn Control.watch(mut c: Control, session_id: str) {
     c.session_id = session_id.clone()
+}
+
+priv fn Control.begin_switch(mut c: Control, previous: str) {
+    c.rollback_session = .Some(previous.clone())
+    c.rollback_events = std.mem.replace(mut c.events, [])
+}
+
+/// Keeps the session a switch moved to and drops the one it left.
+pub fn Control.commit_switch(mut c: Control) {
+    let _ = std.mem.replace(mut c.rollback_events, [])
+    c.rollback_session = .None
+}
+
+/// Returns to the session a switch moved from, with the events waiting for it.
+pub fn Control.rollback_switch(mut c: Control) {
+    let previous = match c.rollback_session.clone() {
+        .Some(id) => id,
+        .None => return,
+    }
+    c.watch(previous)
+    c.rollback_session = .None
+    c.events = std.mem.replace(mut c.rollback_events, [])
 }
 
 /// The index of the window that `name` means: its label, else its position from 1, else the
@@ -900,7 +921,13 @@ fn Control.remember(mut c: Control, msg: str) -> () needs { std.sys.Net, std.sys
 }
 
 fn Control.remember_session(mut c: Control, session_id: str, event: SessionEvent) {
-    if session_id == c.session_id { c.events.push(event) }
+    if session_id == c.session_id {
+        c.events.push(event)
+        return
+    }
+    if c.rollback_session is .Some(previous) && previous == session_id {
+        c.rollback_events.push(event)
+    }
 }
 
 fn Control.refuse(mut c: Control, call_id: str, message: str) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
@@ -943,7 +970,7 @@ test "a window is found by label, position, or the beginning of one label" {
 priv fn test_replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
     let (ours, server) = std.sys.Unix.pair() catch { e => fail .Io(e) }
     errdefer std.sys.Net.close_quiet(move server)
-    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1, session_id: "", events: [], keymap_changed: .None, sessions_changed: false, performs: [] }
+    let c = Control { socket: Socket { fd: move ours, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }, next_id: 1, session_id: "", events: [], rollback_session: .None, rollback_events: [], keymap_changed: .None, sessions_changed: false, performs: [] }
     errdefer c.close()
     for n in 0..messages.len() {
         std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, messages[n], .None)) catch { e => fail .Io(e) }
@@ -1491,6 +1518,7 @@ test "switching sessions clears old events and ignores late events for the old s
         c.events.push(SessionEvent.ViewChanged { revision: 4 })
 
         let attached = c.attach_view("t")?
+        c.commit_switch()
         assert attached.label == "work"
         assert c.events.len() == 0u64
 
