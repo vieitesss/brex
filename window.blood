@@ -7,7 +7,6 @@ priv const FRAME_NS: u64 = 8_000_000
 priv const RESIZE_NS: u64 = 50_000_000 // while the window's edge is dragged, resize this often
 priv const MAX_DROP_NS: u64 = 100_000_000
 priv const MAX_WAIT_MS: u64 = 1_000
-priv const MAX_EVENTS: u64 = 32
 priv const MAX_COMPOSED: u64 = 1_024
 priv const FONT_SIZE: f32 = 13.0 // terminal text size in points; tab labels share it
 priv const OPEN_W: f32 = 800.0
@@ -370,7 +369,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
             .Keep => {
                 update_title(mut live.state, mut win, mut live.terminal)
                 update_tabs(mut live.state.tabs_bar, mut live.state.tabs, mut live.terminal,
-                    live.state.view, input.window.0)
+                    live.state.view, input.size().0)
                 return .Continue
             }
             .Swap(block) => {
@@ -381,8 +380,8 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
                         old.close()
                         update_title(mut live.state, mut win, mut live.terminal)
                         update_tabs(mut live.state.tabs_bar, mut live.state.tabs, mut live.terminal,
-                            live.state.view, input.window.0)
-                        live.terminal.fit.window = .Some(size_in(live.terminal.pane.metrics, input.window))
+                            live.state.view, input.size().0)
+                        live.terminal.fit.window = .Some(size_in(live.terminal.pane.metrics, input.size()))
                         live.watches.replace(win, live.terminal.stream, rex)
                         input.used = false
                         return .Continue
@@ -424,9 +423,9 @@ priv fn load_fit_and_type(mut t: Terminal, mut rex: brex.rex.Control, mut input:
     fails { brex.rex.Error } {
     defer typed.clear()
     let result = try {
-        load_pass(mut t, mut rex, input.window)?
+        load_pass(mut t, mut rex, input.size())?
 
-        if input.window_reported { t.fit.window = .Some(size_in(t.pane.metrics, input.window)) }
+        if input.reported() { t.fit.window = .Some(size_in(t.pane.metrics, input.size())) }
         let ask = t.fit.next(input.used, now)
         if ask.own { rex.own(t.session, t.block, false)? }
         if ask.size is .Some(size) { rex.resize(t.session, t.block, size)? }
@@ -542,30 +541,6 @@ priv fn size_window(mut win: ui.Window, terminal: Terminal) -> ((f32, f32), (f32
     (window, (w, scene_h))
 }
 
-priv struct PickInput {
-    events: buf<ui.engine.HostEvent>,
-    pending: u64,
-    at: u64,
-}
-
-fn PickInput.new() -> PickInput {
-    let none = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
-    PickInput {
-        events: std.buf.filled<ui.engine.HostEvent>(MAX_EVENTS, none),
-        pending: 0u64,
-        at: 0u64,
-    }
-}
-
-fn PickInput.poll(mut i: PickInput, win: ui.Window, wait: u64) needs { ui.WindowHost } {
-    let count = {
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut i.events, 0, MAX_EVENTS)
-        win.poll(wait, mut room)
-    }
-    i.pending = count
-    i.at = 0u64
-}
-
 /// Where a session was started, which decides who reports a refusal to open it.
 @derive(Eq, Copy)
 priv enum SessionFrom {
@@ -580,7 +555,7 @@ priv enum WindowNext {
         session_id: str,
         session_label: str,
         view: brex.rex.SessionView,
-        fixed: Option<(f32, f32)>,
+        window_seen: bool,
         from: SessionFrom,
         pending: Vec<brex.rex.ClientAction>,
     },
@@ -600,24 +575,24 @@ priv fn complain_pick(action: str, detail: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("brex: ${action}: ${detail}")
 }
 
-priv fn show_picker_refusal(mut screen: brex.picker.PickScreen, action: str, code: str, message: str)
+priv fn show_picker_refusal(mut screen: brex.picker.PickScreen, action: str, code: str, message: str, height: f32)
     needs { std.sys.Stdio } {
     let detail = refusal_detail(code, message)
     complain_pick(action, detail)
     let _ = brex.picker.State.set_message(mut screen.state, detail)
-    let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+    let _ = brex.picker.State.reveal(mut screen.state, height)
 }
 
-priv fn set_picker_sessions(mut screen: brex.picker.PickScreen, move sessions: Vec<brex.rex.Session>) -> bool {
+priv fn set_picker_sessions(mut screen: brex.picker.PickScreen, move sessions: Vec<brex.rex.Session>, height: f32) -> bool {
     let changed = brex.picker.State.set_sessions(mut screen.state, move sessions)
-    let moved = brex.picker.State.reveal(mut screen.state, screen.window.1)
+    let moved = brex.picker.State.reveal(mut screen.state, height)
     changed || moved
 }
 
-priv fn refresh_picker_sessions(mut screen: brex.picker.PickScreen, mut rex: brex.rex.Control) -> bool
+priv fn refresh_picker_sessions(mut screen: brex.picker.PickScreen, mut rex: brex.rex.Control, height: f32) -> bool
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let sessions = rex.sessions()?
-    set_picker_sessions(mut screen, move sessions)
+    set_picker_sessions(mut screen, move sessions, height)
 }
 
 /// Asks for the current session list and list-change events when the picker appears, detaching a
@@ -634,9 +609,9 @@ priv fn enter_picker(mut rex: brex.rex.Control, session_id: Option<str>, attache
 }
 
 priv fn enter_picker_screen(mut screen: brex.picker.PickScreen, mut win: ui.Window, mut rex: brex.rex.Control,
-    session_id: Option<str>, attached: bool) needs { ui.WindowHost, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    session_id: Option<str>, attached: bool, height: f32) needs { ui.WindowHost, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let sessions = enter_picker(mut rex, session_id, attached)?
-    let _ = set_picker_sessions(mut screen, move sessions)
+    let _ = set_picker_sessions(mut screen, move sessions, height)
     let _ = win.set_title("brex")
 }
 
@@ -676,36 +651,35 @@ priv fn open_choice(row: brex.picker.Row, from: Option<str>, mut rex: brex.rex.C
 /// Runs one session and returns what the window shows next.
 priv fn run_session_next(session: str, session_label: str, path: str, mut win: ui.Window,
     mut rex: brex.rex.Control, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
-    mut poll: brex.rex.ControlPoll, fixed: Option<(f32, f32)>, from: SessionFrom,
-    mut screen: brex.picker.PickScreen, mut scene: ui.Scene<Nothing>,
+    mut poll: brex.rex.ControlPoll, window_seen: bool, from: SessionFrom,
+    mut screen: brex.picker.PickScreen, mut input: Input, mut scene: ui.Scene<Nothing>,
     move pending: Vec<brex.rex.ClientAction>) -> WindowNext
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
     let overlay: Option<brex.picker.PickScreen> = .None
     let outcome = try {
         run_session(session_label, path, mut win, mut rex, session, view,
-            mut shortcuts, mut poll, fixed, mut screen.window, mut overlay, move pending)?
+            mut shortcuts, mut poll, window_seen, mut input, mut overlay, move pending)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             if from is .Named {
                 fail brex.rex.Error.Refused { code, message }
             }
-            enter_picker_screen(mut screen, mut win, mut rex, .Some(session.clone()), true)?
-            show_picker_refusal(mut screen, "open", code, message)
-            size_pick_scene(mut scene, screen.window)
+            enter_picker_screen(mut screen, mut win, mut rex, .Some(session.clone()), true, input.size().1)?
+            show_picker_refusal(mut screen, "open", code, message, input.size().1)
+            size_pick_scene(mut scene, input.size())
             return WindowNext.Picker
         }
         e => fail e,
     }
-    next_from_outcome(mut win, mut rex, mut screen, mut scene, session, mut overlay, outcome)?
+    next_from_outcome(mut win, mut rex, mut screen, mut scene, session, mut overlay, input.size(), outcome)?
 }
 
 priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
     mut screen: brex.picker.PickScreen, mut scene: ui.Scene<Nothing>, session_id: str,
-    mut overlay: Option<brex.picker.PickScreen>, move outcome: SessionOutcome) -> WindowNext
+    mut overlay: Option<brex.picker.PickScreen>, size: (f32, f32), move outcome: SessionOutcome) -> WindowNext
     needs { ui.WindowHost, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
-    let size = screen.window
     match outcome {
         .Continue => {
             assert false
@@ -715,7 +689,7 @@ priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
             session_id: target.session_id,
             session_label: target.label,
             view: target.view,
-            fixed: .Some(size),
+            window_seen: true,
             from: .Picker,
             pending: target.pending,
         },
@@ -729,9 +703,8 @@ priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
                     let _ = brex.picker.State.reveal(mut screen.state, size.1)
                 }
             }
-            screen.window = size
             size_pick_scene(mut scene, size)
-            enter_picker_screen(mut screen, mut win, mut rex, .Some(session_id.clone()), true)?
+            enter_picker_screen(mut screen, mut win, mut rex, .Some(session_id.clone()), true, size.1)?
             WindowNext.Picker
         }
         .Closed => WindowNext.Quit,
@@ -764,7 +737,7 @@ fn plain_picker_escape(event: ui.engine.HostEvent) -> bool {
 
 /// Opens the chosen row in the overlay, keeping the old session when Rex refuses.
 priv fn overlay_choice(mut live: Live, mut rex: brex.rex.Control,
-    mut screen: brex.picker.PickScreen, row: brex.picker.Row) -> OverlayEvent
+    mut screen: brex.picker.PickScreen, row: brex.picker.Row, height: f32) -> OverlayEvent
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     match row {
         .Session { session_id, .. } if session_id == live.state.session => return OverlayEvent.ClosedPicker,
@@ -777,8 +750,8 @@ priv fn overlay_choice(mut live: Live, mut rex: brex.rex.Control,
         .Refused { session_id, action, attached, code, message } => {
             let _ = attached
             let sessions = enter_picker(mut rex, .Some(session_id), false)?
-            let _ = set_picker_sessions(mut screen, move sessions)
-            show_picker_refusal(mut screen, action, code, message)
+            let _ = set_picker_sessions(mut screen, move sessions, height)
+            show_picker_refusal(mut screen, action, code, message, height)
             live.overlay_dirty = true
             OverlayEvent.Keep
         }
@@ -786,27 +759,25 @@ priv fn overlay_choice(mut live: Live, mut rex: brex.rex.Control,
 }
 
 priv fn handle_picker_resize(mut scene: ui.Scene<Nothing>, mut screen: brex.picker.PickScreen,
-    event: ui.engine.HostEvent) needs { ui.WindowHost } {
-    let _ = screen.feed(event)
-    size_pick_scene(mut scene, screen.window)
+    event: brex.input.Event, size: (f32, f32)) needs { ui.WindowHost } {
+    let _ = screen.feed(event, size)
+    size_pick_scene(mut scene, size)
 }
 
 priv fn overlay_event(mut live: Live, mut input: Input, mut shortcuts: brex.actions.Shortcuts,
     mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control, mut screen: brex.picker.PickScreen,
-    event: ui.engine.HostEvent) -> OverlayEvent
+    event: brex.input.Event) -> OverlayEvent
     needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    if event.kind == ui.engine.EV_RESIZE {
-        handle_picker_resize(mut scene, mut screen, event)
-        input.window = screen.window
-        input.window_reported = true
-        if brex.tabbar.State.reveal(mut live.state.tabs_bar, live.state.tabs, input.window.0) {
+    if event.decoded is .Size { .. } {
+        handle_picker_resize(mut scene, mut screen, event, input.size())
+        if brex.tabbar.State.reveal(mut live.state.tabs_bar, live.state.tabs, input.size().0) {
             live.terminal.pane.dirty = true
         }
         live.overlay_dirty = true
         return OverlayEvent.Keep
     }
-    if plain_picker_escape(event) { return OverlayEvent.ClosedPicker }
-    match shortcuts.feed_picker(brex.keys.event_to_bindings(event)) {
+    if plain_picker_escape(event.raw) { return OverlayEvent.ClosedPicker }
+    match shortcuts.feed_picker(brex.keys.event_to_bindings(event.raw)) {
         .Wait | .Swallow => OverlayEvent.Keep,
         .Run { action, .. } => {
             if action == brex.actions.SESSION_PICK { OverlayEvent.ClosedPicker } else { OverlayEvent.Keep }
@@ -815,13 +786,13 @@ priv fn overlay_event(mut live: Live, mut input: Input, mut shortcuts: brex.acti
             let outcome = OverlayEvent.Keep
             for forwarded in events {
                 let platform = brex.keys.event_to_platform(forwarded)
-                match screen.feed(platform) {
+                match screen.feed(brex.input.decode(platform), input.size()) {
                     .None => {}
                     .Redraw => { live.overlay_dirty = true }
                     .Close => { outcome = OverlayEvent.ClosedPicker; break }
                     .Closed => { outcome = OverlayEvent.ClosedWindow; break }
                     .Choose(row) => {
-                        match overlay_choice(mut live, mut rex, mut screen, row)? {
+                        match overlay_choice(mut live, mut rex, mut screen, row, input.size().1)? {
                             .Keep => {}
                             .ClosedPicker => { outcome = OverlayEvent.ClosedPicker; break }
                             .Switch(target) => { outcome = OverlayEvent.Switch(target); break }
@@ -841,14 +812,12 @@ priv fn overlay_take(mut live: Live, mut input: Input, mut shortcuts: brex.actio
     let found = std.mem.replace(mut live.overlay, .None)
     let .Some(opened) = found else { return OverlayTaken.Stop }
     let screen = opened
-    while input.at < input.pending {
-        let event = ui.engine.HostEvent { t_ns: 0u64, ..input.events[input.at] }
-        input.at += 1u64
+    while input.next() is .Some(event) {
         match overlay_event(mut live, mut input, mut shortcuts, mut scene, mut rex, mut screen, event)? {
             .Keep => {}
             .ClosedPicker => {
                 shortcuts.clear_picker()
-                restore_terminal_scene(mut scene, mut live.terminal.pane, input.window)
+                restore_terminal_scene(mut scene, mut live.terminal.pane, input.size())
                 live.terminal.pane.dirty = true
                 live.overlay_dirty = false
                 return OverlayTaken.Continue
@@ -935,7 +904,7 @@ priv fn draw_picker(mut win: ui.Window, mut scene: ui.Scene<Nothing>, state: bre
 }
 
 priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll,
-    mut screen: brex.picker.PickScreen, mut input: PickInput, mut scene: ui.Scene<Nothing>, mut watches: Watches) -> WindowNext
+    mut screen: brex.picker.PickScreen, mut input: Input, mut scene: ui.Scene<Nothing>, mut watches: Watches) -> WindowNext
     needs { ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     watches.control(win, rex)
@@ -944,17 +913,17 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
     loop {
         let changed = false
         if rex.take_sessions_changed() {
-            if refresh_picker_sessions(mut screen, mut rex)? { changed = true }
+            if refresh_picker_sessions(mut screen, mut rex, input.size().1)? { changed = true }
         }
         if poll.ready()? {
             rex.pull(mut poll)?
             watches.rearm()
             if rex.take_sessions_changed() {
-                if refresh_picker_sessions(mut screen, mut rex)? { changed = true }
+                if refresh_picker_sessions(mut screen, mut rex, input.size().1)? { changed = true }
             }
         }
         if dirty || changed {
-            draw_picker(mut win, mut scene, screen.state, screen.window)
+            draw_picker(mut win, mut scene, screen.state, input.size())
             dirty = false
         }
 
@@ -962,24 +931,22 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
         let need_draw = false
         let chosen: Option<brex.picker.Row> = .None
         let quit = false
-        while input.at < input.pending {
-            let event = ui.engine.HostEvent { t_ns: 0u64, ..input.events[input.at] }
-            input.at += 1u64
-            if event.kind == ui.engine.EV_RESIZE {
-                handle_picker_resize(mut scene, mut screen, event)
+        while input.next() is .Some(event) {
+            if event.decoded is .Size { .. } {
+                handle_picker_resize(mut scene, mut screen, event, input.size())
                 need_draw = true
                 continue
             }
-            match screen.feed(event) {
+            match screen.feed(event, input.size()) {
                 .None => {}
                 .Redraw => { need_draw = true }
                 .Choose(row) => {
                     chosen = .Some(row)
-                    input.at = input.pending
+                    input.skip_rest()
                 }
                 .Close | .Closed => {
                     quit = true
-                    input.at = input.pending
+                    input.skip_rest()
                 }
             }
         }
@@ -992,15 +959,15 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
                             session_id,
                             session_label: label,
                             view,
-                            fixed: .Some(screen.window),
+                            window_seen: true,
                             from: .Picker,
                             pending: [],
                         }
                     }
                     .Refused { session_id, action, attached, code, message } => {
-                        enter_picker_screen(mut screen, mut win, mut rex, .Some(session_id), attached)?
-                        show_picker_refusal(mut screen, action, code, message)
-                        size_pick_scene(mut scene, screen.window)
+                        enter_picker_screen(mut screen, mut win, mut rex, .Some(session_id), attached, input.size().1)?
+                        show_picker_refusal(mut screen, action, code, message, input.size().1)
+                        size_pick_scene(mut scene, input.size())
                         dirty = true
                     }
                 }
@@ -1012,7 +979,7 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
 
 /// Whether an open session has control work besides list changes, which an open picker follows
 /// and a closed one ignores.
-priv fn session_work_pending(mut live: Live, mut rex: brex.rex.Control) -> bool
+priv fn session_work_pending(mut live: Live, mut rex: brex.rex.Control, height: f32) -> bool
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     if !rex.take_sessions_changed() { return brex.rex.Control.pending(rex) }
     if live.overlay is .None { return brex.rex.Control.pending(rex) }
@@ -1020,9 +987,9 @@ priv fn session_work_pending(mut live: Live, mut rex: brex.rex.Control) -> bool
     let held = std.mem.replace(mut live.overlay, .None)
     let .Some(screen) = held else { return brex.rex.Control.pending(rex) }
     let changed = try {
-        let moved = refresh_picker_sessions(mut screen, mut rex)?
+        let moved = refresh_picker_sessions(mut screen, mut rex, height)?
         while rex.take_sessions_changed() {
-            if refresh_picker_sessions(mut screen, mut rex)? { moved = true }
+            if refresh_picker_sessions(mut screen, mut rex, height)? { moved = true }
         }
         moved
     } catch {
@@ -1036,11 +1003,24 @@ priv fn session_work_pending(mut live: Live, mut rex: brex.rex.Control) -> bool
     brex.rex.Control.pending(rex)
 }
 
-/// Follows one session in the window until the window closes or the session ends.
-/// Keeps `seen_size` at the window's size and `overlay` as its open picker, if any.
+/// The app window size and scene size for a session. Before the app window has been seen, the
+/// session's terminal decides its size; after, the app window's shared input holds it.
+priv fn session_size(mut win: ui.Window, terminal: Terminal, window_seen: bool, mut input: Input)
+    -> ((f32, f32), (f32, f32)) needs { ui.WindowHost } {
+    if window_seen {
+        let size = input.size()
+        return (size, size)
+    }
+    let (window, scene_size) = size_window(mut win, terminal)
+    brex.input.Input.set_size(mut input.reports, window)
+    (window, scene_size)
+}
+
+/// Follows one session in the app window until the app window closes or the session ends.
+/// Keeps `overlay` as its open picker, if any; `input` holds the app window's size.
 priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: brex.rex.Control,
     session: str, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
-    mut poll: brex.rex.ControlPoll, fixed: Option<(f32, f32)>, mut seen_size: (f32, f32),
+    mut poll: brex.rex.ControlPoll, window_seen: bool, mut input: Input,
     mut overlay: Option<brex.picker.PickScreen>, move pending: Vec<brex.rex.ClientAction>) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
@@ -1055,17 +1035,14 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     let terminal = match first {
         .Some(terminal) => terminal,
         .None => {
-            seen_size = fixed ?? (OPEN_W, OPEN_H)
+            if !window_seen { brex.input.Input.set_size(mut input.reports, (OPEN_W, OPEN_H)) }
             return .Gone
         }
     }
     let live = Live { state, terminal, watches: Watches { wakes: [] } }
     defer live.terminal.close()
 
-    let (window, scene_size) = match fixed {
-        .Some(size) => (size, size),
-        .None => size_window(mut win, live.terminal),
-    }
+    let (window, scene_size) = session_size(mut win, live.terminal, window_seen, mut input)
     let scene = ui.Scene.open<Nothing>(512, scene_size.0, scene_size.1)
     defer scene.close()
     scene.prefer(.Instant)
@@ -1074,8 +1051,8 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     defer live.watches.clear()
     live.watches.replace(win, live.terminal.stream, rex)
 
-    let input = Input.new(window)
-    if fixed is .Some(_) { input.window_reported = true }
+    input.reset_session()
+    if window_seen { input.mark_reported() }
     update_title(mut live.state, mut win, mut live.terminal)
     if brex.tabbar.State.reveal(mut live.state.tabs_bar, live.state.tabs, window.0) {
         live.terminal.pane.dirty = true
@@ -1085,14 +1062,12 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     let typed = std.bytes.Bytes.new()
     let queued = pending
     let outcome = loop {
-        seen_size = input.window
         let batch = std.mem.replace(mut queued, [])
         match session_pass(mut live, mut win, mut rex, mut poll, mut shortcuts, mut scene, mut input, mut typed, mut drawn_at, move batch, open_rex)? {
             .Continue => {}
             outcome => break outcome,
         }
     }
-    seen_size = input.window
     overlay = std.mem.replace(mut live.overlay, .None)
     outcome
 }
@@ -1135,7 +1110,7 @@ priv fn draw_pass(mut live: Live, mut win: ui.Window, mut scene: ui.Scene<Nothin
         if live.overlay_dirty {
             let held = std.mem.replace(mut live.overlay, .None)
             let .Some(screen) = held else { return .None }
-            draw_picker(mut win, mut scene, screen.state, screen.window)
+            draw_picker(mut win, mut scene, screen.state, window)
             live.overlay = .Some(move screen)
             live.overlay_dirty = false
         }
@@ -1161,7 +1136,7 @@ priv fn wait_for_input(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Con
     let wait = if live.overlay is .Some(_) {
         MAX_WAIT_MS
     } else {
-        show_wait(live.terminal, input.window, drained, changed, now)
+        show_wait(live.terminal, input.size(), drained, changed, now)
     }
     if !typed.is_empty() { wait = 0u64 }
     if live.overlay is .None && !live.terminal.ended && live.terminal.fit.waiting() { wait = std.num.min(wait, RESIZE_NS / 1_000_000) }
@@ -1192,7 +1167,7 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
     }
 
     // 2. What the program printed. Stop to draw now and then, even if it never stops printing.
-    let output = read_output(mut win, mut rex, mut live.terminal, mut live.state, mut live.watches, input.window)?
+    let output = read_output(mut win, mut rex, mut live.terminal, mut live.state, mut live.watches, input.size())?
     if output.ended {
         live.terminal.ended = true
         live.watches.control(win, rex)
@@ -1201,7 +1176,7 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
             .None => return .Gone,
         }
     }
-    if session_work_pending(mut live, mut rex)? || output.ended {
+    if session_work_pending(mut live, mut rex, input.size().1)? || output.ended {
         match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, mut typed, open)? {
             .Continue => {}
             outcome => return outcome,
@@ -1209,7 +1184,7 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
     }
 
     // 3. Draw it, or the picker over it while the picker is open.
-    let drawn = match draw_pass(mut live, mut win, mut scene, mut drawn_at, input.window) {
+    let drawn = match draw_pass(mut live, mut win, mut scene, mut drawn_at, input.size()) {
         .Some(drawn) => drawn,
         .None => return .Gone,
     }
@@ -1241,7 +1216,7 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
                 outcome => return outcome,
             }
             if live.terminal.block == before {
-                let g = bar_metrics(live.terminal, input.window)
+                let g = bar_metrics(live.terminal, input.size())
                 bar_cancel(mut live.terminal, g)
             }
         }
@@ -1420,14 +1395,14 @@ fn tabbar_pointer(mut t: Terminal, mut bar: brex.tabbar.State, tabs: [brex.layou
 }
 
 /// Gives one wheel event over the tab bar its scroll amount.
-fn tabbar_scroll(mut bar: brex.tabbar.State, tabs: [brex.layout.Tab], event: ui.engine.HostEvent, window_w: f32) -> bool {
-    let delta = (0.0 - event.a.to_f32() - event.b.to_f32()) / brex.picker.HOST_FIXED
-    if ui.engine.wheel_precise(event.mods) {
-        return brex.tabbar.State.track(mut bar, tabs, window_w, delta)
+fn tabbar_scroll(mut bar: brex.tabbar.State, tabs: [brex.layout.Tab], wheel: brex.input.Wheel, window_w: f32) -> bool {
+    match wheel {
+        .Points(delta) => brex.tabbar.State.track(mut bar, tabs, window_w, delta),
+        .Steps(step) => {
+            bar.carry = 0.0
+            brex.tabbar.State.scroll(mut bar, tabs, window_w, step)
+        }
     }
-    bar.carry = 0.0
-    let step = if delta > 0.0 { 1i64 } else if delta < 0.0 { -1i64 } else { 0i64 }
-    return brex.tabbar.State.scroll(mut bar, tabs, window_w, step)
 }
 
 fn bar_down(mut t: Terminal, g: brex.scrollbar.Metrics, x: f32, y: f32) -> bool {
@@ -1647,43 +1622,53 @@ fn resize(mut pane: ui.terminal.PaneState, cols: u64, rows: u64) {
 }
 
 /// What we must remember between events to understand the next one.
-priv struct Input {
-    events: buf<ui.engine.HostEvent>,
+pub struct Input {
+    reports: brex.input.Input, // the app window's events, size, and whether it reported it
     composed: buf<u8>,
     tracker: ui.terminal.InputTracker,
     pointer: (f32, f32),
-    window: (f32, f32),       // its size
-    window_reported: bool,    // the window has told us its size
-    used: bool,               // the current batch typed or clicked in the terminal
-    pending: u64,             // events in `events` not yet routed
-    at: u64,
+    used: bool, // the current batch typed or clicked in the terminal
 }
 
 fn Input.new(window: (f32, f32)) -> Input {
-    let none = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
     Input {
-        events: std.buf.filled<ui.engine.HostEvent>(MAX_EVENTS, none),
+        reports: brex.input.Input.new(window),
         composed: std.buf.filled<u8>(MAX_COMPOSED, 0),
         tracker: ui.terminal.InputTracker.new(),
         pointer: (0.0, 0.0),
-        window,
-        window_reported: false,
         used: false,
-        pending: 0u64,
-        at: 0u64,
     }
 }
 
-/// Polls up to `wait` ms for host events into the input buffer, resetting the batch.
-fn Input.poll(mut i: Input, win: ui.Window, wait: u64) needs { ui.WindowHost } {
-    let count = {
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut i.events, 0, MAX_EVENTS)
-        win.poll(wait, mut room)
-    }
-    i.pending = count
-    i.at = 0u64
+fn Input.reset_session(mut i: Input) {
+    brex.input.Input.skip_rest(mut i.reports)
+    i.composed = std.buf.filled<u8>(MAX_COMPOSED, 0)
+    i.tracker = ui.terminal.InputTracker.new()
+    i.pointer = (0.0, 0.0)
     i.used = false
 }
+
+/// Polls up to `wait` ms for host events into the reports buffer, resetting the batch.
+pub fn Input.poll(mut i: Input, win: ui.Window, wait: u64) needs { ui.WindowHost } {
+    brex.input.Input.poll(mut i.reports, win, wait)
+    i.used = false
+}
+
+priv fn Input.script(mut i: Input, events: [ui.engine.HostEvent]) {
+    brex.input.script_reports(mut i.reports, events)
+}
+
+pub fn Input.next(mut i: Input) -> Option<brex.input.Event> {
+    brex.input.Input.next(mut i.reports)
+}
+
+pub fn Input.size(i: Input) -> (f32, f32) { brex.input.Input.size(i.reports) }
+
+fn Input.skip_rest(mut i: Input) { brex.input.Input.skip_rest(mut i.reports) }
+
+fn Input.reported(i: Input) -> bool { brex.input.Input.reported(i.reports) }
+
+fn Input.mark_reported(mut i: Input) { brex.input.Input.mark_reported(mut i.reports) }
 
 priv enum Taken {
     Closed,
@@ -1699,16 +1684,15 @@ priv enum Taken {
 fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut t: Terminal, tabs: [brex.layout.Tab], mut bar: brex.tabbar.State, mut typed: std.bytes.Bytes, now: u64) -> Taken
     needs { ui.WindowHost } {
     let actions: Vec<ui.terminal.PaneAction> = []
-    while i.at < i.pending {
-        let event = ui.engine.HostEvent { t_ns: now, ..i.events[i.at] }
-        i.at += 1u64
-        if event.kind == ui.engine.EV_QUIT { return Taken.Closed }
+    while i.next() is .Some(next) {
+        let event = brex.input.Event {
+            raw: ui.engine.HostEvent { t_ns: now, ..next.raw },
+            decoded: next.decoded,
+        }
+        if event.raw.kind == ui.engine.EV_QUIT { return Taken.Closed }
 
-        if event.kind == ui.engine.EV_RESIZE {
+        if event.decoded is .Size { width, height } {
             // Only the drawing area changes here. The terminal follows once Rex has resized it.
-            let (width, height) = (event.a.to_f32() / brex.picker.HOST_FIXED, event.b.to_f32() / brex.picker.HOST_FIXED)
-            i.window = (width, height)
-            i.window_reported = true
             scene.input_with(mut t.pane, ui.Input.Resize { width, height }, draw_pane, on_nothing)
             t.pane.dirty = true
             if brex.tabbar.State.reveal(mut bar, tabs, width) {
@@ -1717,28 +1701,28 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
             continue
         }
 
-        if event.kind == ui.engine.EV_SCROLL && brex.tabbar.over(i.pointer.1) {
-            if tabbar_scroll(mut bar, tabs, event, i.window.0) {
+        if event.decoded is .Wheel(wheel) && brex.tabbar.over(i.pointer.1) {
+            if tabbar_scroll(mut bar, tabs, wheel, i.size().0) {
                 t.pane.dirty = true
             }
             continue
         }
 
-        if event.kind == ui.engine.EV_BLUR {
-            let g = bar_metrics(t, i.window)
+        if event.raw.kind == ui.engine.EV_BLUR {
+            let g = bar_metrics(t, i.size())
             bar_cancel(mut t, g)
         }
 
-        if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
-            i.pointer = (event.a.to_f32() / brex.picker.HOST_FIXED, event.b.to_f32() / brex.picker.HOST_FIXED)
-            let button = ui.engine.button_from_mods(event.mods)
-            match tabbar_pointer(mut t, mut bar, tabs, event.kind, button, i.pointer, i.window) {
+        if event.decoded is .Position { x, y } {
+            i.pointer = (x, y)
+            let button = ui.engine.button_from_mods(event.raw.mods)
+            match tabbar_pointer(mut t, mut bar, tabs, event.raw.kind, button, i.pointer, i.size()) {
                 .Pass => {}
                 .Handled => continue,
                 .Click(taken) => return taken,
             }
         }
-        match shortcuts.feed(brex.keys.event_to_bindings(event)) {
+        match shortcuts.feed(brex.keys.event_to_bindings(event.raw)) {
             .Wait | .Swallow => {}
             .Forward { events } => {
                 for forwarded in events {
@@ -1760,9 +1744,8 @@ fn Input.feed_pane(mut i: Input, win: ui.Window, mut t: Terminal, event: ui.engi
     let text = i.composed_text(win, event.kind)
     let (x, window_y) = i.pointer
     let y = brex.tabbar.pane_y(window_y)
-    let bar_fixed = (brex.tabbar.HEIGHT * brex.picker.HOST_FIXED).to_i32()
     let pane_event = if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
-        ui.engine.HostEvent { b: event.b - bar_fixed, ..event }
+        brex.input.shift_y(event, brex.tabbar.HEIGHT)
     } else {
         event
     }
@@ -1835,19 +1818,19 @@ priv fn apply_effect(
                 let _ = std.mem.replace(mut live.overlay, .None)
                 live.overlay_dirty = false
                 shortcuts.clear_picker()
-                restore_terminal_scene(mut scene, mut live.terminal.pane, input.window)
+                restore_terminal_scene(mut scene, mut live.terminal.pane, input.size())
                 live.terminal.pane.dirty = true
             } else {
                 let sessions = rex.attach_all()?
                 let _ = rex.take_sessions_changed()
-                let screen = brex.picker.PickScreen { state: brex.picker.State.new(), window: input.window }
-                let _ = set_picker_sessions(mut screen, move sessions)
+                let screen = brex.picker.PickScreen { state: brex.picker.State.new() }
+                let _ = set_picker_sessions(mut screen, move sessions, input.size().1)
                 let _ = brex.picker.State.set_text(mut screen.state, "")
                 let _ = brex.picker.State.clear_message(mut screen.state)
                 let _ = brex.picker.State.select_session(mut screen.state, live.state.session)
-                let _ = brex.picker.State.reveal(mut screen.state, screen.window.1)
+                let _ = brex.picker.State.reveal(mut screen.state, input.size().1)
                 shortcuts.clear_picker()
-                size_pick_scene(mut scene, input.window)
+                size_pick_scene(mut scene, input.size())
                 live.overlay = .Some(move screen)
                 live.overlay_dirty = true
             }
@@ -2252,6 +2235,12 @@ test "bar pointer events are swallowed, a pane drag passes through, and no selec
         assert t.bar.active()
         assert !bar_pointer(mut t, g, ui.engine.EV_DOWN, g.zone_left() - 1.0, 20.0)
     }
+}
+
+namespace brex.input
+
+priv fn script_reports(mut i: brex.input.Input, events: [ui.engine.HostEvent]) {
+    script(mut i, events)
 }
 
 namespace brex.rex
@@ -3292,10 +3281,8 @@ test "keys before a shortcut reach the old block, keys after reach the new one" 
         }
         let release = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
         let events: [ui.engine.HostEvent; 5] = [text_host('a'), prefix, release, text_host('c'), text_host('b')]
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 5u64)
-        for n in 0u64..5u64 { room[n] = events[n] }
-        input.pending = 5u64
-        input.window_reported = true
+        input.script(events)
+        input.mark_reported()
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3364,9 +3351,7 @@ test "a shortcut alone does not take the terminal over" {
             b: letter.to_i32(),
             t_ns: 0u64,
         }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = event
-        input.pending = 1u64
+        input.script([event])
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3412,9 +3397,7 @@ test "client actions from a server action run against the view each one leaves" 
             b: letter.to_i32(),
             t_ns: 0u64,
         }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = event
-        input.pending = 1u64
+        input.script([event])
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3479,9 +3462,7 @@ test "a refused write before a shortcut rereads the view and carries on" {
             t_ns: 0u64,
         }
         let events: [ui.engine.HostEvent; 2] = [text_host('a'), shortcut]
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
-        for n in 0u64..2u64 { room[n] = events[n] }
-        input.pending = 2u64
+        input.script(events)
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3542,9 +3523,7 @@ test "a session lost while flushing keys closes the window without an error" {
             t_ns: 0u64,
         }
         let events: [ui.engine.HostEvent; 2] = [text_host('a'), shortcut]
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
-        for n in 0u64..2u64 { room[n] = events[n] }
-        input.pending = 2u64
+        input.script(events)
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3584,9 +3563,7 @@ test "closing the window reports why following ended" {
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
         let input = brex.window.Input.new((300.0, 160.0))
         let close = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = close
-        input.pending = 1u64
+        input.script([close])
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3630,8 +3607,8 @@ test "the picker arms a fresh Rex wake every time it starts" {
         let poll = brex.rex.ControlPoll.open(c)?
         defer poll.close()
 
-        let screen = brex.picker.PickScreen { state: brex.picker.State.new(), window: (320.0, 240.0) }
-        let input = brex.window.PickInput.new()
+        let screen = brex.picker.PickScreen { state: brex.picker.State.new() }
+        let input = brex.window.Input.new((320.0, 240.0))
         let scene = ui.Scene.open<brex.window.Nothing>(512, 320.0, 240.0)
         defer scene.close()
         scene.prefer(.Instant)
@@ -3678,9 +3655,7 @@ test "a swap moves the window watches to the new stream" {
             b: letter.to_i32(),
             t_ns: 0u64,
         }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = shortcut
-        input.pending = 1u64
+        input.script([shortcut])
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3733,9 +3708,7 @@ test "blur abandons a half-typed shortcut sequence and drops its keys" {
         }
         let blur = ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
         let events: [ui.engine.HostEvent; 3] = [prefix, blur, text_host('c')]
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 3u64)
-        for n in 0u64..3u64 { room[n] = events[n] }
-        input.pending = 3u64
+        input.script(events)
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3780,9 +3753,7 @@ test "blur resets shortcut repeat state" {
             t_ns: 0u64,
         }
         let events: [ui.engine.HostEvent; 3] = [shortcut, blur, repeat]
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 3u64)
-        for n in 0u64..3u64 { room[n] = events[n] }
-        input.pending = 3u64
+        input.script(events)
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3817,10 +3788,8 @@ test "a changed keymap hash reloads and sends held sequence keys to the terminal
             b: 0,
             t_ns: 0u64,
         }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = prefix
-        input.pending = 1u64
-        input.window_reported = true
+        input.script([prefix])
+        input.mark_reported()
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3883,10 +3852,8 @@ test "an unchanged keymap hash keeps shortcuts and their held keys" {
             b: 0,
             t_ns: 0u64,
         }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = prefix
-        input.pending = 1u64
-        input.window_reported = true
+        input.script([prefix])
+        input.mark_reported()
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -3929,14 +3896,7 @@ test "an unchanged keymap hash keeps shortcuts and their held keys" {
 }
 
 priv fn pointer_event(kind: u32, x: f32, y: f32) -> ui.engine.HostEvent {
-    let fixed: f32 = brex.picker.HOST_FIXED
-    ui.engine.HostEvent {
-        kind,
-        mods: 0u32,
-        a: (x * fixed).to_i32(),
-        b: (y * fixed).to_i32(),
-        t_ns: 0u64,
-    }
+    ui.engine.HostEvent { kind, mods: 0u32, a: brex.input.fixed(x), b: brex.input.fixed(y), t_ns: 0u64 }
 }
 
 priv fn scroll_event(a: i32, b: i32) -> ui.engine.HostEvent {
@@ -3948,14 +3908,7 @@ priv fn precise_scroll_event(a: i32, b: i32) -> ui.engine.HostEvent {
 }
 
 priv fn resize_event(width: f32, height: f32) -> ui.engine.HostEvent {
-    let fixed: f32 = brex.picker.HOST_FIXED
-    ui.engine.HostEvent {
-        kind: ui.engine.EV_RESIZE,
-        mods: 0u32,
-        a: (width * fixed).to_i32(),
-        b: (height * fixed).to_i32(),
-        t_ns: 0u64,
-    }
+    ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: brex.input.fixed(width), b: brex.input.fixed(height), t_ns: 0u64 }
 }
 
 priv fn tabs_view(revision: u64, active: str, ids: [str]) -> SessionView {
@@ -3998,9 +3951,7 @@ priv fn take_pointer_bar(mut t: brex.window.Terminal, tabs: [brex.layout.Tab], m
     let bindings: Vec<brex.keys.Binding> = []
     let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
     let input = brex.window.Input.new(window)
-    let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, events.len())
-    for n in 0u64..events.len() { room[n] = events[n] }
-    input.pending = events.len()
+    input.script(events)
 
     let win = ui.Window.headless(.Dark)
     defer win.close()
@@ -4094,9 +4045,7 @@ test "a reported resize gives the scene the whole window height" {
         defer t.close()
         let window: (f32, f32) = (300.0, 160.0)
         let input = brex.window.Input.new((300.0, 120.0))
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1)
-        room[0] = pointer_event(ui.engine.EV_RESIZE, window.0, window.1)
-        input.pending = 1u64
+        input.script([resize_event(window.0, window.1)])
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
         let win = ui.Window.headless(.Dark)
@@ -4187,10 +4136,10 @@ test "clicking the session name opens the picker with the current session highli
         t.block = "b1"
         let input = brex.window.Input.new((300.0, 160.0))
         let y = brex.tabbar.HEIGHT / 2.0
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
-        room[0] = pointer_event(ui.engine.EV_DOWN, 10.0, y)
-        room[1] = pointer_event(ui.engine.EV_UP, 10.0, y)
-        input.pending = 2u64
+        input.script([
+            pointer_event(ui.engine.EV_DOWN, 10.0, y),
+            pointer_event(ui.engine.EV_UP, 10.0, y),
+        ])
 
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
@@ -4211,7 +4160,7 @@ test "clicking the session name opens the picker with the current session highli
                     .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "s",
                     _ => assert false,
                 }
-                assert screen.window == (300.0, 160.0)
+                assert input.size() == (300.0, 160.0)
             }
             .None => assert false,
         }
@@ -4258,10 +4207,8 @@ test "keys typed before clicking the session name reach the terminal first" {
             pointer_event(ui.engine.EV_UP, 10.0, y),
             text_host('d'),
         ]
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 4u64)
-        for n in 0u64..4u64 { room[n] = events[n] }
-        input.pending = 4u64
-        input.window_reported = true
+        input.script(events)
+        input.mark_reported()
 
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
@@ -4568,10 +4515,8 @@ test "clicking a tab focuses its window by id and keys follow the blocks" {
             pointer_event(ui.engine.EV_UP, 160.0, y),
             text_host('b'),
         ]
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 4u64)
-        for n in 0u64..4u64 { room[n] = events[n] }
-        input.pending = 4u64
-        input.window_reported = true
+        input.script(events)
+        input.mark_reported()
 
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
@@ -4634,10 +4579,8 @@ test "the new tab button opens a tab in the focused block's directory" {
             pointer_event(ui.engine.EV_DOWN, plus_x, y),
             pointer_event(ui.engine.EV_UP, plus_x, y),
         ]
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
-        for n in 0u64..2u64 { room[n] = events[n] }
-        input.pending = 2u64
-        input.window_reported = true
+        input.script(events)
+        input.mark_reported()
 
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
@@ -4685,9 +4628,7 @@ test "clicking a tab or + leaves terminal input unused" {
         let y = brex.tabbar.HEIGHT / 2.0
 
         let input = brex.window.Input.new((300.0, 160.0))
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = pointer_event(ui.engine.EV_DOWN, 160.0, y)
-        input.pending = 1u64
+        input.script([pointer_event(ui.engine.EV_DOWN, 160.0, y)])
         let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut t, tabs, mut bar, mut typed, 0u64)
         match taken {
             .SelectTab(window_id) => assert window_id == "w2",
@@ -4696,9 +4637,7 @@ test "clicking a tab or + leaves terminal input unused" {
         assert !input.used
 
         let plus = brex.window.Input.new((300.0, 160.0))
-        let room2: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut plus.events, 0, 1u64)
-        room2[0] = pointer_event(ui.engine.EV_DOWN, 300.0 - brex.tabbar.PLUS_WIDTH / 2.0, y)
-        plus.pending = 1u64
+        plus.script([pointer_event(ui.engine.EV_DOWN, 300.0 - brex.tabbar.PLUS_WIDTH / 2.0, y)])
         let taken2 = brex.window.Input.take(mut plus, mut shortcuts, mut win, mut scene, mut t, tabs, mut bar, mut typed, 0u64)
         assert taken2 is .NewTab
         assert !plus.used
@@ -4822,10 +4761,10 @@ test "clicks on a scrolled tab strip give the id of the tab drawn there" {
 
         for n in 0u64..4u64 {
             let input = brex.window.Input.new((300.0, 160.0))
-            let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
-            room[0] = pointer_event(ui.engine.EV_DOWN, xs[n], y)
-            room[1] = pointer_event(ui.engine.EV_UP, xs[n], y)
-            input.pending = 2u64
+            input.script([
+                pointer_event(ui.engine.EV_DOWN, xs[n], y),
+                pointer_event(ui.engine.EV_UP, xs[n], y),
+            ])
             let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut t, tabs, mut bar, mut typed, 0u64)
             match taken {
                 .SelectTab(window_id) => assert window_id == want[n],
@@ -4955,15 +4894,12 @@ test "closing the picker after a resize brings the active tab into view" {
             b: 0,
             t_ns: 0u64,
         }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
-        room[0] = resize_event(300.0, 160.0)
-        room[1] = escape
-        input.pending = 2u64
-        input.window_reported = true
+        input.script([resize_event(300.0, 160.0), escape])
+        input.mark_reported()
 
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let overlay = brex.picker.PickScreen { state: brex.picker.State.new(), window: (500.0, 160.0) }
+        let overlay = brex.picker.PickScreen { state: brex.picker.State.new() }
         let live = brex.window.Live { state, terminal: t, watches: brex.window.Watches { wakes: [] }, overlay: .Some(move overlay) }
         defer win.close()
         defer live.terminal.close()
@@ -4971,7 +4907,7 @@ test "closing the picker after a resize brings the active tab into view" {
         let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64, gone_open)?
         assert driven is .Continue
         assert live.overlay is .None
-        assert input.window == (300.0, 160.0)
+        assert input.size() == (300.0, 160.0)
         assert live.state.tabs_bar.first == 3u64
         assert live.terminal.pane.dirty
     }
@@ -5016,9 +4952,7 @@ test "closing the picker without a resize keeps the tab strip scroll" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let typed = std.bytes.Bytes.new()
         let input = brex.window.Input.new((300.0, 160.0))
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = shortcut
-        input.pending = 1u64
+        input.script([shortcut])
         let live = brex.window.Live { state, terminal: t, watches: brex.window.Watches { wakes: [] } }
         defer win.close()
         defer live.terminal.close()
@@ -5031,8 +4965,7 @@ test "closing the picker without a resize keeps the tab strip scroll" {
         }
         assert live.state.tabs_bar.first == 1u64
 
-        input.at = 0u64
-        input.pending = 1u64
+        input.script([shortcut])
         let closed = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64, gone_open)?
         assert closed is .Continue
         assert live.overlay is .None
@@ -5060,10 +4993,8 @@ test "clicking a missing tab refreshes the view and continues without errors" {
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
         let input = brex.window.Input.new((300.0, 160.0))
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        room[0] = pointer_event(ui.engine.EV_DOWN, 50.0, brex.tabbar.HEIGHT / 2.0)
-        input.pending = 1u64
-        input.window_reported = true
+        input.script([pointer_event(ui.engine.EV_DOWN, 50.0, brex.tabbar.HEIGHT / 2.0)])
+        input.mark_reported()
 
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
@@ -5246,10 +5177,11 @@ test "Gone returns to the picker with empty text, while Closed quits" {
         let _ = brex.picker.State.set_sessions(mut state, move initial)
         let _ = brex.picker.State.set_text(mut state, "notes")
         let _ = brex.picker.State.set_message(mut state, "oops\nagain")
-        let screen = brex.picker.PickScreen { state, window: (300.0, 160.0) }
+        let screen = brex.picker.PickScreen { state }
         let overlay: Option<brex.picker.PickScreen> = .None
+        let size: (f32, f32) = (300.0, 160.0)
 
-        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", mut overlay,
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", mut overlay, size,
             brex.window.SessionOutcome.Gone)?
         match next {
             brex.window.WindowNext.Picker => {}
@@ -5265,7 +5197,7 @@ test "Gone returns to the picker with empty text, while Closed quits" {
             .None => assert false,
         }
 
-        let next_closed = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", mut overlay,
+        let next_closed = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", mut overlay, size,
             brex.window.SessionOutcome.Closed)?
         match next_closed {
             brex.window.WindowNext.Quit => {}
@@ -5287,9 +5219,10 @@ test "a session opened by name leads to the picker on Gone and quits on Closed" 
         let state = brex.picker.State.new()
         let _ = brex.picker.State.set_text(mut state, "typed")
         let _ = brex.picker.State.set_message(mut state, "refused\nnow")
-        let screen = brex.picker.PickScreen { state, window: (300.0, 160.0) }
+        let screen = brex.picker.PickScreen { state }
         let overlay: Option<brex.picker.PickScreen> = .None
-        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "typed", mut overlay,
+        let size: (f32, f32) = (300.0, 160.0)
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "typed", mut overlay, size,
             brex.window.SessionOutcome.Gone)?
         match next {
             brex.window.WindowNext.Picker => {}
@@ -5299,12 +5232,119 @@ test "a session opened by name leads to the picker on Gone and quits on Closed" 
         assert screen.state.message == ""
 
         let _ = brex.picker.State.set_text(mut screen.state, "typed")
-        let closed = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "typed", mut overlay,
+        let closed = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "typed", mut overlay, size,
             brex.window.SessionOutcome.Closed)?
         match closed {
             brex.window.WindowNext.Quit => {}
             _ => assert false,
         }
+    }
+}
+
+test "a resize seen by a session is the size of the picker that comes after it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let sessions = "{\"sessions\":[{\"session_id\":\"s1\",\"label\":\"one\"},{\"session_id\":\"s2\",\"label\":\"two\"},{\"session_id\":\"s3\",\"label\":\"three\"},{\"session_id\":\"s4\",\"label\":\"four\"}]}"
+        let (c, server) = test_replies([ok(1, sessions)])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+
+        let input = brex.window.Input.new((300.0, 160.0))
+        input.script([resize_event(420.0, 112.0)])
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let typed = std.bytes.Bytes.new()
+        let bar = brex.tabbar.State.new()
+        let tabs: Vec<brex.layout.Tab> = []
+        let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut t, tabs, mut bar, mut typed, 0u64)
+        assert taken is .Done
+        assert input.size() == (420.0, 112.0)
+
+        let state = brex.picker.State.new()
+        let initial: Vec<brex.rex.Session> = [
+            brex.rex.Session { session_id: "s1", label: "one" },
+            brex.rex.Session { session_id: "s2", label: "two" },
+            brex.rex.Session { session_id: "s3", label: "three" },
+            brex.rex.Session { session_id: "s4", label: "four" },
+        ]
+        let _ = brex.picker.State.set_sessions(mut state, move initial)
+        let _ = brex.picker.State.select_session(mut state, "s4")
+        let screen = brex.picker.PickScreen { state }
+        let overlay: Option<brex.picker.PickScreen> = .None
+
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "old", mut overlay, input.size(),
+            brex.window.SessionOutcome.Gone)?
+        assert next is .Picker
+        assert scene.slab.v.vw == 420.0
+        assert scene.slab.v.vh == 112.0
+        assert screen.state.first == 3u64
+    }
+}
+
+test "a resize in the picker is the size of the session that comes after it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let view = std.json.encode(view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]))
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let win = ui.Window.open(300.0, 160.0, "picker resize", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let watches = brex.window.Watches { wakes: [] }
+        defer watches.clear()
+
+        let screen = brex.picker.PickScreen { state: brex.picker.State.new() }
+        let sessions: Vec<brex.rex.Session> = [brex.rex.Session { session_id: "s", label: "dev" }]
+        let _ = brex.picker.State.set_sessions(mut screen.state, move sessions)
+        let input = brex.window.Input.new((300.0, 160.0))
+        assert win.post_event(ui.engine.EV_RESIZE, 0u32, brex.input.fixed(420.0), brex.input.fixed(112.0))
+        assert win.post_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0)
+
+        let replies: Vec<Vec<str>> = [[ok(1, "{\"view\":$view}")]]
+        let next = scope {
+            let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                serve_replies(server, replies)?
+            }
+            let result: Result<brex.window.WindowNext, brex.rex.Error> = try brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)
+            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+                .Ok(seen) => seen,
+                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+            }
+            assert seen.len() == 1u64
+            result?
+        }
+        assert input.size() == (420.0, 112.0)
+        match next {
+            brex.window.WindowNext.Session { session_id, window_seen, .. } => {
+                assert session_id == "s"
+                assert window_seen
+            }
+            _ => assert false,
+        }
+
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        defer t.close()
+        let (window, scene_size) = brex.window.session_size(mut win, t, true, mut input)
+        assert window == (420.0, 112.0)
+        assert scene_size == window
     }
 }
 
@@ -5334,7 +5374,7 @@ test "a list-change event with the picker closed sends no extra work and does no
         defer live.terminal.close()
 
         assert brex.rex.Control.pending(c)
-        assert !brex.window.session_work_pending(mut live, mut c)?
+        assert !brex.window.session_work_pending(mut live, mut c, 160.0)?
         assert !brex.rex.Control.pending(c)
         assert !live.overlay_dirty
         assert c.next_id == 1u64
@@ -5374,7 +5414,7 @@ test "an open picker over a terminal follows session-list changes and keeps its 
         let _ = brex.picker.State.set_sessions(mut pick, move initial)
         let _ = brex.picker.State.set_text(mut pick, "o")
         let _ = brex.picker.State.move_by(mut pick, 1)
-        let overlay = brex.picker.PickScreen { state: pick, window: (300.0, 160.0) }
+        let overlay = brex.picker.PickScreen { state: pick }
         let live = brex.window.Live {
             state,
             terminal: t,
@@ -5383,7 +5423,7 @@ test "an open picker over a terminal follows session-list changes and keeps its 
         }
         defer live.terminal.close()
 
-        assert !brex.window.session_work_pending(mut live, mut c)?
+        assert !brex.window.session_work_pending(mut live, mut c, 160.0)?
         assert live.overlay_dirty
         expect_sent(server, "session.list", "{}")
         match live.overlay {
@@ -5451,10 +5491,7 @@ test "the session shortcut opens the picker over the terminal and keys go only t
             b: letter.to_i32(),
             t_ns: 0u64,
         }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
-        room[0] = shortcut
-        room[1] = text_host('a')
-        input.pending = 2u64
+        input.script([shortcut, text_host('a')])
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -5491,10 +5528,7 @@ test "the session shortcut opens the picker over the terminal and keys go only t
         assert typed.is_empty()
         expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
 
-        let closing: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
-        closing[0] = shortcut
-        input.at = 0u64
-        input.pending = 1u64
+        input.script([shortcut])
         let closed = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64, gone_open)?
         assert closed is .Continue
         assert live.overlay is .None
@@ -5512,11 +5546,7 @@ test "choosing another session in the overlay attaches it before detaching the o
         let shortcut = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: raw_ctrl() | HOST_SHIFT, a: 0, b: letter.to_i32(), t_ns: 0u64 }
         let down = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_DOWN, b: 0, t_ns: 0u64 }
         let enter = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ENTER, b: 0, t_ns: 0u64 }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 3u64)
-        room[0] = shortcut
-        room[1] = down
-        room[2] = enter
-        input.pending = 3u64
+        input.script([shortcut, down, enter])
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -5567,11 +5597,7 @@ test "a refused choice in the overlay keeps the old session and shows the refusa
         let shortcut = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: raw_ctrl() | HOST_SHIFT, a: 0, b: letter.to_i32(), t_ns: 0u64 }
         let down = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_DOWN, b: 0, t_ns: 0u64 }
         let enter = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ENTER, b: 0, t_ns: 0u64 }
-        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 3u64)
-        room[0] = shortcut
-        room[1] = down
-        room[2] = enter
-        input.pending = 3u64
+        input.script([shortcut, down, enter])
 
         let pane = brex.older.new_pane(24, 80)
         let aged = brex.older.opened(pane)
@@ -5778,15 +5804,14 @@ test "a session ending under the open picker keeps its text and highlight" {
             .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "u",
             _ => assert false,
         }
-        let overlay = brex.picker.PickScreen { state, window: (300.0, 160.0) }
-        let screen = brex.picker.PickScreen { state: brex.picker.State.new(), window: (320.0, 180.0) }
+        let overlay = brex.picker.PickScreen { state }
+        let screen = brex.picker.PickScreen { state: brex.picker.State.new() }
         let kept: Option<brex.picker.PickScreen> = .Some(move overlay)
 
         let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", mut kept,
-            brex.window.SessionOutcome.Gone)?
+            (320.0, 180.0), brex.window.SessionOutcome.Gone)?
         assert next is .Picker
         assert screen.state.text == "o"
-        assert screen.window == (320.0, 180.0)
         match brex.picker.State.selected(screen.state) {
             .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "u",
             _ => assert false,
