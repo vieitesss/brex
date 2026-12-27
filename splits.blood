@@ -107,10 +107,21 @@ pub fn Splits.set_focus(mut s: Splits, mut win: ui.Window, focused: bool, now: u
     sync_focus(mut s, mut win, now)
 }
 
-/// Feeds one host event to the focused terminal, if the focused block has one.
+/// Returns the block under a point in app window points.
+pub fn Splits.block_at(s: Splits, x: f32, y: f32) -> Option<str> {
+    match block_index(s.slots, x, y) {
+        .Some(ix) => .Some(s.slots[ix].block_id.clone()),
+        .None => .None,
+    }
+}
+
+/// Feeds one host event to the focused terminal, or to the block under a pointer event.
 pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
-    if is_pointer_event(event.kind) { return }
+    if is_pointer_event(event.kind) {
+        route_pointer(mut s, mut win, event, pointer, now)
+        return
+    }
 
     for i in 0u64..s.slots.len_linear() {
         if s.slots[i].focused {
@@ -127,6 +138,87 @@ pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.Hos
             return
         }
     }
+}
+
+priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let (px, py) = pointer
+    if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_UP {
+        if holder_index(s.slots) is .Some(ix) {
+            send_pointer(mut s, ix, mut win, event, pointer, now)
+            return
+        }
+    }
+
+    match block_index(s.slots, px, py) {
+        .Some(ix) => {
+            clear_other_hover(mut s, ix, px, py)
+            send_pointer(mut s, ix, mut win, event, pointer, now)
+        }
+        .None => clear_other_hover(mut s, s.slots.len_linear(), px, py),
+    }
+}
+
+priv fn send_pointer(mut s: Splits, ix: u64, mut win: ui.Window, event: ui.engine.HostEvent,
+    pointer: (f32, f32), now: u64) needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    if !s.slots[ix].terminal || s.slots[ix].live is .None { return }
+
+    let (px, py) = pointer
+    let live = std.mem.replace(mut s.slots[ix].live, .None)
+    match move live {
+        .Some(t) => {
+            let took = match event.kind {
+                ui.engine.EV_DOWN => brex.terminal.Terminal.pointer_to_bar(mut t, event.kind, px, py),
+                ui.engine.EV_MOVE => brex.terminal.Terminal.pointer_to_bar(mut t, event.kind, px, py),
+                ui.engine.EV_UP => brex.terminal.Terminal.pointer_to_bar(mut t, event.kind, px, py),
+                _ => false,
+            }
+            if !took { brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now) }
+            put_live(mut s, ix, move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn clear_other_hover(mut s: Splits, keep: u64, px: f32, py: f32)
+    needs { std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        if i == keep || s.slots[i].live is .None { continue }
+
+        let live = std.mem.replace(mut s.slots[i].live, .None)
+        match move live {
+            .Some(t) => {
+                if !brex.terminal.Terminal.holds_pointer(t) {
+                    if brex.terminal.Terminal.pointer_to_bar(mut t, ui.engine.EV_MOVE, px, py) {}
+                }
+                put_live(mut s, i, move t)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn holder_index(slots: Vec<Slot>) -> Option<u64> {
+    for i in 0u64..slots.len_linear() {
+        match slots[i].live {
+            .Some(t) => {
+                if brex.terminal.Terminal.holds_pointer(t) { return .Some(i) }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn block_index(slots: Vec<Slot>, x: f32, y: f32) -> Option<u64> {
+    for i in 0u64..slots.len_linear() {
+        if inside(slots[i].rect, x, y) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn inside(rect: brex.terminal.Rect, x: f32, y: f32) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
 priv fn is_pointer_event(kind: u32) -> bool {
@@ -304,6 +396,119 @@ priv fn test_splits_unsent(s: brex.splits.Splits, block: str) -> str {
             .None => "",
         },
         .None => "",
+    }
+}
+
+priv fn test_splits_pointer_event(kind: u32, x: f32, y: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: 0u32, a: brex.input.fixed(x), b: brex.input.fixed(y), t_ns: 0u64 }
+}
+
+priv fn test_splits_scroll_event(a: i32, b: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a, b, t_ns: 0u64 }
+}
+
+priv fn test_splits_at(s: brex.splits.Splits, x: f32, y: f32, id: str) -> bool {
+    match s.block_at(x, y) {
+        .Some(found) => found == id,
+        .None => false,
+    }
+}
+
+priv fn test_splits_clear_redraw(mut s: brex.splits.Splits, block: str)
+    needs { std.sys.Net, std.sys.Random } {
+    let live = brex.splits.take_slot_live(mut s, block)
+    match move live {
+        .Some(t) => {
+            test_clear_redraw(mut t)
+            brex.splits.put_slot_live(mut s, block, move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn test_splits_needs_redraw(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => brex.terminal.Terminal.needs_redraw(t),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_open_older(mut s: brex.splits.Splits, block: str)
+    needs { std.sys.Net, std.sys.Random } {
+    let live = brex.splits.take_slot_live(mut s, block)
+    match move live {
+        .Some(t) => {
+            test_open_older(mut t)
+            brex.splits.put_slot_live(mut s, block, move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn test_splits_bar_grab(s: brex.splits.Splits, block: str) -> (f32, f32) {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => {
+                let g = test_bar_metrics(t)
+                let r = s.slots[ix].rect
+                (r.x + g.zone_left() + 1.0, r.y + g.thumb_top() + 2.0)
+            }
+            .None => (0.0, 0.0),
+        },
+        .None => (0.0, 0.0),
+    }
+}
+
+priv fn test_splits_bar_active(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_bar_active(t),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_bar_captured(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_bar_captured(t),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_bar_dragging(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_bar_dragging(t),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_selecting(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_selecting(t),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_has_selection(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_has_selection(t),
+            .None => false,
+        },
+        .None => false,
     }
 }
 
@@ -498,5 +703,197 @@ test "update keeps shown terminals, moves them, and asks to open new ones" {
         ])
         let reopen = s.update(mut win, back, 0u64)
         assert reopen.len() == 1u64 && reopen[0] == "b"
+    }
+}
+
+test "pointer events go to the block under the point without changing focus" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 100.0, 136.0)
+        let rect_b = test_splits_rect(101.0, 24.0, 99.0, 136.0)
+        let rect_n = test_splits_rect(201.0, 24.0, 99.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+            test_splits_block("n", "notes", false, false, rect_n),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "b", "\u{1b}[?1000h\u{1b}[?1006h")
+
+        assert test_splits_at(s, 50.0, 80.0, "a")
+        assert test_splits_at(s, 150.0, 80.0, "b")
+        assert test_splits_at(s, 250.0, 80.0, "n")
+        assert s.block_at(100.5, 80.0) is .None
+        assert s.block_at(50.0, 10.0) is .None
+
+        let in_b: (f32, f32) = (121.0, 44.0)
+        let press_b = test_splits_pointer_event(ui.engine.EV_DOWN, in_b.0, in_b.1)
+        s.feed_event(mut win, press_b, in_b, 0u64)
+        let b_pressed = test_splits_unsent(s, "b")
+        assert b_pressed != ""
+        assert test_splits_unsent(s, "a") == ""
+
+        let release_b = test_splits_pointer_event(ui.engine.EV_UP, in_b.0, in_b.1)
+        s.feed_event(mut win, release_b, in_b, 0u64)
+        let b_released = test_splits_unsent(s, "b")
+        assert b_released != b_pressed
+
+        let wheel_b = test_splits_scroll_event(0, 640)
+        s.feed_event(mut win, wheel_b, in_b, 0u64)
+        let b_wheeled = test_splits_unsent(s, "b")
+        assert b_wheeled != b_released
+
+        let in_n: (f32, f32) = (221.0, 44.0)
+        let press_n = test_splits_pointer_event(ui.engine.EV_DOWN, in_n.0, in_n.1)
+        s.feed_event(mut win, press_n, in_n, 0u64)
+        assert test_splits_unsent(s, "b") == b_wheeled
+        assert test_splits_unsent(s, "a") == ""
+
+        s.feed_event(mut win, test_splits_text('q'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "q"
+        assert test_splits_unsent(s, "b") == b_wheeled
+    }
+}
+
+test "a scrollbar stops looking hovered when the pointer leaves its block" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+
+        let (gx, gy) = test_splits_bar_grab(s, "a")
+        let over_bar = test_splits_pointer_event(ui.engine.EV_MOVE, gx, gy)
+        s.feed_event(mut win, over_bar, (gx, gy), 0u64)
+        assert test_splits_bar_active(s, "a")
+        assert !test_splits_bar_active(s, "b")
+
+        test_splits_clear_redraw(mut s, "a")
+        let in_gap = test_splits_pointer_event(ui.engine.EV_MOVE, 150.5, 80.0)
+        s.feed_event(mut win, in_gap, (150.5, 80.0), 0u64)
+        assert !test_splits_bar_active(s, "a")
+        assert test_splits_needs_redraw(s, "a")
+
+        let over_bar_again = test_splits_pointer_event(ui.engine.EV_MOVE, gx, gy)
+        s.feed_event(mut win, over_bar_again, (gx, gy), 0u64)
+        assert test_splits_bar_active(s, "a")
+
+        test_splits_clear_redraw(mut s, "a")
+        let in_b: (f32, f32) = (200.0, 80.0)
+        let over_b = test_splits_pointer_event(ui.engine.EV_MOVE, in_b.0, in_b.1)
+        s.feed_event(mut win, over_b, in_b, 0u64)
+        assert !test_splits_bar_active(s, "a")
+        assert test_splits_needs_redraw(s, "a")
+        assert !test_splits_bar_active(s, "b")
+    }
+}
+
+test "a selection drag started in one block keeps the pointer until release" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "a", "alpha beta gamma\r\ndelta epsilon zeta\r\none two three\r\nfour five six\r\n")
+        test_splits_feed(mut s, "b", "other terminal text\r\n")
+
+        let start: (f32, f32) = (10.0, 40.0)
+        let down = test_splits_pointer_event(ui.engine.EV_DOWN, start.0, start.1)
+        s.feed_event(mut win, down, start, 0u64)
+        assert test_splits_selecting(s, "a")
+        assert !test_splits_selecting(s, "b")
+
+        let over_b: (f32, f32) = (171.0, 40.0)
+        let moved = test_splits_pointer_event(ui.engine.EV_MOVE, over_b.0, over_b.1)
+        s.feed_event(mut win, moved, over_b, 0u64)
+        assert test_splits_selecting(s, "a")
+        assert test_splits_has_selection(s, "a")
+        assert !test_splits_selecting(s, "b")
+        assert !test_splits_has_selection(s, "b")
+
+        let up = test_splits_pointer_event(ui.engine.EV_UP, over_b.0, over_b.1)
+        s.feed_event(mut win, up, over_b, 0u64)
+        assert !test_splits_selecting(s, "a")
+        assert test_splits_has_selection(s, "a")
+        assert !test_splits_selecting(s, "b")
+        assert !test_splits_has_selection(s, "b")
+    }
+}
+
+test "a scrollbar drag started in one block keeps the pointer until release" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+
+        let (gx, gy) = test_splits_bar_grab(s, "a")
+        assert gx > rect_a.x && gy > rect_a.y
+        let down = test_splits_pointer_event(ui.engine.EV_DOWN, gx, gy)
+        s.feed_event(mut win, down, (gx, gy), 0u64)
+        assert test_splits_bar_dragging(s, "a")
+        assert test_splits_bar_captured(s, "a")
+        assert !test_splits_bar_captured(s, "b")
+
+        let over_b: (f32, f32) = (200.0, 80.0)
+        let moved = test_splits_pointer_event(ui.engine.EV_MOVE, over_b.0, over_b.1)
+        s.feed_event(mut win, moved, over_b, 0u64)
+        assert test_splits_bar_dragging(s, "a")
+        assert test_splits_bar_captured(s, "a")
+        assert !test_splits_bar_captured(s, "b")
+
+        let up = test_splits_pointer_event(ui.engine.EV_UP, over_b.0, over_b.1)
+        s.feed_event(mut win, up, over_b, 0u64)
+        assert !test_splits_bar_dragging(s, "a")
+        assert !test_splits_bar_captured(s, "a")
+        assert !test_splits_bar_captured(s, "b")
+
+        s.feed_event(mut win, test_splits_text('q'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "q"
+        assert test_splits_unsent(s, "b") == ""
     }
 }
