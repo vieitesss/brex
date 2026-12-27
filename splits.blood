@@ -2,6 +2,9 @@
 namespace brex.splits
 
 priv const MAX_WAIT_MS: u64 = 1_000
+priv const LINE_FAINT: f32 = 0.20
+priv const LINE_FOCUS: f32 = 0.65
+priv const LABEL_TINT: f32 = 0.85
 
 /// One block the active tab shows and the terminal attached to it, if any.
 priv struct Slot {
@@ -13,6 +16,7 @@ priv struct Slot {
     priv live: Option<brex.terminal.Terminal> = .None,
     priv told_focus: bool = true,
     priv drained: bool = true,
+    priv sized: Option<brex.terminal.Rect> = .None,
 }
 
 /// What reading every terminal left: whether all output drained and which blocks ended.
@@ -36,6 +40,8 @@ pub struct Splits {
     priv pending_keys: Vec<str> = [],
     priv pointer_block: Option<str> = .None,
     priv read_cursor: u64 = 0,
+    priv dirty: bool = false,
+    priv laid_out: bool = false,
 }
 
 pub fn Splits.new() -> Splits {
@@ -48,16 +54,18 @@ pub fn Splits.new() -> Splits {
 pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown, now: u64) -> Vec<str>
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let lines = shown.lines.clone()
+    let old_lines = std.mem.replace(mut s.lines, lines)
     let old_slots: Vec<Slot> = std.mem.replace(mut s.slots, Vec.new_linear<Slot>())
     let next: Vec<Slot> = Vec.new_linear<Slot>()
     let open: Vec<str> = []
 
     for block in shown.blocks {
         let old_ix: Option<u64> = if block.terminal { slot_index(old_slots, block.block_id) } else { .None }
-        let live_and_told: (Option<brex.terminal.Terminal>, bool, bool) = if old_ix is .Some(ix) {
+        let live_and_told: (Option<brex.terminal.Terminal>, bool, bool, Option<brex.terminal.Rect>) = if old_ix is .Some(ix) {
             let kept = std.mem.replace(mut old_slots[ix].live, .None)
             let told = old_slots[ix].told_focus
             let drained = old_slots[ix].drained
+            let sized = old_slots[ix].sized
             match move kept {
                 .Some(t) => {
                     if !same_rect(block.rect, old_slots[ix].rect) {
@@ -65,14 +73,14 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
                         brex.terminal.Terminal.window_reported(mut t)
                         brex.terminal.Terminal.redraw(mut t)
                     }
-                    (.Some(move t), told, drained)
+                    (.Some(move t), told, drained, sized)
                 }
-                .None => (.None, true, true)
+                .None => (.None, true, true, .None)
             }
         } else {
-            (.None, true, true)
+            (.None, true, true, .None)
         }
-        let (live, told, drained) = live_and_told
+        let (live, told, drained, sized) = live_and_told
 
         let slot = Slot {
             block_id: block.block_id.clone(),
@@ -83,16 +91,21 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
             live: move live,
             told_focus: told,
             drained,
+            sized,
         }
         if slot.terminal && slot.live is .None { open.push(slot.block_id.clone()) }
         next.push_linear(move slot)
     }
 
+    if layout_differs(old_slots, next, old_lines, s.lines) {
+        if s.laid_out { s.dirty = true }
+    }
+    s.laid_out = true
+
     let empty = std.mem.replace(mut s.slots, move next)
     close_slots(move empty)
     drop_slots(mut s, move old_slots)
     adopt_pending(mut s)
-    s.lines = lines
     sync_focus(mut s, mut win, now)
     return open
 }
@@ -113,6 +126,7 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
                 .None => {}
             }
             s.slots[ix].told_focus = wanted
+            s.slots[ix].sized = .None
             adopt_pending(mut s)
             return
         }
@@ -161,8 +175,9 @@ pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.Hos
     }
 }
 
-/// Whether any shown terminal needs a frame drawn.
+/// Whether any shown terminal or the block layout needs a frame drawn.
 pub fn Splits.needs_redraw(s: Splits) -> bool {
+    if s.dirty { return true }
     for i in 0u64..s.slots.len_linear() {
         match s.slots[i].live {
             .Some(t) => {
@@ -172,6 +187,150 @@ pub fn Splits.needs_redraw(s: Splits) -> bool {
         }
     }
     false
+}
+
+/// Asks for a frame even though no terminal changed, such as after the tab bar changed.
+pub fn Splits.request_redraw(mut s: Splits) { s.dirty = true }
+
+/// Prepares every live terminal's snapshot for the frame the caller is about to draw.
+pub fn Splits.prepare_frames(mut s: Splits, mut win: ui.Window)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        let live = std.mem.replace(mut s.slots[i].live, .None)
+        match move live {
+            .Some(t) => {
+                brex.terminal.Terminal.prepare_frame(mut t, mut win)
+                put_live(mut s, i, move t)
+            }
+            .None => {}
+        }
+    }
+    s.dirty = false
+}
+
+/// Marks every live terminal as presented after the frame was shown.
+pub fn Splits.presented(mut s: Splits) needs { std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        let live = std.mem.replace(mut s.slots[i].live, .None)
+        match move live {
+            .Some(t) => {
+                brex.terminal.Terminal.presented(mut t)
+                put_live(mut s, i, move t)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Tells each live terminal the size of its block's rectangle whenever the rectangle changed.
+pub fn Splits.resize_drawings<Msg: std.Clone + std.Storable>(mut s: Splits, mut scene: ui.Scene<Msg>)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].live is .None { continue }
+        let rect = s.slots[i].rect
+        match s.slots[i].sized {
+            .Some(done) => if same_rect(done, rect) { continue }
+            .None => {}
+        }
+        let live = std.mem.replace(mut s.slots[i].live, .None)
+        match move live {
+            .Some(t) => {
+                brex.terminal.Terminal.resize_drawing(mut t, mut scene, rect.width, rect.height)
+                put_live(mut s, i, move t)
+                s.slots[i].sized = .Some(rect)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Draws all shown blocks, each clipped to its own rectangle, with the separation lines between them.
+pub fn Splits.draw<Msg>(s: Splits, mut v: ui.View<Msg>) {
+    let (fg, bg) = palette(s)
+    let area_style = v.style(ui.Style { bg: .Some(bg), ..ui.Style.plain() })
+    let block_style = v.style(ui.Style { clip_children: true, bg: .Some(bg), ..ui.Style.plain() })
+    let label = ui.Color.over_srgb(bg, fg, LABEL_TINT)
+    let label_style = v.style(ui.Style.plain().with_color(label).with_font(ui.Font.sized(brex.terminal.FONT_SIZE, ui.FACE_REGULAR)))
+    let faint = ui.Color.over_srgb(bg, fg, LINE_FAINT)
+    let strong = ui.Color.over_srgb(bg, fg, LINE_FOCUS)
+
+    v.stack("brex_splits", ui.Box { style: area_style, ..ui.Box.fill() }, { mut v =>
+        draw_lines(s, faint, strong, mut v)
+        for i in 0u64..s.slots.len_linear() {
+            draw_slot(s.slots[i], i, block_style, label_style, mut v)
+        }
+    })
+}
+
+priv fn palette(s: Splits) -> (ui.Color, ui.Color) {
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].focused && s.slots[i].live is .Some(_) {
+            match s.slots[i].live {
+                .Some(t) => return brex.terminal.Terminal.colors(t),
+                .None => {}
+            }
+        }
+    }
+    let theme = ui.terminal.Theme.dark()
+    let fg = ui.terminal.srgb_to_ui(theme.fg, 1.0)
+    let bg = ui.terminal.srgb_to_ui(theme.bg, 1.0)
+    (fg, bg)
+}
+
+priv fn draw_lines<Msg>(s: Splits, faint: ui.Color, strong: ui.Color, mut v: ui.View<Msg>) {
+    for line in s.lines {
+        let mark = if touches_focused(s, line) { strong } else { faint }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(line.x, line.y - brex.tabbar.HEIGHT, line.width, line.height),
+            fill: mark,
+            radius: 0.0,
+            pin_x: ui.Pin.Start,
+            pin_y: ui.Pin.Start,
+        })
+    }
+}
+
+priv fn touches_focused(s: Splits, line: brex.terminal.Rect) -> bool {
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].focused && touches(line, s.slots[i].rect) { return true }
+    }
+    false
+}
+
+priv fn touches(line: brex.terminal.Rect, block: brex.terminal.Rect) -> bool {
+    let overlap_x = line.x < block.x + block.width && line.x + line.width > block.x
+    let overlap_y = line.y < block.y + block.height && line.y + line.height > block.y
+    let beside = (line.x == block.x + block.width || line.x + line.width == block.x) && overlap_y
+    let above = (line.y == block.y + block.height || line.y + line.height == block.y) && overlap_x
+    beside || above
+}
+
+priv fn draw_slot<Msg>(slot: Slot, i: u64, block_style: ui.StyleId, label_style: ui.StyleId, mut v: ui.View<Msg>) {
+    let left = slot.rect.x
+    let top = slot.rect.y - brex.tabbar.HEIGHT
+
+    v.col_at("brex_block_slot", i, ui.Box.fill(), { mut v =>
+        v.spacer("brex_block_top", ui.Sizing.Fixed { pt: 0.0 }, ui.Sizing.Fixed { pt: top })
+        v.row("brex_block_line", ui.Box { h: ui.Sizing.Fixed { pt: slot.rect.height } }, { mut v =>
+            v.spacer("brex_block_left", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: slot.rect.height })
+            v.col_at("brex_block", i, ui.Box {
+                style: block_style,
+                w: ui.Sizing.Fixed { pt: slot.rect.width },
+                h: ui.Sizing.Fixed { pt: slot.rect.height },
+                align: ui.Align.Center,
+                justify: ui.Justify.Center,
+            }, { mut v =>
+                if slot.terminal {
+                    match slot.live {
+                        .Some(t) => brex.terminal.Terminal.draw_named(t, i, mut v),
+                        .None => {}
+                    }
+                } else {
+                    v.text("brex_block_label", slot.label, label_style)
+                }
+            })
+        })
+    })
 }
 
 /// Reads every live terminal within one shared time limit, rotating which one goes first.
@@ -542,6 +701,22 @@ priv fn same_rect(a: brex.terminal.Rect, b: brex.terminal.Rect) -> bool {
     a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
 }
 
+priv fn layout_differs(old: Vec<Slot>, next: Vec<Slot>, old_lines: Vec<brex.terminal.Rect>, new_lines: Vec<brex.terminal.Rect>) -> bool {
+    if old.len_linear() != next.len_linear() { return true }
+    if old_lines.len() != new_lines.len() { return true }
+    for i in 0u64..old.len_linear() {
+        if old[i].block_id != next[i].block_id { return true }
+        if old[i].label != next[i].label { return true }
+        if old[i].terminal != next[i].terminal { return true }
+        if old[i].focused != next[i].focused { return true }
+        if !same_rect(old[i].rect, next[i].rect) { return true }
+    }
+    for i in 0u64..old_lines.len() {
+        if !same_rect(old_lines[i], new_lines[i]) { return true }
+    }
+    false
+}
+
 namespace brex.rex
 
 priv fn test_splits_rect(x: f32, y: f32, width: f32, height: f32) -> brex.terminal.Rect {
@@ -591,6 +766,18 @@ priv fn test_splits_feed(mut s: brex.splits.Splits, block: str, text: str)
     match move live {
         .Some(t) => {
             test_feed(mut t, text)
+            brex.splits.put_slot_live(mut s, block, move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn test_splits_feed_shown(mut s: brex.splits.Splits, block: str, text: str)
+    needs { std.sys.Net, std.sys.Random } {
+    let live = brex.splits.take_slot_live(mut s, block)
+    match move live {
+        .Some(t) => {
+            test_feed_shown(mut t, text)
             brex.splits.put_slot_live(mut s, block, move t)
         }
         .None => {}
@@ -1836,5 +2023,78 @@ test "loading skips an ended terminal" {
 
         let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
         assert resize_b.contains("\"block_id\":\"b\"")
+    }
+}
+
+@derive(Copy) priv enum TestSplitsMsg { Never }
+
+@derive(Copy) priv struct TestSplitsApp {}
+
+priv fn test_splits_app_draw(s: brex.splits.Splits, mut v: ui.View<TestSplitsMsg>) {
+    v.col("test_splits_screen", ui.Box.fill(), { mut v =>
+        v.spacer("test_splits_bar", ui.Sizing.Fill, ui.Sizing.Fixed { pt: brex.tabbar.HEIGHT })
+        v.col("test_splits_area", ui.Box.fill(), { mut v =>
+            brex.splits.Splits.draw(s, mut v)
+        })
+    })
+}
+
+priv fn test_splits_run_text(scene: ui.Scene<TestSplitsMsg>, fb: ui.engine.FrameBuffers, i: u64) -> str {
+    let run = fb.runs[i]
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    let off = run.byte_off.to_u64()
+    let len = run.byte_len.to_u64()
+    std.text.from_utf8_lossy(bytes[off..off + len])
+}
+
+test "draws all blocks of the active tab in one frame, each in its own rectangle" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed_shown(mut s, "a", "alpha")
+        test_splits_feed_shown(mut s, "b", "beta")
+        s.prepare_frames(mut win)
+
+        let _ = scene.step_host_text_with(TestSplitsApp {}, mut win, win.host_text(), {
+            |_app: TestSplitsApp, mut v: ui.View<TestSplitsMsg>| {
+                test_splits_app_draw(s, mut v)
+            }
+        })
+        let fb = ui.engine.FrameBuffers.new()
+        fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+        ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+
+        let saw_a = false
+        let saw_b = false
+        for i in 0u64..fb.runs.len() {
+            let text = test_splits_run_text(scene, fb, i)
+            let r: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].rect)
+            if text.contains("alpha") {
+                saw_a = true
+                assert r[0u64] >= 0.0 && r[0u64] + r[2u64] <= 150.0
+                assert r[1u64] >= 24.0 && r[1u64] + r[3u64] <= 160.0
+            }
+            if text.contains("beta") {
+                saw_b = true
+                assert r[0u64] >= 151.0 && r[0u64] + r[2u64] <= 300.0
+                assert r[1u64] >= 24.0 && r[1u64] + r[3u64] <= 160.0
+            }
+        }
+        assert saw_a && saw_b
     }
 }
