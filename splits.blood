@@ -836,6 +836,16 @@ priv fn test_splits_clear_redraw(mut s: brex.splits.Splits, block: str)
     }
 }
 
+priv fn test_splits_hidden_rows(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_hidden_rows(t),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
 priv fn test_splits_needs_redraw(s: brex.splits.Splits, block: str) -> bool {
     match brex.splits.slot_index(s.slots, block) {
         .Some(ix) => match s.slots[ix].live {
@@ -2098,3 +2108,298 @@ test "draws all blocks of the active tab in one frame, each in its own rectangle
         assert saw_a && saw_b
     }
 }
+
+priv fn test_splits_render(s: brex.splits.Splits, mut win: ui.Window, mut scene: ui.Scene<TestSplitsMsg>)
+    needs { ui.WindowHost } {
+    let _ = scene.step_host_text_with(TestSplitsApp {}, mut win, win.host_text(), {
+        |_app: TestSplitsApp, mut v: ui.View<TestSplitsMsg>| {
+            test_splits_app_draw(s, mut v)
+        }
+    })
+}
+
+priv fn test_splits_frame(s: brex.splits.Splits, mut win: ui.Window, mut scene: ui.Scene<TestSplitsMsg>)
+    -> ui.engine.FrameBuffers needs { ui.WindowHost } {
+    test_splits_render(s, mut win, mut scene)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    fb
+}
+
+priv fn test_splits_run_clip(fb: ui.engine.FrameBuffers, i: u64) -> [f32; 4] {
+    let raw: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].clip)
+    if (fb.runs[i].align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+        let ix = raw[0u64].to_bits().to_u64()
+        if ix < fb.clips.len() {
+            return std.simd.f32x4.to_array(fb.clips[ix].rect)
+        }
+    }
+    raw
+}
+
+priv fn test_splits_line_sum(fb: ui.engine.FrameBuffers, y: f32) -> f32 {
+    for q in fb.quads {
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        if (r[0u64] - 0.0).abs() < 0.01 && (r[1u64] - y).abs() < 0.01 && (r[2u64] - 300.0).abs() < 0.01 && (r[3u64] - 1.0).abs() < 0.01 {
+            let f: [f16; 4] = std.simd.f16x4.to_array(q.fill)
+            return f[0u64].to_f32() + f[1u64].to_f32() + f[2u64].to_f32()
+        }
+    }
+    -1.0
+}
+
+test "a wide terminal is clipped to its own rectangle" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 40))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed_shown(mut s, "a", "widewidewidewidewidewidewidewidewidewide")
+        test_splits_feed_shown(mut s, "b", "beta")
+        s.prepare_frames(mut win)
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let saw_wide = false
+        for i in 0u64..fb.runs.len() {
+            let text = test_splits_run_text(scene, fb, i)
+            if text.contains("widewide") {
+                saw_wide = true
+                let r: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].rect)
+                let clip = test_splits_run_clip(fb, i)
+                assert r[2u64] > 150.0
+                assert clip[0u64] >= 0.0 && clip[0u64] + clip[2u64] <= 150.0
+            }
+            if text.contains("beta") {
+                let clip = test_splits_run_clip(fb, i)
+                assert clip[0u64] >= 151.0 && clip[0u64] + clip[2u64] <= 300.0
+            }
+        }
+        assert saw_wide
+    }
+}
+
+test "separator lines follow the focused block and one block has no mark" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 300.0, 45.0)
+        let rect_b = test_splits_rect(0.0, 70.0, 300.0, 45.0)
+        let rect_c = test_splits_rect(0.0, 116.0, 300.0, 44.0)
+        let line_a = test_splits_rect(0.0, 69.0, 300.0, 1.0)
+        let line_b = test_splits_rect(0.0, 115.0, 300.0, 1.0)
+        let lines: Vec<brex.terminal.Rect> = [line_a, line_b]
+
+        let shown_a = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, true, rect_a),
+                test_splits_block("b", "b", false, false, rect_b),
+                test_splits_block("c", "c", false, false, rect_c),
+            ],
+            lines: lines.clone(),
+        }
+        assert s.update(mut win, shown_a, 0u64).len() == 0u64
+        let fb_a = test_splits_frame(s, mut win, mut scene)
+        let top_a = test_splits_line_sum(fb_a, 69.0)
+        let bottom_a = test_splits_line_sum(fb_a, 115.0)
+        assert top_a > bottom_a && top_a > 0.0 && bottom_a > 0.0
+
+        let shown_c = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, false, rect_a),
+                test_splits_block("b", "b", false, false, rect_b),
+                test_splits_block("c", "c", false, true, rect_c),
+            ],
+            lines: lines.clone(),
+        }
+        assert s.update(mut win, shown_c, 0u64).len() == 0u64
+        let scene_c = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene_c.close()
+        let fb_c = test_splits_frame(s, mut win, mut scene_c)
+        let top_c = test_splits_line_sum(fb_c, 69.0)
+        let bottom_c = test_splits_line_sum(fb_c, 115.0)
+        assert bottom_c > top_c && top_c > 0.0 && bottom_c > 0.0
+
+        let one = test_splits_shown([test_splits_block("only", "only", false, true, test_splits_rect(0.0, 24.0, 300.0, 136.0))])
+        assert s.update(mut win, one, 0u64).len() == 0u64
+        let scene_one = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene_one.close()
+        let fb_one = test_splits_frame(s, mut win, mut scene_one)
+        assert test_splits_line_sum(fb_one, 69.0) < 0.0 && test_splits_line_sum(fb_one, 115.0) < 0.0
+    }
+}
+
+test "a non-terminal block shows its label centred" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let shown = test_splits_shown([test_splits_block("only", "build notes", false, true, test_splits_rect(0.0, 24.0, 300.0, 136.0))])
+        assert s.update(mut win, shown, 0u64).len() == 0u64
+        let fb = test_splits_frame(s, mut win, mut scene)
+
+        let saw_label = false
+        for i in 0u64..fb.runs.len() {
+            if test_splits_run_text(scene, fb, i) == "build notes" {
+                saw_label = true
+                let r: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].rect)
+                let cx = r[0u64] + r[2u64] * 0.5
+                let cy = r[1u64] + r[3u64] * 0.5
+                assert cx > 100.0 && cx < 200.0
+                assert cy > 60.0 && cy < 124.0
+            }
+        }
+        assert saw_label
+    }
+}
+
+test "layout changes and explicit requests ask for a redraw, and unchanged ones do not" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let line = test_splits_rect(150.0, 24.0, 1.0, 136.0)
+
+        let initial = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, true, rect_a),
+                test_splits_block("b", "b", false, false, rect_b),
+            ],
+            lines: [line],
+        }
+        assert s.update(mut win, initial, 0u64).len() == 0u64
+        assert !s.needs_redraw()
+
+        let same = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, true, rect_a),
+                test_splits_block("b", "b", false, false, rect_b),
+            ],
+            lines: [line],
+        }
+        assert s.update(mut win, same, 0u64).len() == 0u64
+        assert !s.needs_redraw()
+
+        let moved_focus = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, false, rect_a),
+                test_splits_block("b", "b", false, true, rect_b),
+            ],
+            lines: [line],
+        }
+        assert s.update(mut win, moved_focus, 0u64).len() == 0u64
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+
+        let renamed = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "renamed", false, false, rect_a),
+                test_splits_block("b", "b", false, true, rect_b),
+            ],
+            lines: [line],
+        }
+        assert s.update(mut win, renamed, 0u64).len() == 0u64
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+
+        let moved_line = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "renamed", false, false, rect_a),
+                test_splits_block("b", "b", false, true, rect_b),
+            ],
+            lines: [test_splits_rect(149.0, 24.0, 1.0, 136.0)],
+        }
+        assert s.update(mut win, moved_line, 0u64).len() == 0u64
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+
+        let moved_block = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "renamed", false, false, rect_a),
+                test_splits_block("b", "b", false, true, test_splits_rect(152.0, 24.0, 148.0, 136.0)),
+            ],
+            lines: [test_splits_rect(149.0, 24.0, 1.0, 136.0)],
+        }
+        assert s.update(mut win, moved_block, 0u64).len() == 0u64
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+
+        s.request_redraw()
+        assert s.needs_redraw()
+        s.presented()
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+    }
+}
+
+test "frames prepare and present every terminal and resize only blocks whose rectangle changed" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        assert !test_splits_hidden_rows(s, "a") && !test_splits_hidden_rows(s, "b")
+        s.prepare_frames(mut win)
+        assert test_splits_hidden_rows(s, "a") && test_splits_hidden_rows(s, "b")
+        s.presented()
+        assert !test_splits_hidden_rows(s, "a") && !test_splits_hidden_rows(s, "b")
+
+        s.resize_drawings(mut scene)
+        test_splits_clear_redraw(mut s, "a")
+        test_splits_clear_redraw(mut s, "b")
+        let moved = test_splits_shown([
+            test_splits_block("a", "a", true, true, test_splits_rect(0.0, 24.0, 120.0, 136.0)),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, moved, 0u64).len() == 0u64
+        test_splits_clear_redraw(mut s, "a")
+        test_splits_clear_redraw(mut s, "b")
+        s.resize_drawings(mut scene)
+        assert test_splits_needs_redraw(s, "a")
+        assert !test_splits_needs_redraw(s, "b")
+    }
+}
+
