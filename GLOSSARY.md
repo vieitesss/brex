@@ -4,16 +4,16 @@ A Rex client for Linux with its own window.
 
 ## Language
 
-**Window**:
-brex's own window on the desktop. It shows one session.
-_Avoid_: using it for a Rex window, which is a **Tab**
+**App window**:
+brex's own window on the desktop. It shows one **Session**.
+_Avoid_: window on its own
 
-**Tab**:
-One Rex window of a session, holding one or more **Blocks**.
-_Avoid_: window
+**Window**:
+One Rex window of a **Session**, holding one or more **Blocks**. The tab bar shows each as a tab.
+_Avoid_: using it for the **App window**
 
 **Block**:
-One pane of a **Tab**, usually a terminal.
+One pane of a **Window**, usually a terminal.
 _Avoid_: pane, split
 
 **Focus**:
@@ -21,9 +21,13 @@ The **Block** that receives the keys. Rex keeps one per session, shared by all i
 _Avoid_: active block, selection
 
 **Session**:
-A named set of **Tabs** that Rex keeps running. A **Window** shows one at a time.
+A named set of **Windows** that Rex keeps running. An **App window** shows one at a time.
 _Avoid_: workspace, project
 
 **Session picker**:
-The list in a **Window** for opening, creating and switching **Sessions**.
+The list in an **App window** for opening, creating and switching **Sessions**.
 _Avoid_: session list, switcher
+
+**Last session**:
+The **Session** that an **App window** most recently opened or switched to.
+_Avoid_: recent session, default session
