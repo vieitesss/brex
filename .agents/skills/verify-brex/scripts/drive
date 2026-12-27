@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# Drives a real brex window in a hidden sway, against a private Rex server.
+# Run `drive help` for the commands. RUN=NAME picks the instance, so several can coexist.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO=$(git -C "$HERE" rev-parse --show-toplevel)
+RUN=${RUN:-default}
+[[ $RUN =~ ^[A-Za-z0-9_-]{1,24}$ ]] || { echo "drive: bad RUN name: $RUN" >&2; exit 2; }
+
+D=/tmp/brex-verify-$UID/$RUN # short: a Unix socket path has a 107-byte limit
+REX_SOCKET=$D/run/rex/server.sock
+TMUX_BIN=/usr/bin/tmux # the mise shim needs the real HOME
+
+die() { echo "drive: $*" >&2; exit 1; }
+need_run() { [ -f "$D/evidence-dir" ] || die "no instance '$RUN'; run: drive up"; }
+evidence() { cat "$D/evidence-dir"; }
+
+# Everything runs in this environment, which holds nothing of the user's session.
+isolated() { isolated_env; "${ENV[@]}" "$@"; }
+
+isolated_env() {
+  ENV=(env -i PATH="$PATH" LANG=C.UTF-8 TERM=xterm-256color SHELL=/bin/sh \
+    HOME="$D/home" XDG_CONFIG_HOME="$D/home/.config" XDG_RUNTIME_DIR="$D/run" \
+    REX_SERVER="unix://$REX_SOCKET" SWAYSOCK="$D/run/sway.sock" \
+    WAYLAND_DISPLAY="$(cat "$D/wayland" 2>/dev/null || true)" \
+    BREX_VERIFY_RUN="$D")
+}
+
+private_rex() {
+  [ -S "$REX_SOCKET" ] || die "no private Rex server; refusing to fall back to the user's"
+  isolated rex --autostart=false --server "unix://$REX_SOCKET" "$@"
+}
+
+user_sessions() { rex --autostart=false ls 2>/dev/null | sort || true; }
+
+# A recorded PID counts only while its command line names this run's directory. Not its
+# environment: Linux hides that for sway, which has a file capability.
+ours() {
+  local pid
+  pid=$(cat "$D/pid.$1" 2>/dev/null) || return 1
+  { tr '\0' ' ' <"/proc/$pid/cmdline" | grep -qF "$D/"; } 2>/dev/null
+}
+
+spawn() { # NAME COMMAND...
+  local name=$1
+  shift
+  isolated_env
+  # Not through `isolated`: a function in the background is a subshell, and $! would name that.
+  "${ENV[@]}" setsid "$@" </dev/null >"$D/$name.out" 2>"$D/$name.err" &
+  echo $! >"$D/pid.$name"
+}
+
+stop() {
+  local pid
+  ours "$1" || return 0
+  pid=$(cat "$D/pid.$1")
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 50); do ours "$1" || return 0; sleep 0.1; done
+  echo "drive: $1 ($pid) ignored SIGTERM; killing it" >&2
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+# Whatever else this run started and left behind, such as a clipboard holder or a shell.
+stop_leftovers() {
+  local file pid
+  for file in /proc/[0-9]*/environ; do
+    pid=${file//[^0-9]/}
+    if { tr '\0' '\n' <"$file" | grep -qxF "BREX_VERIFY_RUN=$D"; } 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+}
+
+wait_for() { # WHAT COMMAND...
+  local what=$1
+  shift
+  for _ in $(seq 100); do "$@" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  die "timed out waiting for $what; logs are in $D"
+}
+
+window_title() {
+  local pid
+  pid=$(cat "$D/pid.brex" 2>/dev/null) || return 1
+  isolated swaymsg -t get_tree | jq -er --argjson pid "$pid" '.. | objects | select(.pid? == $pid and .type? == "con") | .name'
+}
+
+cmd_up() {
+  [ ! -e "$D" ] || die "instance '$RUN' exists; run: drive down (or choose another RUN)"
+  for tool in mise rex sway swaymsg wtype grim jq python3 wl-copy wl-paste "$TMUX_BIN"; do
+    command -v "$tool" >/dev/null || die "missing tool: $tool"
+  done
+
+  mkdir -p "$D"/{run/rex,home/.config/rex,state,work}
+  chmod 700 "$D" "$D/run"
+  local ev="$REPO/.agents/reports/verify/$RUN-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$ev"
+  echo "$ev" >"$D/evidence-dir"
+  user_sessions >"$D/user-sessions"
+  cp "$HERE/init.lua" "$D/home/.config/rex/init.lua"
+  # Rex starts the account's login shell whatever SHELL says; these keep its setup wizard away.
+  echo "PS1='$ '; unsetopt PROMPT_SP" >"$D/home/.zshrc"
+  echo "PS1='$ '" >"$D/home/.bashrc"
+
+  (cd "$REPO" && mise exec -- blood build -o "$D/brex") || die "build failed"
+  { git -C "$REPO" rev-parse HEAD; git -C "$REPO" status --short; } >"$ev/revision.txt"
+
+  cat >"$D/sway.conf" <<CONF
+output HEADLESS-1 resolution 1000x700
+default_border none
+exec sh -c 'echo "$D/run/\$WAYLAND_DISPLAY" >$D/wayland.tmp && mv $D/wayland.tmp $D/wayland'
+CONF
+  spawn sway env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$D/sway.conf"
+  wait_for sway test -s "$D/wayland"
+
+  mkfifo "$D/pointer"
+  spawn pointer python3 -I "$HERE/pointer.py" "$D/pointer"
+  wait_for "the pointer" grep -q ready "$D/pointer.out"
+
+  spawn server rex server run --listen "unix://$REX_SOCKET" --state-dir "$D/state" --restore=false
+  wait_for "the Rex socket" test -S "$REX_SOCKET"
+  wait_for "the Rex server" private_rex ls
+
+  cmd_doctor
+  echo "evidence: $ev"
+}
+
+cmd_doctor() {
+  need_run
+  local bad=0
+  check() {
+    local what=$1
+    shift
+    if "$@" >/dev/null 2>&1; then echo "ok    $what"; else echo "FAIL  $what"; bad=1; fi
+  }
+  newest_source() { [ -z "$(find "$REPO" -maxdepth 1 -name '*.blood' -newer "$D/brex")" ]; }
+
+  check "sway runs" ours sway
+  check "sway answers" isolated swaymsg -t get_version
+  check "pointer runs" ours pointer
+  check "Rex server runs" ours server
+  check "Rex server answers on the private socket" private_rex ls
+  check "Rex config loads" private_rex config check
+  check "brex is newer than every source file" newest_source
+  if [ -f "$D/pid.brex" ]; then check "brex window is open" window_title; else echo "--    no brex window opened yet"; fi
+  return $bad
+}
+
+cmd_new() { # LABEL
+  need_run
+  private_rex new "$1" -c "$D/work"
+  wait_for "the shell in $1" prompt_shown "$1" # text typed before the prompt can be lost
+}
+
+prompt_shown() { private_rex capture -s "$1" --trim | grep -q '^\$'; }
+
+cmd_open() { # [NAME [TAB]]
+  need_run
+  ! ours brex || die "a brex window is already open; run: drive close"
+  spawn brex "$D/brex" window "$@"
+  for _ in $(seq 100); do
+    window_title 2>/dev/null && return 0
+    ours brex || die "brex exited: $(cat "$D/brex.err")"
+    sleep 0.1
+  done
+  die "brex opened no window: $(cat "$D/brex.err")"
+}
+
+cmd_title() {
+  need_run
+  ours brex || { echo "brex is not running; stderr: $(cat "$D/brex.err" 2>/dev/null)"; return 1; }
+  window_title
+}
+
+cmd_key() { # wtype arguments
+  need_run
+  ours brex || die "brex is not running"
+  isolated wtype -s 300 "$@" # wtype can lose a key sent before its keyboard is ready
+  sleep 0.5
+}
+
+cmd_pointer() {
+  need_run
+  ours pointer || die "the pointer is not running"
+  echo "$*" >"$D/pointer"
+  sleep 0.08
+}
+
+cmd_click() { cmd_pointer move "$1" "$2"; cmd_pointer down; cmd_pointer up; sleep 0.4; }
+
+cmd_shot() { # NAME
+  need_run
+  isolated grim "$(evidence)/$1.png"
+  echo "$(evidence)/$1.png"
+}
+
+cmd_view() { # SESSION
+  need_run
+  private_rex api call -s "$1" session.view | jq '. as $v | {
+    label, tabs: [(.windows // [])[] | {
+      tab: .label, active: (.window_id == $v.active_window_id),
+      blocks: ([.layers[].blocks[]?] | length), focused: .focused_block_id,
+      zoomed: .tiled_zoomed_block_id }] }'
+}
+
+cmd_log() { # NAME COMMAND...: runs a drive command, keeping it and its output as evidence
+  need_run
+  local file status=0
+  file="$(evidence)/$1.txt"
+  shift
+  echo "\$ drive $*" >>"$file"
+  "$0" "$@" > >(tee -a "$file") 2>&1 || status=$?
+  echo "[exit $status]" >>"$file"
+  return $status
+}
+
+cmd_down() {
+  need_run
+  local ev
+  ev=$(evidence)
+  isolated "$TMUX_BIN" -S "$D/run/tmux.sock" kill-server 2>/dev/null || true
+  for name in brex server pointer sway; do
+    stop "$name"
+    if [ -f "$D/$name.err" ]; then cp "$D/$name.err" "$ev/$name.stderr.log"; fi
+  done
+
+  stop_leftovers
+
+  user_sessions | diff "$D/user-sessions" - >"$ev/user-sessions.diff" \
+    || echo "note: the user's own Rex sessions changed during the run; see $ev/user-sessions.diff"
+  rm -rf "$D"
+  echo "evidence kept: $ev"
+}
+
+cmd_help() {
+  cat <<'HELP'
+drive up                    build brex; start sway, a pointer and a private Rex server
+drive doctor                read-only health check; exits 1 if anything is wrong
+drive new LABEL             create a session on the private server and wait for its shell
+drive open [NAME [TAB]]     run `brex window [NAME [TAB]]`; prints the window title
+drive close                 stop the brex window
+drive title                 window title, or why brex exited
+drive key ARGS...           type with wtype: text, -k Return, -M ctrl -M shift -k t -m shift -m ctrl
+drive click X Y             left click, in window points (the window is 1000x700)
+drive pointer CMD...        move X Y | down | up | rdown | rup | mdown | mup | wheel N | hwheel N
+drive clip                  print the hidden desktop's clipboard
+drive clip-set TEXT         set it
+drive shot NAME             screenshot into the evidence directory
+drive view SESSION          tabs, blocks, focus and zoom, from Rex
+drive capture SESSION       text of the focused terminal, from Rex
+drive rex ARGS...           rex CLI, on the private server only
+drive cli [ARGS...]         run `brex [ARGS...]` without a terminal, 5 s at most
+drive tmux ARGS...          tmux on a private socket, for `brex NAME` in a terminal
+drive stderr                what the brex window printed on stderr
+drive log NAME CMD...       run a drive command and append it with its output to NAME.txt
+drive evidence              print the evidence directory
+drive down                  stop everything this run started; evidence stays
+HELP
+}
+
+command=${1:-help}
+[ $# -eq 0 ] || shift
+case $command in
+  up | doctor | new | open | title | key | pointer | click | shot | view | log | down | help) "cmd_$command" "$@" ;;
+  close) need_run; stop brex; rm -f "$D/pid.brex" ;;
+  clip) need_run; isolated timeout 3 wl-paste -n ;;
+  clip-set) need_run; isolated wl-copy -- "$1" >/dev/null 2>&1 ;;
+  capture) need_run; private_rex capture -s "$1" --trim ;;
+  rex) need_run; private_rex "$@" </dev/null ;;
+  cli) need_run; isolated timeout 5 "$D/brex" "$@" </dev/null ;;
+  tmux) need_run; isolated "$TMUX_BIN" -S "$D/run/tmux.sock" -f /dev/null "$@" ;;
+  stderr) need_run; cat "$D/brex.err" ;;
+  evidence) need_run; evidence ;;
+  *) die "unknown command: $command (try: drive help)" ;;
+esac

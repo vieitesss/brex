@@ -1,0 +1,49 @@
+# Session picker
+
+The picker lists the sessions in a window. The user types to filter it, then opens a session or
+creates one with the typed name. It is the first screen of `brex window`, and it also opens over a
+session to switch to another.
+
+## Sub-features
+
+- `picker-start` shows the picker when no session is named.
+- `picker-empty` shows a hint when there are no sessions.
+- `picker-filter` narrows the list as the user types, ignoring case.
+- `picker-open` opens the highlighted or clicked session in the same window.
+- `picker-create` creates a session with the typed name and opens it.
+- `picker-switch` opens over a session and changes the window to another.
+- `picker-cancel` closes without changing anything.
+- `picker-live` follows sessions that others create or end.
+- `picker-return` comes back when the shown session ends.
+
+## How to get to it (user POV)
+
+- Run `brex window` with no name.
+- Press ctrl+shift+s in a window that shows a session.
+- End the session the window shows.
+
+## Driving it with drive
+
+Preconditions:
+
+- The baseline: sessions `alpha`, `beta` and `gamma`, and no window open.
+- For `picker-empty`, a fresh instance with no sessions.
+
+- **Empty.** On the fresh instance, run `$d open` and `$d shot empty`. The title is `brex` and the picture shows `Type a name to create a session.`
+- **Start.** Run `$d open` and `$d shot start`. The title is `brex`; the rows are `alpha` (highlighted), `beta`, `gamma`.
+- **Open with keys.** Run `$d key -k Down -k Return`, then `$d title`. It names `beta`.
+- **Switch by filter.** Run `$d key -M ctrl -M shift -k s -m shift -m ctrl`, `$d key GA`, `$d shot filter`. The rows are `gamma` (highlighted) and `Create “GA”`. Run `$d key -k Return`, then `$d title`. It names `gamma`.
+- **Switch by click.** Run `$d key -M ctrl -M shift -k s -m shift -m ctrl`, then `$d click 200 60`, then `$d title`. It names `alpha`.
+- **Cancel.** Open the picker with ctrl+shift+s again, then run `$d key -k Escape` and `$d title`. It still names `alpha`.
+- **Live list.** Open the picker again and run `$d new omega`, then `$d shot live`. An `omega` row appeared without a key press. Run `$d rex kill omega` and `$d shot live-gone`. The row is gone. Press Escape.
+- **Create.** Open the picker again and run `$d key delta -k Return`, then `$d title` and `$d rex ls`. The title names `delta`, and Rex lists it.
+- **Return.** Run `$d rex kill delta`, then `$d title`. It is `brex`, and the window is still open.
+- **Close.** Run `$d key -k Escape`, then `$d title`. It says brex is not running, with nothing on stderr.
+
+## Gotchas
+
+- Escape closes the picker when a session is behind it, but closes the whole window when none is.
+- Enter opens the first match. To create `be` while `beta` exists, move down to the create row first.
+- A name that matches a session exactly, including case, has no create row.
+- A killed session can leave the list before the next key arrives, so the refusal message is hard to
+  reach live. Report it as not reached.
