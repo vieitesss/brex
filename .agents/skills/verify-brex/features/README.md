@@ -39,7 +39,7 @@ details out.
 - [Tabs](./tabs.md): open, switch and close tabs with keys and the tab bar.
 - [Blocks](./blocks.md): split, move focus, zoom and close.
 - [Terminal](./terminal.md): typing, scrolling, the scrollbar, copy and paste.
-- [Command line](./command-line.md): the list, the terminal client, and errors.
+- [Opening](./opening.md): the last session, flags, errors, and Rex not running.
 
 Not mapped yet: resizing the window (the mouse assumes 1000x700), resizing blocks, sending keys,
 `session.select`, and other clients calling `client.perform`.

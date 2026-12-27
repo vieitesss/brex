@@ -10,7 +10,6 @@ RUN=${RUN:-default}
 
 D=/tmp/brex-verify-$UID/$RUN # short: a Unix socket path has a 107-byte limit
 REX_SOCKET=$D/run/rex/server.sock
-TMUX_BIN=/usr/bin/tmux # the mise shim needs the real HOME
 
 die() { echo "drive: $*" >&2; exit 1; }
 need_run() { [ -f "$D/evidence-dir" ] || die "no instance '$RUN'; run: drive up"; }
@@ -85,9 +84,14 @@ window_title() {
   isolated swaymsg -t get_tree | jq -er --argjson pid "$pid" '.. | objects | select(.pid? == $pid and .type? == "con") | .name'
 }
 
+cmd_app-id() {
+  need_run
+  isolated swaymsg -t get_tree | jq -er --argjson pid "$(cat "$D/pid.brex")" '.. | objects | select(.pid? == $pid and .type? == "con") | .app_id'
+}
+
 cmd_up() {
   [ ! -e "$D" ] || die "instance '$RUN' exists; run: drive down (or choose another RUN)"
-  for tool in mise rex sway swaymsg wtype grim jq python3 wl-copy wl-paste "$TMUX_BIN"; do
+  for tool in mise rex sway swaymsg wtype grim jq python3 wl-copy wl-paste; do
     command -v "$tool" >/dev/null || die "missing tool: $tool"
   done
 
@@ -117,12 +121,25 @@ CONF
   spawn pointer python3 -I "$HERE/pointer.py" "$D/pointer"
   wait_for "the pointer" grep -q ready "$D/pointer.out"
 
-  spawn server rex server run --listen "unix://$REX_SOCKET" --state-dir "$D/state" --restore=false
-  wait_for "the Rex socket" test -S "$REX_SOCKET"
-  wait_for "the Rex server" private_rex ls
+  start_server
 
   cmd_doctor
   echo "evidence: $ev"
+}
+
+start_server() {
+  spawn server rex server run --listen "unix://$REX_SOCKET" --state-dir "$D/state" --restore=false
+  wait_for "the Rex socket" test -S "$REX_SOCKET"
+  wait_for "the Rex server" private_rex ls
+}
+
+cmd_server() { # stop|start
+  need_run
+  case ${1:-} in
+    stop) stop server; rm -f "$REX_SOCKET" ;;
+    start) ! ours server || die "the server is already running"; start_server ;;
+    *) die "usage: drive server stop|start" ;;
+  esac
 }
 
 cmd_doctor() {
@@ -154,10 +171,10 @@ cmd_new() { # LABEL
 
 prompt_shown() { private_rex capture -s "$1" --trim | grep -q '^\$'; }
 
-cmd_open() { # [NAME [TAB]]
+cmd_open() { # [brex arguments]
   need_run
   ! ours brex || die "a brex window is already open; run: drive close"
-  spawn brex "$D/brex" window "$@"
+  spawn brex "$D/brex" "$@"
   for _ in $(seq 100); do
     window_title 2>/dev/null && return 0
     ours brex || die "brex exited: $(cat "$D/brex.err")"
@@ -218,7 +235,6 @@ cmd_down() {
   need_run
   local ev
   ev=$(evidence)
-  isolated "$TMUX_BIN" -S "$D/run/tmux.sock" kill-server 2>/dev/null || true
   for name in brex server pointer sway; do
     stop "$name"
     if [ -f "$D/$name.err" ]; then cp "$D/$name.err" "$ev/$name.stderr.log"; fi
@@ -237,8 +253,9 @@ cmd_help() {
 drive up                    build brex; start sway, a pointer and a private Rex server
 drive doctor                read-only health check; exits 1 if anything is wrong
 drive new LABEL             create a session on the private server and wait for its shell
-drive open [NAME [TAB]]     run `brex window [NAME [TAB]]`; prints the window title
+drive open [ARGS...]        run `brex [ARGS...]`, such as -s NAME -w TAB; prints the window title
 drive close                 stop the brex window
+drive app-id                the window's app ID
 drive title                 window title, or why brex exited
 drive key ARGS...           type with wtype: text, -k Return, -M ctrl -M shift -k t -m shift -m ctrl
 drive click X Y             left click, in window points (the window is 1000x700)
@@ -249,8 +266,8 @@ drive shot NAME             screenshot into the evidence directory
 drive view SESSION          tabs, blocks, focus and zoom, from Rex
 drive capture SESSION       text of the focused terminal, from Rex
 drive rex ARGS...           rex CLI, on the private server only
-drive cli [ARGS...]         run `brex [ARGS...]` without a terminal, 5 s at most
-drive tmux ARGS...          tmux on a private socket, for `brex NAME` in a terminal
+drive cli ARGS...           run `brex ARGS...` and wait for it to exit, 5 s at most
+drive server stop|start     stop the private Rex server, or start it again without its sessions
 drive stderr                what the brex window printed on stderr
 drive log NAME CMD...       run a drive command and append it with its output to NAME.txt
 drive evidence              print the evidence directory
@@ -261,14 +278,13 @@ HELP
 command=${1:-help}
 [ $# -eq 0 ] || shift
 case $command in
-  up | doctor | new | open | title | key | pointer | click | shot | view | log | down | help) "cmd_$command" "$@" ;;
+  up | doctor | new | open | title | app-id | server | key | pointer | click | shot | view | log | down | help) "cmd_$command" "$@" ;;
   close) need_run; stop brex; rm -f "$D/pid.brex" ;;
   clip) need_run; isolated timeout 3 wl-paste -n ;;
   clip-set) need_run; isolated wl-copy -- "$1" >/dev/null 2>&1 ;;
   capture) need_run; private_rex capture -s "$1" --trim ;;
   rex) need_run; private_rex "$@" </dev/null ;;
   cli) need_run; isolated timeout 5 "$D/brex" "$@" </dev/null ;;
-  tmux) need_run; isolated "$TMUX_BIN" -S "$D/run/tmux.sock" -f /dev/null "$@" ;;
   stderr) need_run; cat "$D/brex.err" ;;
   evidence) need_run; evidence ;;
   *) die "unknown command: $command (try: drive help)" ;;

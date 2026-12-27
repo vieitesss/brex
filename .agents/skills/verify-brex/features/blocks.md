@@ -19,7 +19,7 @@ closes it. brex shows only the block that has the focus and says which one it is
 
 Preconditions:
 
-- The baseline, then `$d open alpha`. The title says `block 1/1`.
+- The baseline, then `$d open -s alpha`. The title says `block 1/1`.
 
 - **Split right.** Run `$d key -M ctrl -k space -m ctrl v`, then `$d title`. It says `block 2/2`.
 - **Split down.** Run `$d key -M ctrl -k space -m ctrl -- -`, then `$d title` and `$d view alpha`. The title says `block 3/3`, and Rex shows one tab with 3 blocks.
