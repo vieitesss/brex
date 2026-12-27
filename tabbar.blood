@@ -33,19 +33,48 @@ pub enum Target {
     Plus,
 }
 
-/// Where the strip is scrolled, where the pointer is, the measured name width, and unused
-/// precise-scroll distance.
-@derive(Copy, Eq)
+/// What a left press on the bar hit, in the bar's terms.
+@derive(Eq)
+pub enum Clicked {
+    Tab(str),
+    Plus,
+    Name,
+}
+
+/// What one pointer event over the window did to the bar.
+pub struct PointerResult {
+    pub swallow: bool,
+    pub redraw: bool,
+    pub clicked: Option<Clicked>,
+}
+
+/// What the bar knows: its tabs, session name, width, scroll, pointer, and unused precise-scroll
+/// distance. The bar owns the rules for all of them.
 pub struct State {
-    pub first: u64,
-    pub pointer: Option<(f32, f32)>,
-    pub name_text_w: f32 = 0.0,
-    pub carry: f32 = 0.0,
+    tabs: Vec<brex.layout.Tab>,
+    name: str,
+    width: f32 = 0.0,
+    first: u64 = 0u64,
+    pointer: Option<(f32, f32)> = .None,
+    name_text_w: f32 = 0.0,
+    carry: f32 = 0.0,
 }
 
 pub fn State.new() -> State {
-    State { first: 0u64, pointer: .None }
+    State {
+        tabs: [],
+        name: "",
+        width: 0.0,
+        first: 0u64,
+        pointer: .None,
+        name_text_w: 0.0,
+        carry: 0.0,
+    }
 }
+
+pub fn State.first(s: State) -> u64 { s.first }
+
+pub fn State.name_width(s: State) -> f32 { s.name_text_w }
 
 /// One bar's layout: which tabs fit, their width, the name cell, and where `+` starts.
 @derive(Copy)
@@ -93,7 +122,7 @@ pub fn layout_named(count: u64, window_w: f32, first: u64, name_text_w: f32) -> 
 }
 
 /// Lays out the tabs that fit beside `+`, with no session name.
-pub fn layout(count: u64, window_w: f32, first: u64) -> Metrics {
+priv fn layout(count: u64, window_w: f32, first: u64) -> Metrics {
     layout_named(count, window_w, first, 0.0)
 }
 
@@ -116,42 +145,117 @@ pub fn Target.tab(t: Target) -> Option<u64> {
     }
 }
 
-/// The tab or name under the pointer, if any.
-pub fn State.hover(s: State, tabs: [brex.layout.Tab], window_w: f32) -> Target {
-    let m = if s.name_text_w > 0.0 {
-        layout_named(tabs.len(), window_w, s.first, s.name_text_w)
-    } else {
-        layout(tabs.len(), window_w, s.first)
-    }
+priv fn State.metrics(s: State) -> Metrics {
+    layout_named(s.tabs.len(), s.width, State.first(s), State.name_width(s))
+}
+
+/// The tab, name, or plus under the pointer, if any.
+pub fn State.hover(s: State) -> Target {
+    let m = State.metrics(s)
     match s.pointer {
         .Some((x, y)) => hit(m, x, y),
         .None => .None,
     }
 }
 
-/// Keeps the active tab fully in view and clamps the strip when tabs or size change.
-pub fn State.reveal(mut s: State, tabs: [brex.layout.Tab], window_w: f32) -> bool {
+/// Sets the session name and measured text width, clamping the strip when either changes.
+pub fn State.set_name(mut s: State, name: str, text_w: f32) -> bool {
+    if s.name == name && s.name_text_w == text_w { return false }
+    s.name = name.clone()
+    s.name_text_w = text_w
+    let _ = State.clamp(mut s)
+    true
+}
+
+/// Takes the view and window width, keeping the strip scrolled unless the active tab or width
+/// changed. Returns whether the bar needs drawing.
+pub fn State.update(mut s: State, view: brex.rex.SessionView, window_w: f32) -> bool {
+    let next = brex.layout.tabs(view)
+    let old_active = active_tab_id(s.tabs)
+    let new_active = active_tab_id(next)
+    let changed = s.tabs != next
+    let width_changed = s.width != window_w
+    let active_changed = old_active != new_active
+
+    s.tabs = move next
+    s.width = window_w
+    let moved = if active_changed || width_changed {
+        State.reveal(mut s)
+    } else {
+        State.clamp(mut s)
+    }
+    changed || width_changed || moved
+}
+
+/// Takes a new window width; a width change reveals the active tab and needs drawing.
+pub fn State.resize(mut s: State, window_w: f32) -> bool {
+    if s.width == window_w { return false }
+    s.width = window_w
+    let _ = State.reveal(mut s)
+    true
+}
+
+/// Handles one pointer event, updating the hover pointer and saying what a press hit. Non-left
+/// presses and releases over the bar are swallowed without moving the pointer.
+pub fn State.pointer_event(mut s: State, kind: u32, button: ui.Button, x: f32, y: f32) -> PointerResult {
+    if over(y) && (kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP) && !(button is .Left) {
+        return PointerResult { swallow: true, redraw: false, clicked: .None }
+    }
+
+    let was = State.hover(s)
+    s.pointer = .Some((x, y))
+    let target = State.hover(s)
+    let redraw = was != target
+    let clicked: Option<Clicked> = if over(y) && kind == ui.engine.EV_DOWN {
+        match target {
+            .Plus => .Some(Clicked.Plus),
+            .Name => .Some(Clicked.Name),
+            .Tab { index } => {
+                let tab = s.tabs[index]
+                if tab.active { .None } else { .Some(Clicked.Tab(tab.window_id.clone())) }
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    PointerResult { swallow: false, redraw, clicked }
+}
+
+/// Takes one wheel event over the bar, scrolling whole tabs or accumulating precise points.
+pub fn State.wheel(mut s: State, wheel: brex.input.Wheel) -> bool {
+    match wheel {
+        .Steps(step) => {
+            s.carry = 0.0
+            State.scroll(mut s, step)
+        }
+        .Points(delta) => State.track(mut s, delta),
+    }
+}
+
+/// Keeps the active tab fully in view and clamps the strip.
+priv fn State.reveal(mut s: State) -> bool {
     let before = s.first
-    let m = layout_named(tabs.len(), window_w, s.first, s.name_text_w)
-    let want = match active_index(tabs) {
+    let m = State.metrics(s)
+    let want = match active_index(s.tabs) {
         .Some(index) => reveal_first(m, index),
         .None => m.first,
     }
-    s.first = layout_named(m.count, window_w, want, s.name_text_w).first
+    s.first = layout_named(m.count, s.width, want, s.name_text_w).first
     s.first != before
 }
 
-/// Clamps the strip when tabs or size change, without revealing the active tab.
-pub fn State.clamp(mut s: State, tabs: [brex.layout.Tab], window_w: f32) -> bool {
+/// Clamps the strip without revealing the active tab.
+priv fn State.clamp(mut s: State) -> bool {
     let before = s.first
-    s.first = layout_named(tabs.len(), window_w, s.first, s.name_text_w).first
+    s.first = State.metrics(s).first
     s.first != before
 }
 
 /// Scrolls the strip by `delta` tabs, positive toward later tabs.
-pub fn State.scroll(mut s: State, tabs: [brex.layout.Tab], window_w: f32, delta: i64) -> bool {
+priv fn State.scroll(mut s: State, delta: i64) -> bool {
     let before = s.first
-    let m = layout_named(tabs.len(), window_w, s.first, s.name_text_w)
+    let m = State.metrics(s)
     if delta == 0i64 { return false }
     s.first = if delta > 0i64 {
         let step = delta.to_u64()
@@ -164,12 +268,12 @@ pub fn State.scroll(mut s: State, tabs: [brex.layout.Tab], window_w: f32, delta:
 }
 
 /// Accumulates a precise pointer delta in points, moving whole tabs and keeping the remainder.
-pub fn State.track(mut s: State, tabs: [brex.layout.Tab], window_w: f32, delta_pt: f32) -> bool {
+priv fn State.track(mut s: State, delta_pt: f32) -> bool {
     if delta_pt == 0.0 { return false }
     if s.carry != 0.0 && (s.carry > 0.0) != (delta_pt > 0.0) { s.carry = 0.0 }
     s.carry += delta_pt
 
-    let tab_w = layout_named(tabs.len(), window_w, s.first, s.name_text_w).tab_w
+    let tab_w = State.metrics(s).tab_w
     if tab_w <= 0.0 {
         s.carry = 0.0
         return false
@@ -183,7 +287,14 @@ pub fn State.track(mut s: State, tabs: [brex.layout.Tab], window_w: f32, delta_p
     }
     if steps == 0i64 { return false }
     s.carry -= steps.to_f32() * tab_w
-    State.scroll(mut s, tabs, window_w, steps)
+    State.scroll(mut s, steps)
+}
+
+priv fn active_tab_id(tabs: [brex.layout.Tab]) -> Option<str> {
+    for tab in tabs {
+        if tab.active { return .Some(tab.window_id.clone()) }
+    }
+    .None
 }
 
 priv fn active_index(tabs: [brex.layout.Tab]) -> Option<u64> {
@@ -212,15 +323,15 @@ pub fn pane_height(window_h: f32) -> f32 {
 
 /// Draws the session name, the visible tabs, cutting long labels, marking the active and
 /// hovered ones, and keeping `+`.
-pub fn draw<Msg>(tabs: [brex.layout.Tab], name: str, window_w: f32, state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v: ui.View<Msg>) {
+pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v: ui.View<Msg>) {
     let font = ui.Font.sized(font_size, ui.FACE_MONO)
     let bar_bg = ui.Color.over_srgb(bg, fg, BAR_TINT)
     let active_bg = ui.Color.over_srgb(bar_bg, fg, ACTIVE_TINT)
     let hover_bg = ui.Color.over_srgb(bar_bg, fg, HOVER_TINT)
     let active_hover_bg = ui.Color.over_srgb(active_bg, fg, HOVER_TINT)
     let quiet_fg = ui.Color.over_srgb(bar_bg, fg, QUIET_MIX)
-    let m = layout_named(tabs.len(), window_w, state.first, state.name_text_w)
-    let hovered = State.hover(state, tabs, window_w)
+    let m = State.metrics(state)
+    let hovered = State.hover(state)
 
     let bar_style = v.style(ui.Style.plain().with_bg(bar_bg))
     let viewport_style = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
@@ -249,7 +360,7 @@ pub fn draw<Msg>(tabs: [brex.layout.Tab], name: str, window_w: f32, state: State
                 align: ui.Align.Center,
             }, { mut v =>
                 let inner = std.num.max(0.0, m.name_w - NAME_RULE_W - TAB_PAD_X * 2.0)
-                let label = fit_label(mut v, name, inner, font)
+                let label = fit_label(mut v, state.name, inner, font)
                 v.text("brex_tab_name_label", label, active_text)
             })
             v.rect("brex_tab_separator", ui.Box {
@@ -264,8 +375,8 @@ pub fn draw<Msg>(tabs: [brex.layout.Tab], name: str, window_w: f32, state: State
             h: ui.Sizing.Fill,
         }, { mut v =>
             let inner = std.num.max(0.0, m.tab_w - TAB_PAD_X * 2.0)
-            for ix in m.first..tabs.len() {
-                let tab = tabs[ix]
+            for ix in m.first..state.tabs.len() {
+                let tab = state.tabs[ix]
                 let is_hovered = Target.tab(hovered) == .Some(ix)
                 let tab_style = if is_hovered {
                     if tab.active { active_hover_tab } else { hover_tab }
@@ -323,22 +434,46 @@ priv fn fit_label<Msg>(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font
     out
 }
 
-priv fn is_active(index: u64, active: Option<u64>) -> bool {
-    match active {
-        .Some(which) => which == index,
-        .None => false,
+priv fn view_of(active: Option<u64>, labels: [str]) -> brex.rex.SessionView {
+    let windows: Vec<brex.rex.Window> = []
+    let active_id: Option<str> = .None
+    for n in 0u64..labels.len() {
+        let id = "w${n}"
+        if active == .Some(n) { active_id = .Some(id.clone()) }
+        windows.push(brex.rex.Window {
+            window_id: id,
+            label: labels[n].clone(),
+            focused_block_id: .None,
+            layers: .None,
+        })
+    }
+    brex.rex.SessionView {
+        revision: 1u64,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: active_id,
+        windows: .Some(move windows),
     }
 }
 
-priv fn sample_tabs(active: Option<u64>) -> [brex.layout.Tab; 6] {
-    return [
-        brex.layout.Tab { window_id: "w0", label: "0", active: is_active(0u64, active) },
-        brex.layout.Tab { window_id: "w1", label: "1", active: is_active(1u64, active) },
-        brex.layout.Tab { window_id: "w2", label: "2", active: is_active(2u64, active) },
-        brex.layout.Tab { window_id: "w3", label: "3", active: is_active(3u64, active) },
-        brex.layout.Tab { window_id: "w4", label: "4", active: is_active(4u64, active) },
-        brex.layout.Tab { window_id: "w5", label: "5", active: is_active(5u64, active) },
-    ]
+priv fn sample_view(active: Option<u64>) -> brex.rex.SessionView {
+    return view_of(active, ["0", "1", "2", "3", "4", "5"])
+}
+
+priv fn bar_for(view: brex.rex.SessionView, window_w: f32) -> State {
+    let bar = State.new()
+    let _ = State.update(mut bar, view, window_w)
+    bar
+}
+
+priv fn named_bar(view: brex.rex.SessionView, window_w: f32, name: str, name_text_w: f32) -> State {
+    let bar = bar_for(view, window_w)
+    let _ = State.set_name(mut bar, name, name_text_w)
+    bar
+}
+
+priv fn left_button() -> ui.Button {
+    ui.engine.button_from_mods(0u32)
 }
 
 test "bar uses the top band and the terminal fills the rest" {
@@ -375,37 +510,225 @@ test "hits the exact tab edges with the tab to the right owning a shared edge" {
     assert hit(wide, 0.0, HEIGHT) is .None
 }
 
-test "overflow shows part of the strip and reveal or wheel scrolls it" {
-    let tabs = sample_tabs(.Some(4u64))
+test "overflow shows part of the strip and wheel scrolls it" {
     let m = layout(6u64, 300.0, 0u64)
     assert m.tab_w == MIN_TAB_WIDTH
     assert m.capacity == 3u64 && m.max_first == 3u64
     assert Target.tab(hit(m, m.visible_w - 1.0, 1.0)) == .Some(3u64)
-
-    let state = State.new()
-    assert State.reveal(mut state, tabs, 300.0)
-    assert state.first == 2u64
-    assert !State.reveal(mut state, tabs, 300.0)
-
-    assert State.scroll(mut state, tabs, 300.0, -1i64)
-    assert state.first == 1u64
-    assert State.scroll(mut state, tabs, 300.0, 100i64)
-    assert state.first == 3u64
-    assert !State.scroll(mut state, tabs, 300.0, 1i64)
-
-    let shrinking = sample_tabs(.None)
-    assert State.reveal(mut state, shrinking[0u64..2u64], 300.0)
-    assert state.first == 0u64
 }
 
-test "hover reports tabs and the new tab button from the same geometry" {
-    let tabs = sample_tabs(.Some(0u64))
-    let tabbed = State { first: 0u64, pointer: .Some((1.0, HEIGHT / 2.0)) }
-    assert Target.tab(State.hover(tabbed, tabs, 300.0)) == .Some(0u64)
-    let plus = State { first: 0u64, pointer: .Some((300.0 - PLUS_WIDTH / 2.0, HEIGHT / 2.0)) }
-    assert State.hover(plus, tabs, 300.0) is .Plus
-    let outside = State { first: 0u64, pointer: .None }
-    assert State.hover(outside, tabs, 300.0) is .None
+test "update reveals on a changed active tab and otherwise clamps with the strip kept" {
+    let labels = ["0", "1", "2", "3", "4", "5"]
+    let view = view_of(.Some(4u64), labels)
+    for name_text_w in [0.0f32, 30.0] {
+        let name = if name_text_w > 0.0 { "dev" } else { "" }
+        let bar = named_bar(view, 300.0, name, name_text_w)
+        assert State.first(bar) == 2u64
+
+        assert State.wheel(mut bar, brex.input.Wheel.Steps(-1i64))
+        assert State.first(bar) == 1u64
+        assert !State.update(mut bar, view, 300.0)
+        assert State.first(bar) == 1u64
+
+        let relabeled = view_of(.Some(4u64), ["a", "b", "c", "d", "e", "f"])
+        assert State.update(mut bar, relabeled, 300.0)
+        assert State.first(bar) == 1u64
+
+        let moved = view_of(.Some(5u64), labels)
+        assert State.update(mut bar, moved, 300.0)
+        assert State.first(bar) == 3u64
+
+        assert State.update(mut bar, view_of(.Some(5u64), labels), 600.0)
+        assert State.first(bar) == 0u64
+        assert State.update(mut bar, view_of(.Some(5u64), labels), 300.0)
+        assert State.first(bar) == 3u64
+    }
+}
+
+test "switching the active tab keeps the strip scroll and pointer highlight" {
+    let labels = ["0", "1", "2", "3", "4", "5"]
+    let bar = bar_for(view_of(.Some(0u64), labels), 300.0)
+    assert State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
+    let left = left_button()
+    let y = HEIGHT / 2.0
+    let moved = State.pointer_event(mut bar, ui.engine.EV_MOVE, left, 150.0, y)
+    assert moved.redraw
+    assert Target.tab(State.hover(bar)) == .Some(4u64)
+
+    let swapped = view_of(.Some(3u64), labels)
+    assert State.update(mut bar, swapped, 300.0)
+    assert State.first(bar) == 2u64
+    assert Target.tab(State.hover(bar)) == .Some(4u64)
+}
+
+test "resize reveals the active tab when the width changes" {
+    let view = sample_view(.Some(4u64))
+    for name_text_w in [0.0f32, 30.0] {
+        let name = if name_text_w > 0.0 { "dev" } else { "" }
+        let bar = named_bar(view, 500.0, name, name_text_w)
+        assert State.first(bar) == 0u64
+
+        assert State.resize(mut bar, 300.0)
+        assert State.first(bar) == 2u64
+        assert !State.resize(mut bar, 300.0)
+        assert State.first(bar) == 2u64
+
+        assert State.resize(mut bar, 600.0)
+        assert State.first(bar) == 0u64
+    }
+}
+
+test "wheel steps scroll the strip and reset the precise remainder" {
+    let view = sample_view(.Some(0u64))
+    for name_text_w in [0.0f32, 30.0] {
+        let name = if name_text_w > 0.0 { "dev" } else { "" }
+        let bar = named_bar(view, 300.0, name, name_text_w)
+        assert State.first(bar) == 0u64
+
+        assert State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
+        assert State.first(bar) == 2u64
+        assert State.wheel(mut bar, brex.input.Wheel.Steps(100i64))
+        assert State.first(bar) == 3u64
+        assert !State.wheel(mut bar, brex.input.Wheel.Steps(1i64))
+        assert State.wheel(mut bar, brex.input.Wheel.Steps(-10i64))
+        assert State.first(bar) == 0u64
+        assert !State.wheel(mut bar, brex.input.Wheel.Steps(0i64))
+    }
+}
+
+test "precise wheel scrolling accumulates per tab width and drops the remainder on reverse" {
+    let view = sample_view(.Some(0u64))
+    for name_text_w in [0.0f32, 30.0] {
+        let name = if name_text_w > 0.0 { "dev" } else { "" }
+        let bar = named_bar(view, 300.0, name, name_text_w)
+        assert State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
+        assert State.first(bar) == 2u64
+
+        assert !State.wheel(mut bar, brex.input.Wheel.Points(-40.0))
+        assert State.first(bar) == 2u64
+        assert State.wheel(mut bar, brex.input.Wheel.Points(-40.0))
+        assert State.first(bar) == 1u64
+        assert !State.wheel(mut bar, brex.input.Wheel.Points(36.0))
+        assert State.first(bar) == 1u64
+        assert State.wheel(mut bar, brex.input.Wheel.Points(36.0))
+        assert State.first(bar) == 2u64
+        assert State.wheel(mut bar, brex.input.Wheel.Steps(1i64))
+        assert State.first(bar) == 3u64
+    }
+}
+
+test "clicks report the tab window id, plus, or name in bar terms" {
+    let view = sample_view(.Some(0u64))
+    let left = left_button()
+    let y = HEIGHT / 2.0
+    for name_text_w in [0.0f32, 30.0] {
+        let name = if name_text_w > 0.0 { "dev" } else { "" }
+        let bar = named_bar(view, 300.0, name, name_text_w)
+        let m = layout_named(6u64, 300.0, 0u64, name_text_w)
+
+        let on_tab = State.pointer_event(mut bar, ui.engine.EV_DOWN, left, m.name_w + m.tab_w * 1.5, y)
+        assert !on_tab.swallow && on_tab.redraw
+        match on_tab.clicked {
+            .Some(Clicked.Tab(window_id)) => assert window_id == "w1",
+            _ => assert false,
+        }
+
+        let on_plus = State.pointer_event(mut bar, ui.engine.EV_DOWN, left, 300.0 - PLUS_WIDTH / 2.0, y)
+        assert on_plus.clicked is .Some(Clicked.Plus)
+
+        let on_active = State.pointer_event(mut bar, ui.engine.EV_DOWN, left, m.name_w + 1.0, y)
+        assert on_active.clicked is .None
+
+        if name_text_w > 0.0 {
+            let on_name = State.pointer_event(mut bar, ui.engine.EV_DOWN, left, 1.0, y)
+            assert on_name.clicked is .Some(Clicked.Name)
+            assert State.hover(bar) is .Name
+        }
+    }
+}
+
+test "clicks on a scrolled tab strip give the id of the tab drawn there" {
+    let view = sample_view(.Some(0u64))
+    let left = left_button()
+    let y = HEIGHT / 2.0
+    let ids: [str; 4] = ["w2", "w3", "w4", "w5"]
+    for name_text_w in [0.0f32, 30.0] {
+        let name = if name_text_w > 0.0 { "dev" } else { "" }
+        let bar = named_bar(view, 300.0, name, name_text_w)
+        assert State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
+        let m = layout_named(6u64, 300.0, 2u64, name_text_w)
+        assert m.first == 2u64
+        assert m.tab_w == MIN_TAB_WIDTH
+        assert m.tab_w * 4.0 > m.visible_w
+
+        let xs: [f32; 4] = [
+            m.name_w + m.tab_w * 0.5,
+            m.name_w + m.tab_w * 1.5,
+            m.name_w + m.tab_w * 2.5,
+            m.name_w + (m.tab_w * 3.0 + m.visible_w) / 2.0,
+        ]
+        for n in 0u64..4u64 {
+            let hit = State.pointer_event(mut bar, ui.engine.EV_DOWN, left, xs[n], y)
+            match hit.clicked {
+                .Some(Clicked.Tab(window_id)) => assert window_id == ids[n],
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "clicking the active tab reports no click or redraw" {
+    let bar = bar_for(view_of(.Some(0u64), ["w0"]), 300.0)
+    let left = left_button()
+    let y = HEIGHT / 2.0
+    let moved = State.pointer_event(mut bar, ui.engine.EV_MOVE, left, 75.0, y)
+    assert moved.redraw
+    assert Target.tab(State.hover(bar)) == .Some(0u64)
+
+    let pressed = State.pointer_event(mut bar, ui.engine.EV_DOWN, left, 75.0, y)
+    assert pressed.clicked is .None
+    assert !pressed.redraw
+}
+
+test "hover reports tabs, plus, and the session name from the same geometry" {
+    let view = sample_view(.Some(0u64))
+    for name_text_w in [0.0f32, 30.0] {
+        let name = if name_text_w > 0.0 { "dev" } else { "" }
+        let bar = named_bar(view, 300.0, name, name_text_w)
+        let left = left_button()
+        let y = HEIGHT / 2.0
+
+        let moved = State.pointer_event(mut bar, ui.engine.EV_MOVE, left, 1.0, y)
+        assert moved.redraw
+        if name_text_w > 0.0 {
+            assert State.hover(bar) is .Name
+        } else {
+            assert Target.tab(State.hover(bar)) == .Some(0u64)
+        }
+
+        let to_plus = State.pointer_event(mut bar, ui.engine.EV_MOVE, left, 300.0 - PLUS_WIDTH / 2.0, y)
+        assert to_plus.redraw
+        assert State.hover(bar) is .Plus
+
+        let outside = State.pointer_event(mut bar, ui.engine.EV_MOVE, left, 1.0, HEIGHT)
+        assert outside.redraw
+        assert State.hover(bar) is .None
+    }
+}
+
+test "non-left clicks over the bar are swallowed without moving the pointer or drawing" {
+    let view = sample_view(.Some(0u64))
+    let bar = named_bar(view, 300.0, "dev", 30.0)
+    let y = HEIGHT / 2.0
+    let right = ui.engine.button_from_mods(1u32 << ui.engine.BUTTON_SHIFT)
+    let middle = ui.engine.button_from_mods(2u32 << ui.engine.BUTTON_SHIFT)
+    for button in [right, middle] {
+        let down = State.pointer_event(mut bar, ui.engine.EV_DOWN, button, 10.0, y)
+        let up = State.pointer_event(mut bar, ui.engine.EV_UP, button, 10.0, y)
+        assert down.swallow && !down.redraw && down.clicked is .None
+        assert up.swallow && !up.redraw && up.clicked is .None
+        assert State.hover(bar) is .None
+    }
 }
 
 test "the name cell hugs short names, caps long ones, and hides when narrow" {
@@ -429,14 +752,18 @@ test "the name cell hugs short names, caps long ones, and hides when narrow" {
 }
 
 test "scrolled tabs keep their geometry beside the name" {
-    let tabs = sample_tabs(.Some(4u64))
     let m = layout_named(6u64, 300.0, 2u64, 30.0)
     assert m.name_w == 30.0 + 16.0 + 1.0
     assert m.tab_w == MIN_TAB_WIDTH
     assert m.capacity == 3u64 && m.max_first == 3u64
 
-    let bar = State { first: 2u64, pointer: .Some((m.name_w + m.tab_w * 1.5, HEIGHT / 2.0)), name_text_w: 30.0 }
-    assert Target.tab(State.hover(bar, tabs, 300.0)) == .Some(3u64)
+    let view = sample_view(.Some(0u64))
+    let bar = named_bar(view, 300.0, "dev", 30.0)
+    assert State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
+    let left = left_button()
+    let moved = State.pointer_event(mut bar, ui.engine.EV_MOVE, left, m.name_w + m.tab_w * 1.5, HEIGHT / 2.0)
+    assert moved.redraw
+    assert Target.tab(State.hover(bar)) == .Some(3u64)
     assert Target.tab(hit(m, m.name_w, 1.0)) == .Some(2u64)
     assert hit(m, m.name_w - 0.5, 1.0) is .Name
 }
@@ -464,7 +791,7 @@ priv const LABEL_SIZE: f32 = 13.0
 test "tab labels draw their text and ink inside the bar" {
     provide { ui.WindowHost } {
         assert !ui.host_capabilities().is_empty()
-        let tabs = [brex.layout.Tab { window_id: "w1", label: "hello", active: true }]
+        let bar = bar_for(view_of(.Some(0u64), ["hello"]), 300.0)
         let fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
         let bg = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
         let win = ui.Window.open(300.0, 100.0, "tabbar-label-ink", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
@@ -474,7 +801,7 @@ test "tab labels draw their text and ink inside the bar" {
         defer scene.close()
         let kind = scene.step_host_text_with(LabelApp {}, mut win, win.host_text(), {
             |_app: LabelApp, mut v: ui.View<LabelMsg>| {
-                brex.tabbar.draw(tabs, "", 300.0, brex.tabbar.State.new(), LABEL_SIZE, fg, bg, mut v)
+                brex.tabbar.draw(bar.clone(), LABEL_SIZE, fg, bg, mut v)
             }
         })
 
@@ -530,7 +857,7 @@ test "tab labels draw their text and ink inside the bar" {
     }
 }
 
-priv fn drawn_texts(name: str, state: brex.tabbar.State, tabs: [brex.layout.Tab]) -> Vec<str> needs { ui.WindowHost } {
+priv fn drawn_texts(state: State) -> Vec<str> needs { ui.WindowHost } {
     let fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
     let bg = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
     let win = ui.Window.open(300.0, 100.0, "tabbar-name-runs", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
@@ -539,7 +866,7 @@ priv fn drawn_texts(name: str, state: brex.tabbar.State, tabs: [brex.layout.Tab]
     defer scene.close()
     let _ = scene.step_host_text_with(LabelApp {}, mut win, win.host_text(), {
         |_app: LabelApp, mut v: ui.View<LabelMsg>| {
-            brex.tabbar.draw(tabs, name, 300.0, state, LABEL_SIZE, fg, bg, mut v)
+            brex.tabbar.draw(state.clone(), LABEL_SIZE, fg, bg, mut v)
         }
     })
     let fb = ui.engine.FrameBuffers.new()
@@ -559,16 +886,15 @@ test "draws the session name in its own cell with a separator before the tabs" {
     provide { ui.WindowHost } {
         let fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
         let bg = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
-        let tabs = [brex.layout.Tab { window_id: "w1", label: "one", active: false }]
         let name = "dev"
-        let state = brex.tabbar.State { first: 0u64, pointer: .None, name_text_w: 40.0 }
+        let state = named_bar(view_of(.None, ["one"]), 300.0, name, 40.0)
         let win = ui.Window.open(300.0, 100.0, "tabbar-name-cell", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         defer win.close()
         let scene = ui.Scene.open<LabelMsg>(64u64, 300.0, 100.0)
         defer scene.close()
         let _ = scene.step_host_text_with(LabelApp {}, mut win, win.host_text(), {
             |_app: LabelApp, mut v: ui.View<LabelMsg>| {
-                brex.tabbar.draw(tabs, name, 300.0, state, LABEL_SIZE, fg, bg, mut v)
+                brex.tabbar.draw(state.clone(), LABEL_SIZE, fg, bg, mut v)
             }
         })
         let m = brex.tabbar.layout_named(1u64, 300.0, 0u64, 40.0)
@@ -613,8 +939,8 @@ test "draws the session name in its own cell with a separator before the tabs" {
 test "a long session name is cut with an ellipsis" {
     provide { ui.WindowHost } {
         let name = "a-very-long-session-name-that-will-not-fit-in-its-cell"
-        let state = brex.tabbar.State { first: 0u64, pointer: .None, name_text_w: 500.0 }
-        let texts = drawn_texts(name, state, [])
+        let state = named_bar(view_of(.None, []), 300.0, name, 500.0)
+        let texts = drawn_texts(state)
         let cut = false
         for text in texts {
             if text.len() < name.len() && text.contains("…") {
@@ -626,7 +952,7 @@ test "a long session name is cut with an ellipsis" {
     }
 }
 
-priv fn bar_green(tabs: [brex.layout.Tab], state: brex.tabbar.State) -> u64 needs { ui.WindowHost } {
+priv fn bar_green(state: State) -> u64 needs { ui.WindowHost } {
     let fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
     let bg = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
     let win = ui.Window.open(300.0, 100.0, "tabbar-hover-ink", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
@@ -635,7 +961,7 @@ priv fn bar_green(tabs: [brex.layout.Tab], state: brex.tabbar.State) -> u64 need
     defer scene.close()
     let kind = scene.step_host_text_with(LabelApp {}, mut win, win.host_text(), {
         |_app: LabelApp, mut v: ui.View<LabelMsg>| {
-            brex.tabbar.draw(tabs, "", 300.0, state, LABEL_SIZE, fg, bg, mut v)
+            brex.tabbar.draw(state.clone(), LABEL_SIZE, fg, bg, mut v)
         }
     })
     let sz = win.pixel_size()
@@ -657,15 +983,14 @@ priv fn bar_green(tabs: [brex.layout.Tab], state: brex.tabbar.State) -> u64 need
 
 test "hovering a tab or the new tab button draws a light highlight" {
     provide { ui.WindowHost } {
-        let tabs = [
-            brex.layout.Tab { window_id: "w1", label: "first", active: false },
-            brex.layout.Tab { window_id: "w2", label: "second", active: false },
-        ]
-        let plain = bar_green(tabs, State.new())
-        let over_tab = State { first: 0u64, pointer: .Some((10.0, HEIGHT / 2.0)) }
-        let over_plus = State { first: 0u64, pointer: .Some((300.0 - PLUS_WIDTH / 2.0, HEIGHT / 2.0)) }
-        assert bar_green(tabs, over_tab) > plain
-        assert bar_green(tabs, over_plus) > plain
+        let plain = bar_for(view_of(.None, ["first", "second"]), 300.0)
+        let left = left_button()
+        let over_tab = plain.clone()
+        let _ = State.pointer_event(mut over_tab, ui.engine.EV_MOVE, left, 10.0, HEIGHT / 2.0)
+        let over_plus = plain.clone()
+        let _ = State.pointer_event(mut over_plus, ui.engine.EV_MOVE, left, 300.0 - PLUS_WIDTH / 2.0, HEIGHT / 2.0)
+        assert bar_green(over_tab) > bar_green(plain)
+        assert bar_green(over_plus) > bar_green(plain)
     }
 }
 
@@ -676,10 +1001,10 @@ priv fn plus_clearances() -> (u32, u32, u32, u32) needs { ui.WindowHost } {
     defer win.close()
     let scene = ui.Scene.open<LabelMsg>(64u64, 300.0, 100.0)
     defer scene.close()
-    let tabs: [brex.layout.Tab] = []
+    let bar = bar_for(view_of(.None, []), 300.0)
     let kind = scene.step_host_text_with(LabelApp {}, mut win, win.host_text(), {
         |_app: LabelApp, mut v: ui.View<LabelMsg>| {
-            brex.tabbar.draw(tabs, "", 300.0, brex.tabbar.State.new(), LABEL_SIZE, fg, bg, mut v)
+            brex.tabbar.draw(bar.clone(), LABEL_SIZE, fg, bg, mut v)
         }
     })
     let sz = win.pixel_size()
