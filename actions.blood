@@ -235,8 +235,7 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     if action == FORWARD { return Effect.None }
     if action == SESSION_PICK { return Effect.Pick }
     if action == SESSION_SELECT {
-        let result = session_select(mut rex, session, view, action, args)?
-        return finish_session_select(mut rex, session, action, .None, move result)?
+        return select_session(mut rex, session, view, action, args, .None)?
     }
     if action == RELOAD {
         rex.config_reload()?
@@ -309,8 +308,7 @@ pub fn serve_perform(mut rex: brex.rex.Control, session: str, view: brex.rex.Ses
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     if request.action == SESSION_SELECT {
-        let result = session_select(mut rex, session, view, request.action, request.args)?
-        return finish_session_select(mut rex, session, request.action, .Some(request.call_id.clone()), move result)?
+        return select_session(mut rex, session, view, request.action, request.args, .Some(request.call_id.clone()))?
     }
     let same_session = match request.session_id.clone() {
         .Some(id) => id == session,
@@ -334,136 +332,82 @@ priv fn is_client_action(action: str) -> bool {
     false
 }
 
-priv enum SelectResult {
-    Same(Effect),
-    Switched { session_id: str, label: str, view: brex.rex.SessionView },
-    Invalid(str),
-    Refused { code: str, message: str },
-}
-
-priv fn finish_session_select(mut rex: brex.rex.Control, session: str, action: str,
-    call_id: Option<str>, move result: SelectResult) -> Effect
-    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    match result {
-        .Same(effect) => {
-            if call_id is .Some(id) { rex.reply_result(id, std.json.Value.Null)? }
-            effect
-        }
-        .Switched { session_id, label, view } => {
-            if call_id is .Some(id) { rex.reply_result(id, std.json.Value.Null)? }
-            release_session(mut rex, session)?
-            Effect.Select { session_id, label, view }
-        }
-        .Invalid(message) => {
-            complain(action, message)
-            if call_id is .Some(id) { rex.reply_error(id, "invalid_args", message)? }
-            Effect.None
-        }
-        .Refused { code, message } => {
-            complain(action, "${code}: ${message}")
-            if call_id is .Some(id) { rex.reply_error(id, code, message)? }
-            Effect.None
-        }
-    }
-}
-
 fn normalize_detail(message: str) -> str {
     message.replace("\r", " ").replace("\n", " ")
 }
 
-/// Releases the old session after another one is attached, ignoring a session that is already gone.
-pub fn release_session(mut rex: brex.rex.Control, session_id: str) -> ()
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    try {
-        rex.detach(session_id)?
-    } catch {
-        brex.rex.Error.Refused { code, message } => {
-            if code != "not_found" && code != "session_not_found" {
-                fail brex.rex.Error.Refused { code: code.clone(), message: message.clone() }
-            }
-        }
-        e => fail e,
-    }
+priv fn invalid_select(mut rex: brex.rex.Control, action: str, call_id: Option<str>,
+    message: str) -> Effect needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    complain(action, message)
+    if call_id is .Some(id) { rex.reply_error(id, "invalid_args", message)? }
+    return Effect.None
 }
 
-fn tab_in_view(view: brex.rex.SessionView, window_id: str) -> bool {
-    let tabs = view.windows ?? []
-    for tab in tabs {
-        if tab.window_id == window_id { return true }
-    }
-    false
+priv fn refused_select(mut rex: brex.rex.Control, action: str, call_id: Option<str>,
+    code: str, message: str) -> Effect needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    complain(action, "${code}: ${message}")
+    if call_id is .Some(call) { rex.reply_error(call, code, message)? }
+    return Effect.None
 }
 
-priv fn session_select(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
-    action: str, args: Option<std.json.Value>) -> SelectResult
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+priv fn select_session(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
+    action: str, args: Option<std.json.Value>, call_id: Option<str>) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let session_id = match arg_string(args, "session_id") {
         .Some(id) if !id.is_empty() => id,
-        _ => return SelectResult.Invalid("session_id must be a non-empty string"),
+        _ => return invalid_select(mut rex, action, call_id, "session_id must be a non-empty string")?,
     }
 
     let window_id: Option<str> = match arg_field(args, "window_id") {
         .None => .None,
         .Some(value) => match value {
             .Str { value } if !value.is_empty() => .Some(value.clone()),
-            _ => return SelectResult.Invalid("window_id must be a non-empty string"),
+            _ => return invalid_select(mut rex, action, call_id, "window_id must be a non-empty string")?,
         },
     }
 
     if session_id == session {
         if window_id is .Some(id) {
-            if !tab_in_view(view, id) {
-                return SelectResult.Refused { code: "not_found", message: "session has no tab ${id}" }
+            if !brex.rex.window_in_view(view, id) {
+                return refused_select(mut rex, action, call_id, "not_found", "session has no tab ${id}")?
             }
 
             try {
                 rex.focus_window(session, id)?
             } catch {
                 brex.rex.Error.Refused { code, message } => {
-                    return SelectResult.Refused { code: code.clone(), message: normalize_detail(message) }
+                    return refused_select(mut rex, action, call_id, code, normalize_detail(message))?
                 }
                 e => fail e,
             }
 
-            return SelectResult.Same(Effect.View)
+            if call_id is .Some(call) { rex.reply_result(call, std.json.Value.Null)? }
+            return Effect.View
         }
 
-        return SelectResult.Same(Effect.None)
+        if call_id is .Some(call) { rex.reply_result(call, std.json.Value.Null)? }
+        return Effect.None
     }
 
-    let connected = try {
-        rex.attach_view(session_id)?
-    } catch {
-        brex.rex.Error.Refused { code, message } => {
-            return SelectResult.Refused { code: code.clone(), message: normalize_detail(message) }
-        }
-        e => fail e,
+    let target: Option<brex.rex.SwitchWindow> = if window_id is .Some(id) {
+        .Some(brex.rex.SwitchWindow.Id(id))
+    } else {
+        .None
     }
-    let next_view = connected
-
-    if window_id is .Some(id) {
-        if !tab_in_view(next_view, id) {
-            rex.detach(session_id)?
-            rex.rollback_switch()
-            return SelectResult.Refused { code: "not_found", message: "session has no tab ${id}" }
+    match rex.switch_session(session, session_id, target, call_id)? {
+        brex.rex.SwitchOutcome.Switched(next_view) => {
+            let label = if next_view.label.is_empty() { session_id.clone() } else { next_view.label.clone() }
+            Effect.Select { session_id, label, view: next_view }
         }
-
-        try {
-            rex.focus_window(session_id, id)?
-        } catch {
-            brex.rex.Error.Refused { code, message } => {
-                rex.detach(session_id)?
-                rex.rollback_switch()
-                return SelectResult.Refused { code: code.clone(), message: normalize_detail(message) }
-            }
-            e => fail e,
+        brex.rex.SwitchOutcome.Refused { code, message } => {
+            complain(action, "${code}: ${message}")
+            Effect.None
         }
-        next_view.active_window_id = .Some(id)
+        brex.rex.SwitchOutcome.MissingWindow { message } => {
+            complain(action, message)
+            Effect.None
+        }
     }
-
-    rex.commit_switch()
-    let label = if next_view.label.is_empty() { session_id.clone() } else { next_view.label.clone() }
-    SelectResult.Switched { session_id, label, view: next_view }
 }
 
 pub fn tab_new(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Effect

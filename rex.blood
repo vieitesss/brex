@@ -249,22 +249,145 @@ pub fn Control.attach_all(mut c: Control) -> Vec<Session> needs { std.sys.Net, s
     c.call<AttachAllArgs, SessionList>("session.attach_all", args)?.sessions ?? []
 }
 
-/// Attaches to a session and returns the view Rex sends with the attachment.
+/// A window to focus during a switch, by its ID or by its name.
+pub enum SwitchWindow {
+    Id(str),
+    Named(str),
+}
+
+/// What a switch did: moved to the new view, or stayed on the old session.
+pub enum SwitchOutcome {
+    Switched(SessionView),
+    Refused { code: str, message: str },
+    MissingWindow { message: str },
+}
+
+/// Switches from `from` to `to`: attaches, focuses `window`, answers `call_id` if asked,
+/// and releases `from` after the answer.
 ///
-/// On success the previous session's events stay buffered until `commit_switch` or
-/// `rollback_switch` decides whether the switch sticks.
-pub fn Control.attach_view(mut c: Control, session_id: str) -> SessionView needs { std.sys.Net, std.sys.Random } fails { Error } {
-    let previous = c.session_id.clone()
-    let switched = previous != session_id
-    if switched { c.begin_switch(previous) }
-    c.watch(session_id)
-    try {
-        c.call<AttachArgs, Attached>("session.attach", AttachArgs { session_id: session_id.clone() })?.view
+/// A refusal leaves the connection attached to and following `from`, with its events.
+pub fn Control.switch_session(mut c: Control, from: str, to: str,
+    window: Option<SwitchWindow>, call_id: Option<str>) -> SwitchOutcome
+    needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let switched = c.session_id != to
+    if switched { c.begin_switch(from) }
+    c.watch(to)
+
+    let attached = try {
+        c.call<AttachArgs, Attached>("session.attach", AttachArgs { session_id: to.clone() })?.view
     } catch {
+        Error.Refused { code, message } => {
+            if switched { c.rollback_switch() }
+            let detail = normalize_switch(message)
+            if call_id is .Some(id) { c.reply_error(id, code, detail)? }
+            return SwitchOutcome.Refused { code, message: detail }
+        }
         e => {
             if switched { c.rollback_switch() }
             fail e
         }
+    }
+
+    let view = match window {
+        .None => attached,
+        .Some(.Id(id)) => {
+            let id = id.clone()
+            if !window_in_view(attached, id) {
+                return c.refuse_switch(from, to, call_id, from != to, "not_found", "session has no tab ${id}")?
+            }
+            try {
+                c.focus_window(to, id)?
+            } catch {
+                Error.Refused { code, message } => {
+                    return c.refuse_switch(from, to, call_id, from != to, code, normalize_switch(message))?
+                }
+                e => {
+                    if switched { c.rollback_switch() }
+                    fail e
+                }
+            }
+            let next = attached
+            next.active_window_id = .Some(id.clone())
+            next
+        }
+        .Some(.Named(name)) => {
+            let target = try {
+                window_named(attached, name)?
+            } catch {
+                brex.window.NotFound { message } => {
+                    let detach_new = switched && !from.is_empty()
+                    return c.refuse_missing_window(from, to, call_id, detach_new, message)?
+                }
+            }
+            try {
+                c.focus_window(to, target.window_id)?
+            } catch {
+                Error.Refused { code, message } => {
+                    let detach_new = switched && !from.is_empty()
+                    return c.refuse_switch(from, to, call_id, detach_new, code, normalize_switch(message))?
+                }
+                e => {
+                    if switched { c.rollback_switch() }
+                    fail e
+                }
+            }
+            c.view(to)?
+        }
+    }
+
+    if switched {
+        let _ = std.mem.replace(mut c.rollback_events, [])
+        c.rollback_session = .None
+    }
+    if call_id is .Some(id) { c.reply_result(id, std.json.Value.Null)? }
+    if from != to { c.release_old(from)? }
+    return SwitchOutcome.Switched(view)
+}
+
+priv fn normalize_switch(message: str) -> str {
+    message.replace("\r", " ").replace("\n", " ")
+}
+
+/// A window by ID, as the session's view lists it.
+pub fn window_in_view(view: SessionView, window_id: str) -> bool {
+    let tabs = view.windows ?? []
+    for tab in tabs {
+        if tab.window_id == window_id { return true }
+    }
+    false
+}
+
+priv fn Control.refuse_switch(mut c: Control, from: str, to: str, call_id: Option<str>,
+    detach_new: bool, code: str, message: str) -> SwitchOutcome
+    needs { std.sys.Net, std.sys.Random } fails { Error } {
+    if detach_new { c.detach(to)? }
+    if from != to { c.rollback_switch() }
+    if call_id is .Some(id) { c.reply_error(id, code, message)? }
+    return SwitchOutcome.Refused { code: code.clone(), message: message.clone() }
+}
+
+priv fn Control.refuse_missing_window(mut c: Control, from: str, to: str, call_id: Option<str>,
+    detach_new: bool, message: str) -> SwitchOutcome
+    needs { std.sys.Net, std.sys.Random } fails { Error } {
+    if detach_new { c.detach(to)? }
+    if from != to { c.rollback_switch() }
+    if call_id is .Some(id) { c.reply_error(id, "not_found", message)? }
+    return SwitchOutcome.MissingWindow { message: message.clone() }
+}
+
+/// Detaches the session a switch left, ignoring one that is already gone.
+priv fn Control.release_old(mut c: Control, session_id: str) -> ()
+    needs { std.sys.Net, std.sys.Random } fails { Error } {
+    if session_id.is_empty() { return }
+    try {
+        c.detach(session_id)?
+    } catch {
+        Error.Refused { code, message } => {
+            if code != "not_found" && code != "session_not_found" {
+                fail Error.Refused { code: code.clone(), message: message.clone() }
+            }
+        }
+        e => fail e,
     }
 }
 
@@ -298,14 +421,8 @@ priv fn Control.begin_switch(mut c: Control, previous: str) {
     c.rollback_events = std.mem.replace(mut c.events, [])
 }
 
-/// Keeps the session a switch moved to and drops the one it left.
-pub fn Control.commit_switch(mut c: Control) {
-    let _ = std.mem.replace(mut c.rollback_events, [])
-    c.rollback_session = .None
-}
-
 /// Returns to the session a switch moved from, with the events waiting for it.
-pub fn Control.rollback_switch(mut c: Control) {
+priv fn Control.rollback_switch(mut c: Control) {
     let previous = match c.rollback_session.clone() {
         .Some(id) => id,
         .None => return,
@@ -1509,21 +1626,289 @@ test "switching sessions clears old events and ignores late events for the old s
         let (c, server) = test_replies([
             view_event(5),
             ok(1, "{\"view\":${target}}"),
+            ok(2, "{}"),
             view_event(6),
-            ok(2, target),
+            ok(3, target),
         ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         c.watch("s")
         c.events.push(SessionEvent.ViewChanged { revision: 4 })
 
-        let attached = c.attach_view("t")?
-        c.commit_switch()
-        assert attached.label == "work"
+        let outcome = c.switch_session("s", "t", .None, .None)?
+        match outcome {
+            brex.rex.SwitchOutcome.Switched(view) => assert view.label == "work",
+            _ => assert false,
+        }
         assert c.events.len() == 0u64
 
         let seen = c.view("t")?
         assert seen.revision == 2u64
         assert c.events.len() == 0u64
+    }
+}
+
+priv fn switch_target() -> str {
+    "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":\"w2\",\"windows\":[{\"window_id\":\"w2\",\"label\":\"main\",\"focused_block_id\":\"b2\",\"layers\":[{\"layer_id\":\"l2\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[{\"block_id\":\"b2\",\"creator_name\":\"com.superlogical.terminal\"}]}]}]}"
+}
+
+test "switching sessions with a window attaches, focuses it, and releases the old one" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = switch_target()
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${target}}"),
+            ok(2, "{\"revision\":3}"),
+            ok(3, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.ViewChanged { revision: 4 })
+
+        let outcome = c.switch_session("s", "t", .Some(brex.rex.SwitchWindow.Id("w2")), .None)?
+        match outcome {
+            brex.rex.SwitchOutcome.Switched(view) => {
+                assert view.label == "work"
+                assert view.active_window_id is .Some("w2")
+            }
+            _ => assert false,
+        }
+        assert c.session_id == "t"
+        assert c.events.len() == 0u64
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.focus_window", "{\"session_id\":\"t\",\"window_id\":\"w2\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"s\"}")
+        assert c.next_id == 4u64
+    }
+}
+
+test "switching sessions without a window still releases the old one" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${target}}"),
+            ok(2, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+
+        let outcome = c.switch_session("s", "t", .None, .None)?
+        match outcome {
+            brex.rex.SwitchOutcome.Switched(view) => assert view.active_window_id is .None,
+            _ => assert false,
+        }
+        assert c.session_id == "t"
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"s\"}")
+        assert c.next_id == 3u64
+    }
+}
+
+test "a switch refused at attach keeps the old session and its events" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            session_event("s", 5),
+            failed(1, "not_found", "no such session"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.ViewChanged { revision: 4 })
+
+        let outcome = c.switch_session("s", "t", .None, .None)?
+        match outcome {
+            brex.rex.SwitchOutcome.Refused { code, message } => {
+                assert code == "not_found" && message == "no such session"
+            }
+            _ => assert false,
+        }
+        assert c.session_id == "s"
+        assert c.events.len() == 2u64
+        assert c.events[0] == SessionEvent.ViewChanged { revision: 4 }
+        assert c.events[1] == SessionEvent.ViewChanged { revision: 5 }
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        assert c.next_id == 2u64
+    }
+}
+
+test "a switch missing its window keeps old events arriving during it" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            session_event("s", 6),
+            session_event("t", 7),
+            ok(1, "{\"view\":${target}}"),
+            ok(2, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.ViewChanged { revision: 4 })
+
+        let outcome = c.switch_session("s", "t", .Some(brex.rex.SwitchWindow.Id("missing")), .None)?
+        match outcome {
+            brex.rex.SwitchOutcome.Refused { code, message } => {
+                assert code == "not_found" && message == "session has no tab missing"
+            }
+            _ => assert false,
+        }
+        assert c.session_id == "s"
+        assert c.events.len() == 2u64
+        assert c.events[0] == SessionEvent.ViewChanged { revision: 4 }
+        assert c.events[1] == SessionEvent.ViewChanged { revision: 6 }
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"t\"}")
+        assert c.next_id == 3u64
+    }
+}
+
+test "a switch refused at focus keeps the old session's waiting events" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = switch_target()
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${target}}"),
+            failed(2, "not_found", "no such window"),
+            ok(3, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.ViewChanged { revision: 4 })
+
+        let outcome = c.switch_session("s", "t", .Some(brex.rex.SwitchWindow.Id("w2")), .None)?
+        match outcome {
+            brex.rex.SwitchOutcome.Refused { code, message } => {
+                assert code == "not_found" && message == "no such window"
+            }
+            _ => assert false,
+        }
+        assert c.session_id == "s"
+        assert c.events.len() == 1u64
+        assert c.events[0] == SessionEvent.ViewChanged { revision: 4 }
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.focus_window", "{\"session_id\":\"t\",\"window_id\":\"w2\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"t\"}")
+        assert c.next_id == 4u64
+    }
+}
+
+test "switching by window name focuses it and rereads the view" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = switch_target()
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${target}}"),
+            ok(2, "{\"revision\":3}"),
+            ok(3, target),
+            ok(4, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+
+        let outcome = c.switch_session("s", "t", .Some(brex.rex.SwitchWindow.Named("main")), .None)?
+        match outcome {
+            brex.rex.SwitchOutcome.Switched(view) => {
+                assert view.revision == 2u64 && view.active_window_id is .Some("w2")
+            }
+            _ => assert false,
+        }
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.focus_window", "{\"session_id\":\"t\",\"window_id\":\"w2\"}")
+        expect_sent(server, "session.view", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"s\"}")
+        assert c.next_id == 5u64
+    }
+}
+
+test "a switch missing a named window rolls back an existing old session" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${target}}"),
+            ok(2, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.Destroyed)
+
+        let outcome = c.switch_session("s", "t", .Some(brex.rex.SwitchWindow.Named("main")), .None)?
+        match outcome {
+            brex.rex.SwitchOutcome.MissingWindow { message } => {
+                assert message.contains("no window named main")
+            }
+            _ => assert false,
+        }
+        assert c.session_id == "s"
+        assert c.events.len() == 1u64 && c.events[0] == SessionEvent.Destroyed
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"t\"}")
+        assert c.next_id == 3u64
+    }
+}
+
+test "switching with a call replies before releasing the old session" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${target}}"),
+            ok(3, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+
+        let outcome = c.switch_session("s", "t", .None, .Some("p1"))?
+        assert outcome is .Switched
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "client.reply", "{\"call_id\":\"p1\",\"result\":null}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"s\"}")
+        assert c.next_id == 4u64
+    }
+}
+
+test "a refused switch with a call replies with the refusal and keeps the old session" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([failed(1, "not_found", "no such session")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.Destroyed)
+
+        let outcome = c.switch_session("s", "t", .None, .Some("p1"))?
+        match outcome {
+            brex.rex.SwitchOutcome.Refused { code, message } => {
+                assert code == "not_found" && message == "no such session"
+            }
+            _ => assert false,
+        }
+        assert c.session_id == "s"
+        assert c.events.len() == 1u64 && c.events[0] == SessionEvent.Destroyed
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "client.reply", "{\"call_id\":\"p1\",\"error\":{\"code\":\"not_found\",\"message\":\"no such session\"}}")
+        assert c.next_id == 3u64
+    }
+}
+
+test "releasing an old session that is already gone is not an error" {
+    for code in ["not_found", "session_not_found"] {
+        provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+            let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+            let (c, server) = test_replies([
+                ok(1, "{\"view\":${target}}"),
+                failed(2, code, "already gone"),
+            ])?
+            defer std.sys.Net.close_quiet(move server)
+            defer c.close()
+            c.watch("s")
+
+            let outcome = c.switch_session("s", "t", .None, .None)?
+            assert outcome is .Switched
+            assert c.session_id == "t"
+            expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+            expect_sent(server, "session.detach", "{\"session_id\":\"s\"}")
+            assert c.next_id == 3u64
+        }
     }
 }
