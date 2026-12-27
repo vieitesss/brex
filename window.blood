@@ -234,12 +234,6 @@ priv fn sync_events(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
     read_view(mut rex, session)?
 }
 
-/// Gives the bar the current view and width, redrawing when the bar needs it.
-priv fn update_tabs(mut bar: brex.tabbar.State, mut t: brex.terminal.Terminal,
-    view: brex.rex.SessionView, window_w: f32) {
-    if brex.tabbar.State.update(mut bar, view, window_w) { t.redraw() }
-}
-
 /// Follows the view: ends when it has no blocks, swaps when another terminal takes focus, and keeps
 /// the current terminal for other blocks. Clears watches, closes the old stream, and watches the
 /// new one at each swap. Resets input use when it swaps.
@@ -252,8 +246,9 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
             .Close => return .Gone,
             .Keep => {
                 update_title(mut live.state, mut win, mut live.terminal)
-                update_tabs(mut live.state.tabs_bar, mut live.terminal, live.state.view,
-                    input.size().0)
+                if brex.tabbar.State.update(mut live.state.tabs_bar, live.state.view) {
+                    live.terminal.redraw()
+                }
                 return .Continue
             }
             .Swap(block) => {
@@ -266,8 +261,9 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
                         live.terminal.adopt_unsent(old)
                         old.close()
                         update_title(mut live.state, mut win, mut live.terminal)
-                        update_tabs(mut live.state.tabs_bar, mut live.terminal, live.state.view,
-                            input.size().0)
+                        if brex.tabbar.State.update(mut live.state.tabs_bar, live.state.view) {
+                            live.terminal.redraw()
+                        }
                         live.watches.replace(win, live.terminal.descriptors(rex))
                         live.terminal.begin_events()
                         return .Continue
@@ -886,6 +882,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     input.reset_session()
     live.terminal.reset_input()
     if window_seen { input.mark_reported() }
+    // The bar needs its width before the first follow_control updates its tabs; nothing is drawn yet.
     let _ = brex.tabbar.State.resize(mut live.state.tabs_bar, window.0)
     update_title(mut live.state, mut win, mut live.terminal)
     win.set_visible(true)
@@ -1061,20 +1058,27 @@ priv enum BarPointer {
 fn tabbar_pointer(mut t: brex.terminal.Terminal, mut bar: brex.tabbar.State,
     kind: u32, button: ui.Button, pointer: (f32, f32)) -> BarPointer {
     let (px, py) = pointer
-    let hit = brex.tabbar.State.pointer_event(mut bar, kind, button, px, py)
-    if hit.swallow { return .Handled }
-    if hit.redraw { t.redraw() }
+    match brex.tabbar.State.pointer_event(mut bar, kind, button, px, py) {
+        .Swallowed => return .Handled,
+        .Moved { redraw } => {
+            if redraw { t.redraw() }
+        }
+        .Pressed { redraw, clicked } => {
+            if redraw { t.redraw() }
+            if brex.tabbar.over(py) {
+                if t.pointer_to_bar(kind, px, py) { return .Handled }
+                match clicked {
+                    .Some(brex.tabbar.Clicked.Tab(window_id)) => return .Click(Taken.SelectTab(window_id)),
+                    .Some(brex.tabbar.Clicked.Plus) => return .Click(Taken.NewTab),
+                    .Some(brex.tabbar.Clicked.Name) => return .Click(Taken.Pick),
+                    .None => {}
+                }
+                return .Handled
+            }
+        }
+    }
     if brex.tabbar.over(py) {
         if t.pointer_to_bar(kind, px, py) { return .Handled }
-        if kind == ui.engine.EV_DOWN {
-            match hit.clicked {
-                .Some(brex.tabbar.Clicked.Tab(window_id)) => return .Click(Taken.SelectTab(window_id)),
-                .Some(brex.tabbar.Clicked.Plus) => return .Click(Taken.NewTab),
-                .Some(brex.tabbar.Clicked.Name) => return .Click(Taken.Pick),
-                .None => {}
-            }
-            return .Handled
-        }
         if !t.holds_text_pointer() { return .Handled }
         return .Pass
     }
@@ -1085,15 +1089,15 @@ fn tabbar_pointer(mut t: brex.terminal.Terminal, mut bar: brex.tabbar.State,
 /// The pane sends no messages: we hand it every event ourselves.
 @derive(Copy) priv enum Nothing { Never }
 
+@derive(Copy)
 priv struct Screen {
-    bar: brex.tabbar.State,
     fg: ui.Color,
     bg: ui.Color,
 }
 
-priv fn draw_screen(t: brex.terminal.Terminal, screen: Screen, mut v: ui.View<Nothing>) {
+priv fn draw_screen(t: brex.terminal.Terminal, bar: brex.tabbar.State, screen: Screen, mut v: ui.View<Nothing>) {
     v.col("brex_screen", ui.Box.fill()) { mut v =>
-        brex.tabbar.draw(screen.bar, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
+        brex.tabbar.draw(bar, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
         t.draw(mut v)
     }
 }
@@ -1104,9 +1108,9 @@ fn draw(mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut t: brex.terminal.T
     scene.invalidate()
     let (fg, bg) = t.colors()
 
-    let screen = Screen { bar: tabs_bar.clone(), fg, bg }
+    let screen = Screen { fg, bg }
     let kind = scene.step_host_with(screen, mut win, |screen: Screen, mut v: ui.View<Nothing>| {
-        draw_screen(t, screen, mut v)
+        draw_screen(t, tabs_bar, screen, mut v)
     })
 
     let _ = win.present(mut scene, kind, scene.wants_frame())
@@ -2053,6 +2057,7 @@ test "the session name follows the title, the program, and a switched session" {
         brex.window.update_title(mut state, mut win, mut t)
         let dev_w = win.measure_text("dev", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
         assert brex.tabbar.State.name_width(state.tabs_bar) == dev_w
+        assert brex.tabbar.State.name(state.tabs_bar) == "dev"
         assert dev_w > 0.0
         assert t.needs_redraw()
 
@@ -2061,6 +2066,7 @@ test "the session name follows the title, the program, and a switched session" {
         brex.window.update_title(mut state, mut win, mut t)
         assert state.shown == "vim — dev · tab 1/1 · block 1/1"
         assert brex.tabbar.State.name_width(state.tabs_bar) == dev_w
+        assert brex.tabbar.State.name(state.tabs_bar) == "dev"
         assert !t.needs_redraw()
 
         let switched = SessionView {
@@ -2091,6 +2097,7 @@ test "the session name follows the title, the program, and a switched session" {
         brex.window.update_title(mut next, mut win, mut t)
         let notes_w = win.measure_text("notes", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
         assert brex.tabbar.State.name_width(next.tabs_bar) == notes_w
+        assert brex.tabbar.State.name(next.tabs_bar) == "notes"
         assert notes_w > dev_w
         assert t.needs_redraw()
 
@@ -2111,6 +2118,7 @@ test "the session name follows the title, the program, and a switched session" {
         }
         brex.window.update_title(mut fallback, mut win, mut t)
         assert brex.tabbar.State.name_width(fallback.tabs_bar) == win.measure_text("scratch", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
+        assert brex.tabbar.State.name(fallback.tabs_bar) == "scratch"
         assert t.needs_redraw()
     }
 }
@@ -2755,12 +2763,13 @@ priv fn empty_bar(window_w: f32, name_text_w: f32) -> brex.tabbar.State {
     bar
 }
 
-priv fn bar_for(view: SessionView, window_w: f32, name: str, name_text_w: f32) -> brex.tabbar.State {
+priv fn window_bar(view: SessionView, window_w: f32, name_text_w: f32) -> brex.tabbar.State {
     let bar = brex.tabbar.State.new()
-    let _ = brex.tabbar.State.update(mut bar, view, window_w)
+    let _ = brex.tabbar.State.resize(mut bar, window_w)
     if name_text_w > 0.0 {
-        let _ = brex.tabbar.State.set_name(mut bar, name, name_text_w)
+        let _ = brex.tabbar.State.set_name(mut bar, "dev", name_text_w)
     }
+    let _ = brex.tabbar.State.update(mut bar, view)
     bar
 }
 
@@ -3011,7 +3020,7 @@ test "clicking the session name opens the picker with the current session highli
         }]
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
         let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
-        let bar = bar_for(view, 300.0, "dev", 30.0)
+        let bar = window_bar(view, 300.0, 30.0)
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
@@ -3064,7 +3073,7 @@ test "keys typed before clicking the session name reach the terminal first" {
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
         let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
-        let bar = bar_for(view, 300.0, "dev", 30.0)
+        let bar = window_bar(view, 300.0, 30.0)
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
@@ -3132,7 +3141,7 @@ test "right and middle clicks over the tab bar never reach the terminal" {
         let right = 1u32 << ui.engine.BUTTON_SHIFT
         let middle = 2u32 << ui.engine.BUTTON_SHIFT
         let view = tabs_view(1u64, "w1", ["w1", "w2"])
-        let bar = bar_for(view, window.0, "dev", 30.0)
+        let bar = window_bar(view, window.0, 30.0)
         let xs: [f32; 3] = [10.0, 100.0, 300.0 - brex.tabbar.PLUS_WIDTH / 2.0]
 
         for mods in [right, middle] {
@@ -3159,7 +3168,7 @@ test "the wheel over the tab bar scrolls it without reaching the terminal" {
         for n in 0..30 { test_feed(mut t, "line $n\r\n") }
         test_open_older(mut t)
         let view = tabs_view(1u64, "w1", ["w1", "w2", "w3", "w4", "w5", "w6"])
-        let bar = bar_for(view, 300.0, "dev", 30.0)
+        let bar = window_bar(view, 300.0, 30.0)
         assert brex.tabbar.State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
         let offset = test_viewport_offset(t)
 
@@ -3415,7 +3424,7 @@ test "clicking a tab focuses its window by id and keys follow the blocks" {
 
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
-        let bar = bar_for(initial, 300.0, "", 0.0)
+        let bar = window_bar(initial, 300.0, 0.0)
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
@@ -3474,7 +3483,7 @@ test "the new tab button opens a tab in the focused block's directory" {
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
-        let bar = bar_for(view, 300.0, "", 0.0)
+        let bar = window_bar(view, 300.0, 0.0)
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
@@ -3504,7 +3513,7 @@ test "clicking a tab or + leaves terminal input unused" {
         let t = test_terminal("b", (8, 20))?
         defer t.close()
         let view = tabs_view(1u64, "w1", ["w1", "w2"])
-        let bar = bar_for(view, 300.0, "", 0.0)
+        let bar = window_bar(view, 300.0, 0.0)
 
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
@@ -3590,7 +3599,7 @@ test "a window resize reveals the active tab" {
         let t = test_terminal("b", (8, 20))?
         defer t.close()
         let view = tabs_view(1u64, "w6", ids)
-        let bar = bar_for(view, 600.0, "", 0.0)
+        let bar = window_bar(view, 600.0, 0.0)
         assert brex.tabbar.State.first(bar) == 0u64
 
         let _ = take_pointer_bar(mut t, mut bar, (300.0, 160.0), [resize_event(300.0, 160.0)])
@@ -3606,7 +3615,26 @@ test "a window resize reveals the active tab" {
     }
 }
 
-test "following a swapped view opens its terminal and keeps the bar strip" {
+test "a height-only window resize reveals the active tab" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let t = test_terminal("b", (8, 20))?
+        defer t.close()
+        let view = tabs_view(1u64, "w6", ids)
+        let bar = window_bar(view, 300.0, 0.0)
+        assert brex.tabbar.State.first(bar) == 3u64
+        assert brex.tabbar.State.wheel(mut bar, brex.input.Wheel.Steps(-3i64))
+        assert brex.tabbar.State.first(bar) == 0u64
+
+        test_clear_redraw(mut t)
+        let _ = take_pointer_bar(mut t, mut bar, (300.0, 160.0), [resize_event(300.0, 200.0)])
+        assert brex.tabbar.State.first(bar) == 3u64
+        assert t.needs_redraw()
+        assert !test_used(t)
+    }
+}
+
+test "following a swapped view opens its terminal and reveals the new active tab" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
         let labels: [str; 6] = ["tab 1", "tab 2", "tab 3", "tab 4", "tab 5", "tab 6"]
@@ -3615,7 +3643,7 @@ test "following a swapped view opens its terminal and keeps the bar strip" {
         defer c.close()
 
         let before = tabs_view_labels(1u64, "w1", ids, labels)
-        let bar = bar_for(before, 300.0, "", 0.0)
+        let bar = window_bar(before, 300.0, 0.0)
         assert brex.tabbar.State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
         assert brex.tabbar.State.first(bar) == 2u64
 
@@ -3626,7 +3654,7 @@ test "following a swapped view opens its terminal and keeps the bar strip" {
             path: "/work",
             session: "s",
             label: "dev",
-            view: tabs_view_labels(2u64, "w4", ids, labels),
+            view: tabs_view_labels(2u64, "w6", ids, labels),
             shown: "",
             tabs_bar: bar,
         }
@@ -3635,8 +3663,8 @@ test "following a swapped view opens its terminal and keeps the bar strip" {
         defer live.terminal.close()
 
         assert brex.window.follow_view(mut live, mut win, mut c, mut input, test_open)? is .Continue
-        assert live.terminal.block() == "b4"
-        assert brex.tabbar.State.first(live.state.tabs_bar) == 2u64
+        assert live.terminal.block() == "b6"
+        assert brex.tabbar.State.first(live.state.tabs_bar) == 3u64
     }
 }
 
@@ -3649,7 +3677,7 @@ test "closing the picker after a resize brings the active tab into view" {
 
         let t = test_terminal("b", (8, 20))?
         let view = tabs_view(1u64, "w6", ids)
-        let bar = bar_for(view, 500.0, "", 0.0)
+        let bar = window_bar(view, 500.0, 0.0)
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
@@ -3710,7 +3738,7 @@ test "closing the picker without a resize keeps the tab strip scroll" {
 
         let t = test_terminal("b", (8, 20))?
         let view = tabs_view(1u64, "w6", ids)
-        let bar = bar_for(view, 300.0, "", 0.0)
+        let bar = window_bar(view, 300.0, 0.0)
         assert brex.tabbar.State.first(bar) == 3u64
         assert brex.tabbar.State.wheel(mut bar, brex.input.Wheel.Steps(-1i64))
         assert brex.tabbar.State.first(bar) == 2u64
@@ -3770,7 +3798,7 @@ test "clicking a missing tab refreshes the view and continues without errors" {
         let win = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let stale = tabs_view_labels(1u64, "w1", ["w9", "w1"], ["gone", "tab 1"])
-        let bar = bar_for(stale, 300.0, "", 0.0)
+        let bar = window_bar(stale, 300.0, 0.0)
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
