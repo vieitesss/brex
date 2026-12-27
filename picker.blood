@@ -272,10 +272,9 @@ pub fn State.clear_message(mut s: State) -> bool {
     true
 }
 
-/// The picker screen: its state and the window size it is laid out for.
+/// The picker screen: its state.
 pub struct PickScreen {
     pub state: State,
-    pub window: (f32, f32),
 }
 
 /// What feeding one host event asks the window to do.
@@ -287,44 +286,43 @@ pub enum PickAction {
     Closed,
 }
 
-/// Routes one decoded host event to the picker without touching Rex or the window.
-pub fn PickScreen.feed(mut p: PickScreen, event: brex.input.Event) -> PickAction {
+/// Routes one decoded host event to the picker for an app window of `size`, without touching Rex.
+pub fn PickScreen.feed(mut p: PickScreen, event: brex.input.Event, size: (f32, f32)) -> PickAction {
     if event.raw.kind == ui.engine.EV_QUIT { return .Closed }
     match event.decoded {
-        .Size { width, height } => return p.feed_resize(width, height),
-        .Wheel(wheel) => return p.feed_scroll(wheel),
+        .Size { height, .. } => return p.feed_resize(height),
+        .Wheel(wheel) => return p.feed_scroll(wheel, size.1),
         .Position { x, y } => {
-            if event.raw.kind == ui.engine.EV_DOWN { return p.feed_down(event.raw.mods, x, y) }
+            if event.raw.kind == ui.engine.EV_DOWN { return p.feed_down(event.raw.mods, x, y, size) }
         }
         .Other => {
-            if event.raw.kind == ui.engine.EV_TEXT { return p.feed_text(event.raw) }
-            if event.raw.kind == ui.engine.EV_KEY { return p.feed_key(event.raw) }
+            if event.raw.kind == ui.engine.EV_TEXT { return p.feed_text(event.raw, size.1) }
+            if event.raw.kind == ui.engine.EV_KEY { return p.feed_key(event.raw, size.1) }
         }
     }
     .None
 }
 
-priv fn PickScreen.feed_resize(mut p: PickScreen, width: f32, height: f32) -> PickAction {
-    p.window = (width, height)
+priv fn PickScreen.feed_resize(mut p: PickScreen, height: f32) -> PickAction {
     let _ = State.reveal(mut p.state, height)
     .Redraw
 }
 
-priv fn PickScreen.feed_scroll(mut p: PickScreen, wheel: brex.input.Wheel) -> PickAction {
+priv fn PickScreen.feed_scroll(mut p: PickScreen, wheel: brex.input.Wheel, height: f32) -> PickAction {
     let moved = match wheel {
-        .Points(delta) => State.track(mut p.state, p.window.1, delta),
+        .Points(delta) => State.track(mut p.state, height, delta),
         .Steps(step) => {
             p.state.carry = 0.0
-            State.scroll(mut p.state, p.window.1, step)
+            State.scroll(mut p.state, height, step)
         }
     }
     if moved { .Redraw } else { .None }
 }
 
-priv fn PickScreen.feed_down(mut p: PickScreen, mods: u32, x: f32, y: f32) -> PickAction {
+priv fn PickScreen.feed_down(mut p: PickScreen, mods: u32, x: f32, y: f32, size: (f32, f32)) -> PickAction {
     if ui.engine.button_from_mods(mods) is .Left {
         let changed = State.clear_message(mut p.state)
-        match State.click(mut p.state, x, y, p.window.0, p.window.1) {
+        match State.click(mut p.state, x, y, size.0, size.1) {
             .Some(row) => return .Choose(row),
             .None => { if changed { return .Redraw } }
         }
@@ -332,17 +330,17 @@ priv fn PickScreen.feed_down(mut p: PickScreen, mods: u32, x: f32, y: f32) -> Pi
     .None
 }
 
-priv fn PickScreen.feed_text(mut p: PickScreen, event: ui.engine.HostEvent) -> PickAction {
+priv fn PickScreen.feed_text(mut p: PickScreen, event: ui.engine.HostEvent, height: f32) -> PickAction {
     let changed = State.clear_message(mut p.state)
     if event.b > 0 {
         let text = std.text.from_scalar(event.b.to_u32())
         if State.insert(mut p.state, text) { changed = true }
-        if State.reveal(mut p.state, p.window.1) { changed = true }
+        if State.reveal(mut p.state, height) { changed = true }
     }
     if changed { .Redraw } else { .None }
 }
 
-priv fn PickScreen.feed_key(mut p: PickScreen, event: ui.engine.HostEvent) -> PickAction {
+priv fn PickScreen.feed_key(mut p: PickScreen, event: ui.engine.HostEvent, height: f32) -> PickAction {
     let named = event.a
     let chord = (event.mods & (brex.keys.BIT_CTRL | brex.keys.BIT_ALT | brex.keys.BIT_SUPER)) != 0u32
     if named == ui.engine.HOST_KEY_ESCAPE && !chord { return .Close }
@@ -356,14 +354,14 @@ priv fn PickScreen.feed_key(mut p: PickScreen, event: ui.engine.HostEvent) -> Pi
     }
     if named == ui.engine.HOST_KEY_BACKSPACE && !chord {
         if State.backspace(mut p.state) { changed = true }
-        if State.reveal(mut p.state, p.window.1) { changed = true }
+        if State.reveal(mut p.state, height) { changed = true }
     } else if (named == ui.engine.HOST_KEY_UP || named == ui.engine.HOST_KEY_DOWN) && !chord {
         let delta = if named == ui.engine.HOST_KEY_UP { -1i64 } else { 1i64 }
         if State.move_by(mut p.state, delta) { changed = true }
-        if State.reveal(mut p.state, p.window.1) { changed = true }
+        if State.reveal(mut p.state, height) { changed = true }
     } else if named == ui.engine.HOST_KEY_SPACE && !chord {
         if State.insert(mut p.state, " ") { changed = true }
-        if State.reveal(mut p.state, p.window.1) { changed = true }
+        if State.reveal(mut p.state, height) { changed = true }
     }
     if changed { .Redraw } else { .None }
 }
@@ -874,20 +872,21 @@ test "picker input types, erases a multibyte character, moves, chooses, and clos
     ]
     let state = State.new()
     let _ = State.set_sessions(mut state, move sessions)
-    let p = PickScreen { state, window: (800.0, 600.0) }
+    let p = PickScreen { state }
+    let size: (f32, f32) = (800.0, 600.0)
 
     let first = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 101, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(first)) is .Redraw
+    assert p.feed(brex.input.decode(first), size) is .Redraw
     let accent = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 0xE9i32, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(accent)) is .Redraw
+    assert p.feed(brex.input.decode(accent), size) is .Redraw
     assert p.state.text == "e\u{e9}"
 
     let back = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_BACKSPACE, b: 0, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(back)) is .Redraw
+    assert p.feed(brex.input.decode(back), size) is .Redraw
     assert p.state.text == "e"
 
     let down = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_DOWN, b: 0, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(down)) is .Redraw
+    assert p.feed(brex.input.decode(down), size) is .Redraw
     match State.selected(p.state) {
         .Some(row) => match row {
             .Session { session_id, .. } => assert session_id == "s2",
@@ -897,7 +896,7 @@ test "picker input types, erases a multibyte character, moves, chooses, and clos
     }
 
     let enter = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ENTER, b: 0, t_ns: 0u64 }
-    match p.feed(brex.input.decode(enter)) {
+    match p.feed(brex.input.decode(enter), size) {
         .Choose(row) => match row {
             .Session { session_id, .. } => assert session_id == "s2",
             _ => assert false,
@@ -906,19 +905,19 @@ test "picker input types, erases a multibyte character, moves, chooses, and clos
     }
 
     let space = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_SPACE, b: 0, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(space)) is .Redraw
+    assert p.feed(brex.input.decode(space), size) is .Redraw
     assert p.state.text == "e "
 
     let _ = State.set_message(mut p.state, "refused")
     let next = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 120, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(next)) is .Redraw
+    assert p.feed(brex.input.decode(next), size) is .Redraw
     assert p.state.message == ""
 
     let esc = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ESCAPE, b: 0, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(esc)) is .Close
+    assert p.feed(brex.input.decode(esc), size) is .Close
 
     let quit = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(quit)) is .Closed
+    assert p.feed(brex.input.decode(quit), size) is .Closed
 }
 
 test "picker feed resizes, scrolls, and clicks rows" {
@@ -928,14 +927,14 @@ test "picker feed resizes, scrolls, and clicks rows" {
         ["s4", "four"], ["s5", "five"], ["s6", "six"],
     ])
     assert State.set_sessions(mut state, move sessions)
-    let p = PickScreen { state, window: (320.0, 240.0) }
+    let p = PickScreen { state }
+    let size: (f32, f32) = (320.0, 200.0)
 
     let resize = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 320 * 16, b: 200 * 16, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(resize)) is .Redraw
-    assert p.window == (320.0, 200.0)
+    assert p.feed(brex.input.decode(resize), size) is .Redraw
 
     let scroll = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: -32, b: 0, t_ns: 0u64 }
-    assert p.feed(brex.input.decode(scroll)) is .Redraw
+    assert p.feed(brex.input.decode(scroll), size) is .Redraw
     assert p.state.first == 1u64
 
     let x = PAD + 4.0
@@ -947,7 +946,7 @@ test "picker feed resizes, scrolls, and clicks rows" {
         b: brex.input.fixed(y),
         t_ns: 0u64,
     }
-    match p.feed(brex.input.decode(click)) {
+    match p.feed(brex.input.decode(click), size) {
         .Choose(row) => match row {
             .Session { session_id, .. } => assert session_id == "s2",
             _ => assert false,
