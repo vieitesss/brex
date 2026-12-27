@@ -679,27 +679,22 @@ priv fn enter_picker_screen(mut screen: brex.picker.PickScreen, mut win: ui.Wind
     let _ = win.set_title("brex")
 }
 
-priv fn attach_session(session_id: str, label: str, mut rex: brex.rex.Control) -> ChoiceOutcome
+priv fn open_session(session_id: str, label: str, from: Option<str>, mut rex: brex.rex.Control) -> ChoiceOutcome
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let view = try {
-        rex.attach_view(session_id)?
-    } catch {
-        brex.rex.Error.Refused { code, message } => {
-            return ChoiceOutcome.Refused {
-                session_id: session_id.clone(), action: "open", attached: false,
-                code: code.clone(), message: message.clone(),
-            }
-        }
-        e => fail e,
+    match rex.switch_session(from, session_id, .None, .None)? {
+        brex.rex.SwitchOutcome.Switched(view) => ChoiceOutcome.Opened {
+            session_id: session_id.clone(), label: label.clone(), view,
+        },
+        brex.rex.SwitchOutcome.Refused { code, message, .. } => ChoiceOutcome.Refused {
+            session_id: session_id.clone(), action: "open", attached: false, code, message,
+        },
     }
-    rex.commit_switch()
-    ChoiceOutcome.Opened { session_id: session_id.clone(), label: label.clone(), view }
 }
 
-priv fn open_choice(row: brex.picker.Row, mut rex: brex.rex.Control) -> ChoiceOutcome
+priv fn open_choice(row: brex.picker.Row, from: Option<str>, mut rex: brex.rex.Control) -> ChoiceOutcome
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     match row {
-        .Session { session_id, label } => attach_session(session_id, label, mut rex)?,
+        .Session { session_id, label } => open_session(session_id, label, from, mut rex)?,
         .Create { name } => {
             let created = try {
                 rex.create_session(name, brex.actions.shell_layout(.None))?
@@ -712,7 +707,7 @@ priv fn open_choice(row: brex.picker.Row, mut rex: brex.rex.Control) -> ChoiceOu
                 }
                 e => fail e,
             }
-            attach_session(created, name, mut rex)?
+            open_session(created, name, from, mut rex)?
         }
     }
 }
@@ -824,9 +819,8 @@ priv fn overlay_choice(mut live: Live, mut rex: brex.rex.Control,
         .Session { session_id, .. } if session_id == live.state.session => return OverlayEvent.ClosedPicker,
         _ => {}
     }
-    match open_choice(row, mut rex)? {
+    match open_choice(row, .Some(live.state.session.clone()), mut rex)? {
         .Opened { session_id, label, view } => {
-            brex.actions.release_session(mut rex, live.state.session)?
             live.next_session = .Some(SwitchTarget { session_id, label, view, pending: [] })
             OverlayEvent.Switch
         }
@@ -1049,7 +1043,7 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
         if quit { return WindowNext.Quit }
         match chosen {
             .Some(row) => {
-                match open_choice(row, mut rex)? {
+                match open_choice(row, .None, mut rex)? {
                     .Opened { session_id, label, view } => {
                         return WindowNext.Session {
                             session_id,
@@ -2697,16 +2691,19 @@ test "a destroyed event ends the view even without a newer revision" {
 test "attaching another session drops a buffered destruction of the old one" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
-        let (c, server) = test_replies([ok(1, "{\"view\":${target}}")])?
+        let (c, server) = test_replies([ok(1, "{\"view\":${target}}"), ok(2, "{}")])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         c.watch("s")
         c.events.push(brex.rex.SessionEvent.Destroyed)
 
-        let attached = c.attach_view("t")?
-        c.commit_switch()
-        assert brex.window.sync_events(mut c, "t", attached)? is .Some(view) && view.label == "work"
-        assert c.next_id == 2u64
+        let outcome = c.switch_session(.Some("s"), "t", .None, .None)?
+        let view = match outcome {
+            brex.rex.SwitchOutcome.Switched(view) => view,
+            _ => { assert false; return },
+        }
+        assert brex.window.sync_events(mut c, "t", view)? is .Some(seen) && seen.label == "work"
+        assert c.next_id == 3u64
     }
 }
 
