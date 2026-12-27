@@ -6,120 +6,141 @@ fn socket_path(server: Option<str>, runtime_dir: Option<str>) -> str {
     s.replace("unix://", "")
 }
 
-/// `brex`: prints every session.
-fn list(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    let rex = brex.rex.Control.open(path)?
-    defer rex.close()
-    for s in rex.sessions()? { print("${s.label}  ${s.session_id}\n")? }
-}
-
-/// `brex NAME`: shows the terminal that has the focus in session NAME, and types into it.
-/// Ctrl+] leaves. When input or output isn't a terminal, it only shows.
-fn attach(path: str, name: str)
-    needs { std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Tty }
-    fails { brex.rex.Error } {
-    let rex = brex.rex.Control.open(path)?
-    defer rex.close()
-    let (session, block) = focused_terminal(mut rex, name, .None)?
-    let stream = brex.rex.Stream.open(path, rex.ticket(session, block)?)?
-    defer stream.close()
-
-    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
-        print(rex.screen(session, block)?)?
-        loop {
-            match stream.next(mut rex, .None)? {
-                .Output(output) => print(output)?
-                .Ended => return
-                .Resized { .. } | .Keyboard => {}
-            }
-        }
+/// The file with the last session's ID, or none when there is no home directory to keep it in.
+fn last_file(state_home: Option<str>, home: Option<str>) -> Option<str> {
+    let state = match state_home {
+        .Some(dir) if !dir.is_empty() => dir.clone(),
+        _ => "${home ?? return .None}/.local/state",
     }
-
-    let keyboard = Keyboard.open() catch { e => fail .Io(e) }
-    defer keyboard.close()
-    print("\u{1b}[2J\u{1b}[H")? // clear, so the terminal's cursor positions match ours
-    print(rex.screen(session, block)?)?
-    loop {
-        match stream.next(mut rex, .Some(keyboard.tty.borrow().raw_fd()))? {
-            .Output(output) => print(output)?
-            .Resized { .. } => {} // the terminal we run in keeps its own size
-            .Keyboard => {
-                let keys = keyboard.read() catch { e => fail .Io(e) }
-                if !keys.text.is_empty() { rex.write(session, block, keys.text)? }
-                if keys.quit { return }
-            }
-            .Ended => return
-        }
-    }
+    .Some("$state/brex/last-session")
 }
 
-/// `brex window NAME [WINDOW]`: the same terminal, or the one in Rex window WINDOW, in a window of its own.
-fn open_window(path: str, name: str, window: Option<str>)
-    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
-    fails { brex.rex.Error, brex.window.NoWindow } {
-    let rex = brex.rex.Control.open(path)?
-    defer rex.close()
+priv const USAGE: str = """
+    Shows your Rex sessions in a window of its own.
 
-    let session = session_named(mut rex, name)?
-    let view = view_for_window(mut rex, session, window)?
-    brex.window.show(name, path, mut rex, session, mut view)?
+    Usage:
+      brex [flags]
+
+    With no session, brex opens the last one it showed.
+
+    Options:
+      -s, --session SESSION  open session SESSION
+      -w, --window WINDOW    go to window WINDOW of that session
+          --version          print the version
+      -h, --help             print this help
+    """
+
+priv const EXIT_USAGE: u8 = 2
+
+/// What the command line asks for.
+@derive(Eq)
+priv enum Command {
+    Open(brex.window.Wanted),
+    Version,
+    Help,
 }
 
-/// The session's view, focused on the tab `window` names when given.
-fn view_for_window(mut rex: brex.rex.Control, session: str, window: Option<str>) -> brex.rex.SessionView
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let attached = rex.attach_view(session)?
-    if window is .Some(which) {
-        let target = brex.rex.window_named(attached, which)? ?? fail .Protocol("no window named $which")
-        rex.focus_window(session, target.window_id)?
-        return rex.view(session)?
-    }
-    attached
+@derive(std.Show) priv struct BadUsage { message: str }
+
+/// The value of the flag at `at`, which is the next argument.
+fn value_of(args: Vec<str>, at: u64) -> str fails { BadUsage } {
+    args.get_cloned(at + 1) ?? fail BadUsage { message: "${args[at]} needs a name" }
 }
 
-/// Attaches to session NAME. Returns its ID and that of the block that has the focus in `window`,
-/// or in the active window.
-fn focused_terminal(mut rex: brex.rex.Control, name: str, window: Option<str>) -> (str, str) needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let session = session_named(mut rex, name)?
-    let block = rex.attach(session, window)? ?? fail .Protocol("$name has no terminal")
-    (session, block)
-}
+fn parse(args: Vec<str>) -> Command fails { BadUsage } {
+    let session: Option<str> = .None
+    let window: Option<str> = .None
 
-fn session_named(mut rex: brex.rex.Control, name: str) -> str needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    for s in rex.sessions()? {
-        if s.label == name { return s.session_id.clone() }
-    }
-    fail .Protocol("no session named $name")
-}
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = args[at]
+        if arg == "-h" || arg == "--help" { return .Help }
+        if arg == "--version" { return .Version }
 
-fn print(bytes: [u8]) needs { std.sys.Stdio } fails { brex.rex.Error } {
-    std.sys.Stdio.write_out(bytes) catch { e => fail .Io(e) }
-}
-
-pub fn main() -> u8 needs { std.sys.Host } {
-    let path = socket_path(std.sys.Env.var("REX_SERVER"), std.sys.Env.var("XDG_RUNTIME_DIR"))
-    let args = std.os.args()
-    try {
-        if args.len() == 1 && args[0] == "window" {
-            provide { ui.WindowHost } { brex.window.pick(path)? }
-        } else if args.len() >= 2 && args[0] == "window" {
-            provide { ui.WindowHost } { open_window(path, args[1], args.get_cloned(2))? }
-        } else if args.len() == 0 {
-            list(path)?
+        if arg == "-s" || arg == "--session" {
+            session = .Some(value_of(args, at)?)
+        } else if arg == "-w" || arg == "--window" {
+            window = .Some(value_of(args, at)?)
         } else {
-            attach(path, args[0])?
+            fail BadUsage { message: "unknown argument: $arg" }
         }
+        at += 2
+    }
+
+    match session {
+        .Some(name) => .Open(.Named { session: name, window }),
+        .None => {
+            if window is .Some(_) { fail BadUsage { message: "--window needs --session" } }
+            .Open(.Last)
+        }
+    }
+}
+
+fn places() -> brex.window.Places needs { std.sys.Env } {
+    brex.window.Places {
+        socket: socket_path(std.sys.Env.var("REX_SERVER"), std.sys.Env.var("XDG_RUNTIME_DIR")),
+        last_file: last_file(std.sys.Env.var("XDG_STATE_HOME"), std.sys.Env.var("HOME")),
+    }
+}
+
+/// Opens the app window. Returns the exit status.
+fn open(wanted: brex.window.Wanted) -> u8
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix } {
+    try {
+        brex.window.run(places(), wanted)?
         0
     } catch {
         brex.window.NoWindow {} => {
             std.sys.Stdio.eprintln("brex: can't open a window: no display, or no Vulkan driver")
             1
         }
-        e => {
-            std.sys.Stdio.eprintln("brex: $path: $e")
+        brex.window.NotFound { message } => {
+            std.sys.Stdio.eprintln("brex: $message")
             1
         }
     }
+}
+
+fn print(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? ()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let command = try {
+        parse(std.os.args())?
+    } catch {
+        BadUsage { message } => {
+            std.sys.Stdio.eprintln("brex: $message\nRun \"brex --help\" for more information.")
+            return EXIT_USAGE
+        }
+    }
+    match command {
+        .Open(wanted) => { provide { ui.WindowHost } { open(wanted) } }
+        .Version => { print("brex ${brex.rex.VERSION}"); 0 }
+        .Help => { print(USAGE); 0 }
+    }
+}
+
+priv fn usage_error(args: Vec<str>) -> str {
+    try { let _ = parse(args)?; "" } catch { BadUsage { message } => message.clone() }
+}
+
+test "sessions and windows are named with Rex's flags" {
+    assert parse([])? == .Open(.Last)
+    assert parse(["-s", "work"])? == .Open(.Named { session: "work", window: .None })
+    assert parse(["--window", "notes", "--session", "work"])? == .Open(.Named { session: "work", window: .Some("notes") })
+}
+
+test "a bad command line says what is wrong" {
+    assert usage_error(["work"]) == "unknown argument: work"
+    assert usage_error(["-s"]) == "-s needs a name"
+    assert usage_error(["-w", "notes"]) == "--window needs --session"
+}
+
+test "the last session is kept in the state directory" {
+    assert last_file(.Some("/state"), .Some("/home/me")) == .Some("/state/brex/last-session")
+    assert last_file(.None, .Some("/home/me")) == .Some("/home/me/.local/state/brex/last-session")
+    assert last_file(.None, .None) is .None
 }
 
 test "the socket comes from REX_SERVER, then the runtime directory" {
@@ -159,7 +180,7 @@ test "naming a tab attaches first, focuses it, and reads the view after the chan
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let view = brex.view_for_window(mut c, "s", .Some("notes"))?
+        let view = brex.window.view_for_window(mut c, "s", .Some("notes"))?
         assert view.revision == 3u64
         assert view.active_window_id is .Some("w2")
         expect_sent(server, "session.attach", "{\"session_id\":\"s\"}")
@@ -183,10 +204,10 @@ test "naming a tab in a session with none fails without changing it" {
         defer c.close()
 
         let message = try {
-            let _ = brex.view_for_window(mut c, "s", .Some("work"))?
+            let _ = brex.window.view_for_window(mut c, "s", .Some("work"))?
             "opened"
         } catch {
-            brex.rex.Error.Protocol(message) => message,
+            brex.window.NotFound { message } => message.clone(),
             _ => ?,
         }
         assert message == "no window named work; there are:"

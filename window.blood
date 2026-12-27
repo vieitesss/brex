@@ -68,10 +68,10 @@ fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, sessi
         errdefer stream.close()
 
         let size = loop {
-            match stream.next(mut rex, .None)? {
+            match stream.next(mut rex)? {
                 .Resized { cols, rows } => break vt.GridSize.new(rows, cols)
                 .Ended => { stream.close(); return .None }
-                .Output(_) | .Keyboard => {}
+                .Output(_) => {}
             }
         }
 
@@ -495,7 +495,6 @@ priv fn read_output(mut win: ui.Window, mut rex: brex.rex.Control, mut terminal:
                     terminal.fit.resized(terminal.pane.term.size())
                 }
                 .Some(.Ended) => { ended = true; break true }
-                .Some(.Keyboard) => {}
             }
             if std.sys.Clock.now() - started > FRAME_NS { break false }
         }
@@ -508,12 +507,6 @@ priv fn read_output(mut win: ui.Window, mut rex: brex.rex.Control, mut terminal:
     if drained { watches.rearm() }
     update_title(mut state, mut win, mut terminal)
     Output { drained, ended }
-}
-
-priv fn open_window(session_label: str) -> ui.Window needs { ui.WindowHost } fails { NoWindow } {
-    let win = ui.Window.open(OPEN_W, OPEN_H, session_label, .Dark, .Standard { start_hidden: true, min_w_pt: 240.0, min_h_pt: 140.0 })
-    if !win.is_open() { fail NoWindow {} }
-    win
 }
 
 /// Opens a shell tab when a session that just opened has none, then returns its new view.
@@ -555,26 +548,6 @@ priv fn size_window(mut win: ui.Window, terminal: Terminal) -> ((f32, f32), (f32
     let window: (f32, f32) = (std.f32.ceil(w), std.f32.ceil(scene_h))
     win.set_logical_size(window.0.to_u32(), window.1.to_u32())
     (window, (w, scene_h))
-}
-
-/// Opens a window for the session and follows its focused block as focus, tabs, and blocks change.
-///
-/// The window keeps its OS size across swaps, and a new terminal takes it with a polite own.
-/// When the session ends or has no blocks left, the picker takes over in the same window.
-pub fn show(session_label: str, path: str, mut rex: brex.rex.Control, session: str, mut view: brex.rex.SessionView)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
-    fails { brex.rex.Error, NoWindow } {
-    let _ = window_loop(session_label, path, mut rex,
-        WindowOpening.Session { session_id: session.clone(), view: view.clone() })?
-}
-
-/// `brex window`: opens a picker on Rex's sessions, then opens the chosen session in the same window.
-pub fn pick(path: str)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
-    fails { brex.rex.Error, NoWindow } {
-    let rex = brex.rex.Control.open(path)?
-    defer rex.close()
-    let _ = window_loop("brex", path, mut rex, WindowOpening.Picker)?
 }
 
 priv struct PickInput {
@@ -753,7 +726,7 @@ priv fn run_session_next(session: str, session_label: str, path: str, mut win: u
     fails { brex.rex.Error } {
     let outcome = try {
         let result = run_session(session_label, path, mut win, mut rex, session, view,
-            mut shortcuts, mut poll, fixed, move pending)?
+            mut shortcuts, mut poll, fixed, mut screen.window, move pending)?
         SessionOutcome.Ended {
             session_id: session.clone(), reason: result.reason, size: result.size,
             target: result.target, overlay: result.overlay,
@@ -1020,60 +993,6 @@ priv fn draw_picker(mut win: ui.Window, mut scene: ui.Scene<Nothing>, state: bre
     let _ = win.present(mut scene, kind, scene.wants_frame())
 }
 
-priv enum WindowOpening {
-    Picker,
-    Session { session_id: str, view: brex.rex.SessionView },
-}
-
-/// Opens the window and owns its shortcuts, poll, watches, picker state, scene, and loop.
-/// `show` and `pick` differ only in what they open first.
-priv fn window_loop(label: str, path: str, mut rex: brex.rex.Control, opening: WindowOpening)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
-    fails { brex.rex.Error, NoWindow } {
-    let win = open_window(label)?
-    defer win.close()
-
-    let shortcuts = brex.actions.Shortcuts.load(mut rex)?
-    let poll = brex.rex.ControlPoll.open(rex)?
-    defer poll.close()
-
-    let screen = brex.picker.PickScreen { state: brex.picker.State.new(), window: (OPEN_W, OPEN_H) }
-    let scene = ui.Scene.open<Nothing>(512, OPEN_W, OPEN_H)
-    defer scene.close()
-    scene.prefer(.Instant)
-    let input = PickInput.new()
-    let watches = Watches { wakes: [] }
-    defer watches.clear()
-
-    let next = match opening {
-        .Picker => {
-            enter_picker_screen(mut screen, mut win, mut rex, .None, false)?
-            WindowNext.Picker
-        }
-        .Session { session_id, view } => WindowNext.Session {
-            session_id: session_id.clone(),
-            session_label: label.clone(),
-            view: view.clone(),
-            fixed: .None,
-            from: .Named,
-            pending: [],
-        },
-    }
-
-    loop {
-        match move next {
-            .Quit => return,
-            .Picker => {
-                next = run_picker(mut win, mut rex, mut poll, mut screen, mut input, mut scene, mut watches)?
-            }
-            .Session { session_id, session_label, view, fixed, from, pending } => {
-                next = run_session_next(session_id, session_label, path, mut win, mut rex, view,
-                    mut shortcuts, mut poll, fixed, from, mut screen, mut scene, move pending)?
-            }
-        }
-    }
-}
-
 priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll,
     mut screen: brex.picker.PickScreen, mut input: PickInput, mut scene: ui.Scene<Nothing>, mut watches: Watches) -> WindowNext
     needs { ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
@@ -1177,9 +1096,10 @@ priv fn session_work_pending(mut live: Live, mut rex: brex.rex.Control) -> bool
 }
 
 /// Follows one session in the window until the window closes or the session ends.
+/// Keeps `seen_size` at the window's size, for what shows next if the connection breaks.
 priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: brex.rex.Control,
     session: str, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
-    mut poll: brex.rex.ControlPoll, fixed: Option<(f32, f32)>,
+    mut poll: brex.rex.ControlPoll, fixed: Option<(f32, f32)>, mut seen_size: (f32, f32),
     move pending: Vec<brex.rex.ClientAction>) -> SessionFinish
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
@@ -1222,6 +1142,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     let queued = pending
     let queued_started = queued.is_empty()
     loop {
+        seen_size = input.window
         if !queued_started {
             queued_started = true
             let batch = std.mem.replace(mut queued, [])
@@ -1354,7 +1275,7 @@ fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Contr
         match event {
             .Resized { cols, rows } => resize(mut pane, cols, rows)
             .Ended => return (false, .None)
-            .Output(_) | .Keyboard => {}
+            .Output(_) => {}
         }
         if std.sys.Clock.now() - started > MAX_DROP_NS { break } // it may never stop printing
     }

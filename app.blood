@@ -1,0 +1,298 @@
+/// The app window from start to end: what it opens first, what it shows next, and what it does
+/// when Rex can't be reached.
+namespace brex.window
+
+// Blood makes the first title the window's app ID, which must match `brex.desktop`.
+priv const APP_ID: str = "brex"
+
+/// Where Rex listens, and the file that remembers the last session, if there is a place for it.
+pub struct Places {
+    pub socket: str,
+    pub last_file: Option<str>,
+}
+
+/// The session to open first. The last one can be missing, but a named one must exist.
+@derive(Eq)
+pub enum Wanted {
+    Last,
+    Named { session: str, window: Option<str> },
+}
+
+/// Rex has no session or window with the name asked for.
+@derive(std.Show) pub struct NotFound { pub message: str }
+
+/// Everything that outlives one connection to Rex.
+priv struct Shell {
+    screen: brex.picker.PickScreen,
+    input: PickInput,
+    visible: bool = false,
+}
+
+/// Opens the app window on `wanted`, and stays until the user closes it.
+///
+/// Without a connection it says why and waits to try again, over leaving: an app opened from a
+/// launcher has no terminal to print to.
+pub fn run(places: Places, wanted: Wanted)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
+    fails { NoWindow, NotFound } {
+    let win = open_window()?
+    defer win.close()
+
+    let scene = ui.Scene.open<Nothing>(512, OPEN_W, OPEN_H)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    let shell = Shell {
+        screen: brex.picker.PickScreen { state: brex.picker.State.new(), window: (OPEN_W, OPEN_H) },
+        input: PickInput.new(),
+    }
+    let opening = clone_wanted(wanted)
+    loop {
+        let problem = connected(places, mut win, mut scene, mut shell, mut opening)? ?? return
+        std.sys.Stdio.eprintln("brex: can't reach Rex: $problem")
+        if !wait_to_retry(problem, mut win, mut scene, mut shell) { return }
+    }
+}
+
+priv fn open_window() -> ui.Window needs { ui.WindowHost } fails { NoWindow } {
+    let win = ui.Window.open(OPEN_W, OPEN_H, APP_ID, .Dark, .Standard { start_hidden: true, min_w_pt: 240.0, min_h_pt: 140.0 })
+    if !win.is_open() { fail NoWindow {} }
+    win
+}
+
+priv fn clone_wanted(wanted: Wanted) -> Wanted {
+    match wanted {
+        .Last => .Last,
+        .Named { session, window } => .Named { session: session.clone(), window: window.clone() },
+    }
+}
+
+/// Runs the window over one connection to Rex. Returns what broke the connection, or none when
+/// the user closed the window.
+priv fn connected(places: Places, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut shell: Shell, mut opening: Wanted) -> Option<str>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
+    fails { NotFound } {
+    try {
+        let rex = brex.rex.Control.open(places.socket)?
+        defer rex.close()
+        window_loop(places, mut win, mut rex, mut scene, mut shell, mut opening)?
+        .None
+    } catch {
+        NotFound { message } => fail NotFound { message: message.clone() },
+        brex.rex.Error.Io(e) => .Some("${e.kind}: ${e.path}"),
+        brex.rex.Error.Random(e) => .Some("$e"),
+        brex.rex.Error.Json(e) => .Some("Rex sent something brex can't read: $e"),
+        brex.rex.Error.Closed { status, reason } => .Some("the connection closed: $status $reason"),
+        brex.rex.Error.Protocol(message) => .Some(message.clone()),
+        brex.rex.Error.Refused { code, message } => .Some(refusal_detail(code, message)),
+    }
+}
+
+/// Owns the shortcuts, poll and watches of one connection, and shows one thing after another.
+priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Control, mut scene: ui.Scene<Nothing>,
+    mut shell: Shell, mut opening: Wanted)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
+    fails { brex.rex.Error, NotFound } {
+    let shortcuts = brex.actions.Shortcuts.load(mut rex)?
+    let poll = brex.rex.ControlPoll.open(rex)?
+    defer poll.close()
+    let watches = Watches { wakes: [] }
+    defer Watches.clear(mut watches)
+
+    // Until the window has been seen, the session's terminal decides its size.
+    let fixed: Option<(f32, f32)> = if shell.visible { .Some(shell.screen.window) } else { .None }
+    let next = first_shown(places, mut rex, opening, fixed)?
+    opening = .Last // after a lost connection, go back to where the user was
+    if next is .Picker { enter_picker_screen(mut shell.screen, mut win, mut rex, .None, false)? }
+    shell.visible = true
+
+    loop {
+        match move next {
+            .Quit => return,
+            .Picker => {
+                next = run_picker(mut win, mut rex, mut poll, mut shell.screen, mut shell.input, mut scene, mut watches)?
+            }
+            .Session { session_id, session_label, view, fixed, from, pending } => {
+                remember(places.last_file, session_id)
+                next = run_session_next(session_id, session_label, places.socket, mut win, mut rex, view,
+                    mut shortcuts, mut poll, fixed, from, mut shell.screen, mut scene, move pending)?
+            }
+        }
+    }
+}
+
+/// Saves the last session. A failure only costs the next start its session, so it is reported
+/// and nothing else.
+priv fn remember(last_file: Option<str>, session_id: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let file = last_file ?? return
+    brex.last.save(file, session_id) catch {
+        e => std.sys.Stdio.eprintln("brex: can't remember the session: $e")
+    }
+}
+
+/// Finds what to show first: the session asked for, or the picker when there is no last session.
+priv fn first_shown(places: Places, mut rex: brex.rex.Control, wanted: Wanted, fixed: Option<(f32, f32)>) -> WindowNext
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error, NotFound } {
+    match wanted {
+        .Named { session, window } => {
+            let id = session_named(mut rex, session)?
+            let view = view_for_window(mut rex, id, window)?
+            WindowNext.Session { session_id: id, session_label: session.clone(), view, fixed, from: .Named, pending: [] }
+        }
+        .Last => {
+            let last = last_session(places.last_file, mut rex)? ?? return WindowNext.Picker
+            match attach_session(last.session_id, last.label, mut rex)? {
+                .Opened { session_id, label, view } =>
+                    WindowNext.Session { session_id, session_label: label, view, fixed, from: .Picker, pending: [] },
+                .Refused { .. } => WindowNext.Picker, // it ended between the list and the attach
+            }
+        }
+    }
+}
+
+/// The last session, if one was saved and Rex still has it.
+priv fn last_session(last_file: Option<str>, mut rex: brex.rex.Control) -> Option<brex.rex.Session>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let saved = brex.last.read(last_file ?? return .None) ?? return .None
+    for s in rex.sessions()? {
+        if s.session_id == saved {
+            return .Some(brex.rex.Session { session_id: s.session_id.clone(), label: s.label.clone() })
+        }
+    }
+    .None
+}
+
+priv fn session_named(mut rex: brex.rex.Control, name: str) -> str
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error, NotFound } {
+    for s in rex.sessions()? {
+        if s.label == name { return s.session_id.clone() }
+    }
+    fail NotFound { message: "no session named $name" }
+}
+
+/// The session's view, with the focus on the window that `window` names when given.
+pub fn view_for_window(mut rex: brex.rex.Control, session: str, window: Option<str>) -> brex.rex.SessionView
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error, NotFound } {
+    let attached = rex.attach_view(session)?
+    let name = window ?? return attached
+
+    let target = brex.rex.window_named(attached, name)?
+    rex.focus_window(session, target.window_id)?
+    rex.view(session)?
+}
+
+/// Shows `problem` until the user answers. Returns whether to try again.
+priv fn wait_to_retry(problem: str, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut shell: Shell) -> bool
+    needs { ui.WindowHost } {
+    let _ = win.set_title(APP_ID)
+    win.set_visible(true)
+    shell.visible = true
+    size_pick_scene(mut scene, shell.screen.window)
+
+    let dirty = true
+    loop {
+        if dirty { draw_problem(problem, mut win, mut scene, shell.screen.window) }
+        dirty = false
+
+        PickInput.poll(mut shell.input, win, MAX_WAIT_MS)
+        while shell.input.at < shell.input.pending {
+            let event = ui.engine.HostEvent { t_ns: 0u64, ..shell.input.events[shell.input.at] }
+            shell.input.at += 1u64
+            if event.kind == ui.engine.EV_RESIZE {
+                handle_picker_resize(mut scene, mut shell.screen, event)
+                dirty = true
+                continue
+            }
+            match brex.problem.answer(event) {
+                .Wait => {}
+                .Retry => return true,
+                .Close => return false,
+            }
+        }
+    }
+}
+
+priv struct ProblemScreen {
+    detail: str,
+    window: (f32, f32),
+    fg: ui.Color,
+    bg: ui.Color,
+}
+
+fn draw_problem_screen(screen: ProblemScreen, mut v: ui.View<Nothing>) {
+    brex.problem.draw(screen.detail, screen.window.0, FONT_SIZE, screen.fg, screen.bg, mut v)
+}
+
+priv fn draw_problem(detail: str, mut win: ui.Window, mut scene: ui.Scene<Nothing>, window: (f32, f32))
+    needs { ui.WindowHost } {
+    let theme = ui.terminal.Theme.dark()
+    let fg = ui.terminal.srgb_to_ui(theme.fg, 1.0)
+    let bg = ui.terminal.srgb_to_ui(theme.bg, 1.0)
+    scene.invalidate()
+    let kind = scene.step_host_with(ProblemScreen { detail: detail.clone(), window, fg, bg }, mut win, draw_problem_screen)
+    let _ = win.present(mut scene, kind, scene.wants_frame())
+}
+
+/// The label of the session that `next` opens, or what it shows instead.
+priv fn shown_name(next: WindowNext) -> str {
+    match next {
+        .Session { session_label, .. } => session_label.clone(),
+        .Picker => "[picker]",
+        .Quit => "[quit]",
+    }
+}
+
+namespace brex.rex
+
+priv const SAVED: str = "/state/brex/last-session"
+priv const TWO_SESSIONS: str = "{\"sessions\":[{\"session_id\":\"s1\",\"label\":\"dev\"},{\"session_id\":\"s2\",\"label\":\"notes\"}]}"
+
+priv fn test_places() -> brex.window.Places {
+    brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
+}
+
+test "the last session opens by its ID, whatever it is called now" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs } {
+        brex.last.save(SAVED, "s2")?
+        let view = std.json.encode(view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]))
+        let (c, server) = test_replies([ok(1, TWO_SESSIONS), ok(2, "{\"view\":$view}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        assert brex.window.shown_name(brex.window.first_shown(test_places(), mut c, .Last, .None)?) == "notes"
+    }
+}
+
+test "the picker shows when there is no last session, or it is gone" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs } {
+        let (c, server) = test_replies([ok(1, TWO_SESSIONS), ok(2, TWO_SESSIONS), failed(3, "session_not_found", "gone")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        assert brex.window.shown_name(brex.window.first_shown(test_places(), mut c, .Last, .None)?) == "[picker]"
+
+        brex.last.save(SAVED, "s9")?
+        assert brex.window.shown_name(brex.window.first_shown(test_places(), mut c, .Last, .None)?) == "[picker]"
+
+        brex.last.save(SAVED, "s1")?
+        assert brex.window.shown_name(brex.window.first_shown(test_places(), mut c, .Last, .None)?) == "[picker]"
+    }
+}
+
+test "a named session that doesn't exist is an error" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs } {
+        let (c, server) = test_replies([ok(1, TWO_SESSIONS)])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let message = try {
+            let _ = brex.window.first_shown(test_places(), mut c, .Named { session: "nope", window: .None }, .None)?
+            "opened"
+        } catch {
+            brex.window.NotFound { message } => message.clone(),
+            _ => ?,
+        }
+        assert message == "no session named nope"
+    }
+}

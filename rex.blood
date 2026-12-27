@@ -167,7 +167,6 @@ pub const VERSION: str = "0.1.0"
 
 priv const PART: u64 = 983_040 // the most Rex puts in one answer
 pub const MOST: u64 = 4_000_000 // the most we read back for one line
-priv const RECENT: u64 = MOST
 priv const ANCHOR: u64 = 400
 priv const MAX_SKIPS: u64 = 3 // stray bytes skipped when a read starts inside a character
 
@@ -246,19 +245,6 @@ pub fn Control.attach_all(mut c: Control) -> Vec<Session> needs { std.sys.Net, s
     c.call<AttachAllArgs, SessionList>("session.attach_all", args)?.sessions ?? []
 }
 
-/// Attaches to a session. Returns the block that has the focus, if any, in the window that `window`
-/// names, or in the active one.
-pub fn Control.attach(mut c: Control, session_id: str, window: Option<str>) -> Option<str> needs { std.sys.Net, std.sys.Random } fails { Error } {
-    let view = c.attach_view(session_id)?
-    let windows = view.windows ?? []
-    if window is .Some(name) { return windows[find_window(windows, name)?].focused_block_id.clone() }
-    let active = view.active_window_id ?? return .None
-    for w in windows {
-        if w.window_id == active { return w.focused_block_id.clone() }
-    }
-    .None
-}
-
 /// Attaches to a session and returns the view Rex sends with the attachment.
 pub fn Control.attach_view(mut c: Control, session_id: str) -> SessionView needs { std.sys.Net, std.sys.Random } fails { Error } {
     let previous = c.session_id.clone()
@@ -297,10 +283,10 @@ pub fn Control.focus_window(mut c: Control, session_id: str, window_id: str) -> 
 }
 
 /// The window named `name` in `view`, by label, position, or unique leading label.
-pub fn window_named(view: SessionView, name: str) -> Option<Window> needs {} fails { Error } {
+pub fn window_named(view: SessionView, name: str) -> Window fails { brex.window.NotFound } {
     let windows = view.windows ?? []
     let at = find_window(windows, name)?
-    .Some(windows[at].clone())
+    windows[at].clone()
 }
 
 /// Restores which session's events the control connection follows without sending a request.
@@ -310,7 +296,7 @@ pub fn Control.watch(mut c: Control, session_id: str) {
 
 /// The index of the window that `name` means: its label, else its position from 1, else the
 /// beginning of just one label.
-fn find_window(windows: Vec<Window>, name: str) -> u64 fails { Error } {
+fn find_window(windows: Vec<Window>, name: str) -> u64 fails { brex.window.NotFound } {
     for n in 0..windows.len() { if windows[n].label == name { return n } }
     for n in 0..windows.len() { if "${n + 1}" == name { return n } }
     let found: Vec<u64> = []
@@ -320,7 +306,7 @@ fn find_window(windows: Vec<Window>, name: str) -> u64 fails { Error } {
         labels.push("\n  ${n + 1}  ${windows[n].label}")
     }
     if found.len() == 1 { return found[0] }
-    fail .Protocol("${if found.is_empty() { "no window" } else { "more than one window" }} named $name; there are:$labels")
+    fail brex.window.NotFound { message: "${if found.is_empty() { "no window" } else { "more than one window" }} named $name; there are:$labels" }
 }
 
 /// A one-time ticket to open a `Stream` of the terminal's output.
@@ -454,26 +440,6 @@ pub fn Control.process_cwd(mut c: Control, session_id: str, block_id: str) -> Op
     }
 }
 
-/// The terminal's scrollback and screen, as escape sequences that redraw it.
-///
-/// Rex can keep 64 MB of scrollback. When there is much more than `RECENT` bytes, this leaves out the oldest.
-pub fn Control.screen(mut c: Control, session_id: str, block_id: str) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
-    let args = FormatOptions { format: "vt", extra_cursor: true, extra_style: true,
-        extra_modes: false, extra_keyboard: false, extra_kitty_keyboard: false, extra_scrolling_region: false, extra_tabstops: false, extra_charsets: false,
-        unwrap: false, max_bytes: PART }
-    let first = c.call<FormatArgs, Screen>("com.superlogical.terminal.format", FormatArgs { session_id: session_id.clone(), block_id: block_id.clone(), args })?
-    let id = first.id ?? return first.content // that was all of it
-    let skip = first.total > first.content.len() + RECENT
-    if skip {
-        let tail = c.read_parts(session_id, block_id, id, first.total - RECENT, .None)?
-        return after_first_line(tail)
-    }
-    let text = first.content.clone()
-    let tail = c.read_parts(session_id, block_id, id, text.len(), .None)?
-    text.push(tail)
-    text
-}
-
 /// Rex's copy of the terminal's text, and where the part we have begins.
 /// `total` and `start` count from the end of the leading prefix (`skip` bytes).
 pub struct History { id: u64, total: u64, start: u64, anchor: str, skip: u64 = 0 }
@@ -485,21 +451,16 @@ fn Control.capture(mut c: Control, session_id: str, block_id: str) -> Screen nee
     c.call<FormatArgs, Screen>("com.superlogical.terminal.format", FormatArgs { session_id: session_id.clone(), block_id: block_id.clone(), args })?
 }
 
+/// Reads from `from` until `to`. Retries at most `MAX_SKIPS` times when the start falls inside a
+/// UTF-8 character.
 fn Control.read(mut c: Control, session_id: str, block_id: str, id: u64, from: u64, to: u64) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
-    c.read_parts(session_id, block_id, id, from, .Some(to))?
-}
-
-/// Reads from `from` until `to`, or to the end when `to` is none. Retries at most `MAX_SKIPS`
-/// times when the start falls inside a UTF-8 character.
-fn Control.read_parts(mut c: Control, session_id: str, block_id: str, id: u64, from: u64, to: Option<u64>) -> str needs { std.sys.Net, std.sys.Random } fails { Error } {
     let text = ""
     let offset = from
     let first = true
     let skips: u64 = 0
 
-    loop {
-        if to is .Some(end) && offset >= end { break }
-        let max_bytes = if to is .Some(end) { std.num.min(PART, end - offset) } else { PART }
+    while offset < to {
+        let max_bytes = std.num.min(PART, to - offset)
         let args = ReadArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: ReadPart { id, offset, max_bytes } }
         let part = c.call<ReadArgs, Part>("com.superlogical.terminal.blob_read", args)?
 
@@ -514,9 +475,7 @@ fn Control.read_parts(mut c: Control, session_id: str, block_id: str, id: u64, f
         text.push(part.data)
         offset += part.data.len()
         if part.eof { break }
-        if part.data.is_empty() {
-            fail .Protocol(if to is .None { "the screen ended early" } else { "the text ended early" })
-        }
+        if part.data.is_empty() { fail .Protocol("the text ended early") }
     }
     text
 }
@@ -967,36 +926,6 @@ fn decode<T: std.Json>(msg: str) -> T fails { Error } {
     std.json.decode<T>(msg) catch { e => fail .Json(e) }
 }
 
-/// Asks for a screen when the server's answers are already waiting: `payloads`, in order.
-priv fn screen_from(payloads: Vec<str>) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
-    let messages: Vec<str> = []
-    for n in 0..payloads.len() { messages.push(ok(n + 1u64, payloads[n])) }
-    let (c, server) = test_replies(messages)?
-    defer std.sys.Net.close_quiet(move server)
-    defer c.close()
-    c.screen("s", "b")?
-}
-
-test "a screen too big for one answer is read in parts" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        assert screen_from(["{\"content\":\"all\"}"])? == "all"
-        assert screen_from([
-            "{\"content\":\"one \",\"id\":3,\"total\":13}",
-            "{\"data\":\"two \",\"eof\":false}",
-            "{\"data\":\"three\",\"eof\":true}",
-        ])? == "one two three"
-    }
-}
-
-test "the oldest part of a huge screen is left out, up to a whole line" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        assert screen_from([
-            "{\"content\":\"oldest\",\"id\":3,\"total\":60000000}",
-            "{\"data\":\"half a line\\r\\nrecent\",\"eof\":true}",
-        ])? == "recent"
-    }
-}
-
 test "a window is found by label, position, or the beginning of one label" {
     let windows: Vec<Window> = []
     for label in ["subagent-build-1", "subagent-build-10", "review", "2"] { windows.push(Window { window_id: "w", label: label.clone() }) }
@@ -1005,7 +934,7 @@ test "a window is found by label, position, or the beginning of one label" {
     assert find_window(windows, "2")? == 3
     assert find_window(windows, "rev")? == 2
     for name in ["subagent", "nope", "9"] {
-        assert (try { find_window(windows, name)?; "found" } catch { Error.Protocol(_) => "refused", _ => ? }) == "refused"
+        assert (try { find_window(windows, name)?; "found" } catch { brex.window.NotFound { .. } => "refused" }) == "refused"
     }
 }
 
