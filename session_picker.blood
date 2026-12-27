@@ -8,9 +8,17 @@ namespace brex.session_picker
 /// What handling one picker event asks the host to do.
 pub enum Outcome {
     None,
+    Refused,
     Close,
     Closed,
     Opened { session_id: str, label: str, view: brex.rex.SessionView },
+}
+
+/// What to do with the session the picker is leaving.
+@derive(Copy)
+pub enum LeftSession {
+    Detach,
+    Keep,
 }
 
 /// The result of opening one row from the picker.
@@ -20,21 +28,23 @@ pub enum ChoiceOutcome {
     Refused { session_id: str, action: str, code: str, message: str },
 }
 
-/// One open picker: its screen, whether it needs drawing, and whether it just took a choice.
+/// One open picker: its screen, whether it needs drawing, and the session it is over, if any.
 pub struct OpenPicker {
-    pub screen: brex.picker.PickScreen,
+    screen: brex.picker.PickScreen,
+    from: Option<str> = .None,
     dirty: bool = false,
-    chose: bool = false,
 }
 
 pub fn OpenPicker.new() -> OpenPicker {
-    OpenPicker { screen: brex.picker.PickScreen { state: brex.picker.State.new() } }
+    OpenPicker.from_state(.None, brex.picker.State.new())
 }
 
-/// An open picker around an already made state, for tests and for carrying a picker over.
-pub fn OpenPicker.from_state(move state: brex.picker.State) -> OpenPicker {
-    OpenPicker { screen: brex.picker.PickScreen { state } }
+/// An open picker around an already made state, over `from` when given, for tests.
+pub fn OpenPicker.from_state(left: Option<str>, move state: brex.picker.State) -> OpenPicker {
+    OpenPicker { screen: brex.picker.PickScreen { state }, from: left.clone() }
 }
+
+pub fn OpenPicker.state(p: OpenPicker) -> brex.picker.State { return p.screen.state.clone() }
 
 pub fn OpenPicker.needs_draw(p: OpenPicker) -> bool { p.dirty }
 
@@ -42,13 +52,12 @@ pub fn OpenPicker.drawn(mut p: OpenPicker) { p.dirty = false }
 
 pub fn OpenPicker.mark_dirty(mut p: OpenPicker) { p.dirty = true }
 
-pub fn OpenPicker.took_choice(p: OpenPicker) -> bool { p.chose }
-
-/// Replaces this picker's state with another open picker's, as when a session ends underneath.
+/// Replaces this picker's state with another open picker's, as when a session ends underneath;
+/// the app-window picker is over no session.
 pub fn OpenPicker.adopt(mut p: OpenPicker, move from: OpenPicker) {
     p.screen = move from.screen
+    p.from = .None
     p.dirty = true
-    p.chose = false
 }
 
 /// Clears the search text and refusal, bringing the highlight back into view.
@@ -57,7 +66,6 @@ pub fn OpenPicker.reset(mut p: OpenPicker, height: f32) {
     let _ = brex.picker.State.clear_message(mut p.screen.state)
     let _ = brex.picker.State.reveal(mut p.screen.state, height)
     p.dirty = true
-    p.chose = false
 }
 
 /// Replaces line breaks in a Rex refusal so it prints on one line.
@@ -87,38 +95,42 @@ priv fn OpenPicker.set_sessions(mut p: OpenPicker, move sessions: Vec<brex.rex.S
     changed || moved
 }
 
-/// Takes the session list Rex sent after a list-change event, if one was flagged.
+/// Takes every session list Rex flagged, returning whether any reload changed the list.
 pub fn OpenPicker.follow_list(mut p: OpenPicker, mut rex: brex.rex.Control, height: f32) -> bool
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    if !rex.take_sessions_changed() { return false }
-    let sessions = rex.sessions()?
-    p.set_sessions(move sessions, height)
+    let changed = false
+    while rex.take_sessions_changed() {
+        let sessions = rex.sessions()?
+        if p.set_sessions(move sessions, height) { changed = true }
+    }
+    changed
 }
 
 /// Asks for the current session list and list-change events when the picker appears, detaching a
-/// session we left when it still exists (it has no blocks left).
+/// session we left when `left` asks and Rex still has it (it has no blocks left).
 pub fn OpenPicker.enter(mut p: OpenPicker, mut rex: brex.rex.Control, session_id: Option<str>,
-    attached: bool, height: f32) needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    left: LeftSession, height: f32) needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let sessions = rex.attach_all()?
     if session_id is .Some(id) {
-        let exists = sessions.any { s => s.session_id == id }
-        if attached && exists { rex.detach(id)? }
+        if left is .Detach {
+            let exists = sessions.any { s => s.session_id == id }
+            if exists { rex.detach(id)? }
+        }
         let _ = rex.take_sessions_changed()
     }
     let _ = p.set_sessions(move sessions, height)
 }
 
-/// Opens the picker over the session named `current`, with its text cleared and highlighted.
+/// Opens the picker over the session named `current`, with its highlight on it.
 pub fn OpenPicker.over_session(mut rex: brex.rex.Control, current: str, height: f32)
     -> OpenPicker needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let p = OpenPicker.from_state(brex.picker.State.new())
-    p.enter(mut rex, .Some(current.clone()), false, height)?
-    let _ = brex.picker.State.set_text(mut p.screen.state, "")
-    let _ = brex.picker.State.clear_message(mut p.screen.state)
-    let _ = brex.picker.State.select_session(mut p.screen.state, current)
-    let _ = brex.picker.State.reveal(mut p.screen.state, height)
-    p.dirty = true
-    p
+    let picker = OpenPicker.new()
+    picker.from = .Some(current.clone())
+    picker.enter(mut rex, .Some(current.clone()), .Keep, height)?
+    let _ = brex.picker.State.select_session(mut picker.screen.state, current)
+    let _ = brex.picker.State.reveal(mut picker.screen.state, height)
+    picker.dirty = true
+    picker
 }
 
 pub fn open_session(session_id: str, label: str, from: Option<str>, mut rex: brex.rex.Control) -> ChoiceOutcome
@@ -154,22 +166,16 @@ priv fn open_choice(row: brex.picker.Row, from: Option<str>, mut rex: brex.rex.C
     }
 }
 
-pub fn OpenPicker.resize(mut p: OpenPicker, height: f32) {
-    let _ = brex.picker.State.reveal(mut p.screen.state, height)
+pub fn OpenPicker.resize<Msg: std.Clone + std.Storable>(mut p: OpenPicker, mut scene: ui.Scene<Msg>, window: (f32, f32)) {
+    let _ = brex.picker.State.reveal(mut p.screen.state, window.1)
     p.dirty = true
+    brex.window.size_pick_scene(mut scene, window)
 }
 
-/// Routes one event for the picker open over `from` (when it is over a session), performing
-/// what choosing or creating a session asks of Rex.
+/// Routes one event for the picker, performing what choosing or creating a session asks of Rex.
 pub fn OpenPicker.handle(mut p: OpenPicker, mut rex: brex.rex.Control, event: brex.input.Event,
-    size: (f32, f32), from: Option<str>) -> Outcome
+    size: (f32, f32)) -> Outcome
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    p.chose = false
-    if event.raw.kind == ui.engine.EV_QUIT { return Outcome.Closed }
-    if event.decoded is .Size { height, .. } {
-        p.resize(height)
-        return Outcome.None
-    }
     return match p.screen.feed(event, size) {
         .None => Outcome.None,
         .Redraw => {
@@ -178,26 +184,29 @@ pub fn OpenPicker.handle(mut p: OpenPicker, mut rex: brex.rex.Control, event: br
         }
         .Close => Outcome.Close,
         .Closed => Outcome.Closed,
-        .Choose(row) => p.choose(mut rex, row, from, size.1)?,
+        .Choose(row) => p.choose(mut rex, row, size.1)?,
     }
 }
 
 priv fn OpenPicker.choose(mut p: OpenPicker, mut rex: brex.rex.Control, row: brex.picker.Row,
-    from: Option<str>, height: f32) -> Outcome
+    height: f32) -> Outcome
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    p.chose = true
-    if from is .Some(current) {
+    if p.from is .Some(current) {
         match row {
             .Session { session_id, .. } if session_id == current => return Outcome.Close,
             _ => {}
         }
     }
+    let from: Option<str> = match p.from {
+        .Some(current) => .Some(current.clone()),
+        .None => .None,
+    }
     match open_choice(row, from, mut rex)? {
         .Opened { session_id, label, view } => Outcome.Opened { session_id, label, view },
         .Refused { session_id, action, code, message } => {
-            p.enter(mut rex, .Some(session_id), false, height)?
+            p.enter(mut rex, .Some(session_id), .Keep, height)?
             p.refuse(action, code, message, height)
-            Outcome.None
+            Outcome.Refused
         }
     }
 }
@@ -206,17 +215,6 @@ namespace brex.rex
 
 priv fn sp_key(named: i32) -> brex.input.Event {
     brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: named, b: 0, t_ns: 0u64 })
-}
-
-priv fn sp_text(ch: u8) -> brex.input.Event {
-    brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: ch.to_i32(), t_ns: 0u64 })
-}
-
-priv fn sp_resize(width: f32, height: f32) -> brex.input.Event {
-    brex.input.decode(ui.engine.HostEvent {
-        kind: ui.engine.EV_RESIZE, mods: 0u32,
-        a: brex.input.fixed(width), b: brex.input.fixed(height), t_ns: 0u64,
-    })
 }
 
 priv fn sp_quit() -> brex.input.Event {
@@ -231,13 +229,22 @@ priv fn sp_sessions(pairs: [[str; 2]]) -> Vec<brex.rex.Session> {
     out
 }
 
-priv fn sp_picker(move sessions: Vec<brex.rex.Session>, chosen: Option<str>, text: str)
+priv fn sp_picker(move sessions: Vec<brex.rex.Session>, selected: Option<str>, from: Option<str>, text: str)
     -> brex.session_picker.OpenPicker {
     let state = brex.picker.State.new()
     let _ = brex.picker.State.set_sessions(mut state, move sessions)
     if !text.is_empty() { let _ = brex.picker.State.set_text(mut state, text) }
-    if chosen is .Some(id) { let _ = brex.picker.State.select_session(mut state, id) }
-    brex.session_picker.OpenPicker.from_state(move state)
+    if selected is .Some(id) { let _ = brex.picker.State.select_session(mut state, id) }
+    brex.session_picker.OpenPicker.from_state(from, move state)
+}
+
+priv fn sp_with_message(move sessions: Vec<brex.rex.Session>, text: str, message: str)
+    -> brex.session_picker.OpenPicker {
+    let state = brex.picker.State.new()
+    let _ = brex.picker.State.set_sessions(mut state, move sessions)
+    if !text.is_empty() { let _ = brex.picker.State.set_text(mut state, text) }
+    let _ = brex.picker.State.set_message(mut state, message)
+    brex.session_picker.OpenPicker.from_state(.None, move state)
 }
 
 priv fn sp_target() -> str {
@@ -258,8 +265,23 @@ test "an open picker loads Rex's list on entering and detaches a session left be
         defer c.close()
 
         let picker = brex.session_picker.OpenPicker.new()
-        picker.enter(mut c, .Some("s1"), true, 160.0)?
-        assert brex.picker.rows(picker.screen.state).len() == 2u64
+        picker.enter(mut c, .Some("s1"), .Detach, 160.0)?
+        let rows = brex.picker.rows(picker.state())
+        assert rows.len() == 2u64
+        match rows[0] {
+            brex.picker.Row.Session { session_id, label } => {
+                assert session_id == "s1"
+                assert label == "dev"
+            }
+            _ => assert false,
+        }
+        match rows[1] {
+            brex.picker.Row.Session { session_id, label } => {
+                assert session_id == "s2"
+                assert label == "notes"
+            }
+            _ => assert false,
+        }
         assert picker.needs_draw()
         expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
         expect_sent(server, "session.detach", "{\"session_id\":\"s1\"}")
@@ -273,11 +295,14 @@ test "an open picker loads Rex's list on entering and detaches a session left be
         defer c.close()
 
         let picker = brex.session_picker.OpenPicker.new()
-        picker.enter(mut c, .Some("gone"), true, 160.0)?
-        let rows = brex.picker.rows(picker.screen.state)
+        picker.enter(mut c, .Some("gone"), .Detach, 160.0)?
+        let rows = brex.picker.rows(picker.state())
         assert rows.len() == 1u64
         match rows[0] {
-            brex.picker.Row.Session { session_id, .. } => assert session_id == "s2",
+            brex.picker.Row.Session { session_id, label } => {
+                assert session_id == "s2"
+                assert label == "notes"
+            }
             _ => assert false,
         }
         expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
@@ -292,9 +317,10 @@ test "opening the picker over a session highlights the current one without detac
         defer c.close()
 
         let picker = brex.session_picker.OpenPicker.over_session(mut c, "s", 160.0)?
-        assert picker.screen.state.text == ""
-        assert picker.screen.state.message == ""
-        match brex.picker.State.selected(picker.screen.state) {
+        let state = picker.state()
+        assert state.text == ""
+        assert state.message == ""
+        match brex.picker.State.selected(state) {
             .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "s",
             _ => assert false,
         }
@@ -322,23 +348,50 @@ test "an open picker follows Rex's list changes and keeps its text and highlight
         let _ = brex.picker.State.set_sessions(mut state, move initial)
         let _ = brex.picker.State.set_text(mut state, "o")
         let _ = brex.picker.State.move_by(mut state, 1)
-        let picker = brex.session_picker.OpenPicker.from_state(move state)
+        let picker = brex.session_picker.OpenPicker.from_state(.None, move state)
 
         assert picker.follow_list(mut c, 160.0)?
         assert picker.needs_draw()
-        assert picker.screen.state.text == "o"
-        let visible = brex.picker.rows(picker.screen.state)
+        let followed = picker.state()
+        assert followed.text == "o"
+        let visible = brex.picker.rows(followed)
         assert visible.len() == 4u64
         match visible[0] {
             brex.picker.Row.Session { session_id, .. } => assert session_id == "v",
             _ => assert false,
         }
-        match brex.picker.State.selected(picker.screen.state) {
+        match brex.picker.State.selected(followed) {
             .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "u",
             _ => assert false,
         }
         expect_sent(server, "session.list", "{}")
         assert c.next_id == 2u64
+    }
+}
+
+test "an open picker reloads again for list changes that arrive during the list reply" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let first = "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"x\",\"label\":\"ex\"}}}}"
+        let second = "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"y\",\"label\":\"why\"}}}}"
+        let (c, server) = test_replies([first])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("t")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        c.pull(mut poll)?
+
+        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("s"), .None, "")
+        let list = sp_sessions_json()
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, second, .None))?
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, ok(1, list), .None))?
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, ok(2, list), .None))?
+
+        assert !picker.follow_list(mut c, 160.0)?
+        assert c.next_id == 3u64
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.list", "{}")
+        assert !c.take_sessions_changed()
     }
 }
 
@@ -348,8 +401,8 @@ test "choosing a session in the picker attaches the new one before detaching the
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), "")
-        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0), .None)?
+        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), .None, "")
+        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
         match outcome {
             .Opened { session_id, label, view } => {
                 assert session_id == "t"
@@ -358,7 +411,6 @@ test "choosing a session in the picker attaches the new one before detaching the
             }
             _ => assert false,
         }
-        assert picker.took_choice()
         expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
         assert c.next_id == 2u64
     }
@@ -371,13 +423,12 @@ test "choosing a session in the picker attaches the new one before detaching the
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), "")
-        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0), .Some("s"))?
+        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), .Some("s"), "")
+        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
         match outcome {
             .Opened { session_id, .. } => assert session_id == "t",
             _ => assert false,
         }
-        assert picker.took_choice()
         expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
         expect_sent(server, "session.detach", "{\"session_id\":\"s\"}")
     }
@@ -387,10 +438,9 @@ test "choosing a session in the picker attaches the new one before detaching the
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("s"), "")
-        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0), .Some("s"))?
+        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("s"), .Some("s"), "")
+        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
         assert outcome is .Close
-        assert picker.took_choice()
         assert c.next_id == 1u64
     }
 }
@@ -402,8 +452,8 @@ test "creating a session from the picker makes it and opens it" {
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let picker = sp_picker([], .None, "new")
-        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0), .None)?
+        let picker = sp_picker([], .None, .None, "new")
+        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
         match outcome {
             .Opened { session_id, label, view } => {
                 assert session_id == "n1"
@@ -427,12 +477,11 @@ test "a refused choice or creation keeps the picker open, shows why, and reloads
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), "")
-        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0), .Some("s"))?
-        assert outcome is .None
-        assert picker.screen.state.message == "not_found: gone now"
+        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), .Some("s"), "")
+        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
+        assert outcome is .Refused
+        assert picker.state().message == "not_found: gone now"
         assert picker.needs_draw()
-        assert picker.took_choice()
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: open: not_found: gone now\n"
         expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
         expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
@@ -444,12 +493,11 @@ test "a refused choice or creation keeps the picker open, shows why, and reloads
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let picker = sp_picker([], .None, "new")
-        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0), .None)?
-        assert outcome is .None
-        assert picker.screen.state.message == "conflict: too many"
+        let picker = sp_picker([], .None, .None, "new")
+        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
+        assert outcome is .Refused
+        assert picker.state().message == "conflict: too many"
         assert picker.needs_draw()
-        assert picker.took_choice()
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: create: conflict: too many\n"
         expect_sent(server, "session.create", "{\"label\":\"new\",\"initial_windows\":[{\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}]}")
         expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
@@ -463,12 +511,12 @@ test "Escape closes the picker and a closed app window ends it" {
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
 
-        let picker = sp_picker(sp_sessions([["s", "dev"]]), .Some("s"), "")
-        let escaped = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ESCAPE), (300.0, 160.0), .None)?
+        let picker = sp_picker(sp_sessions([["s", "dev"]]), .Some("s"), .Some("s"), "")
+        let escaped = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ESCAPE), (300.0, 160.0))?
         assert escaped is .Close
-        let overlay = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ESCAPE), (300.0, 160.0), .Some("s"))?
+        let overlay = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ESCAPE), (300.0, 160.0))?
         assert overlay is .Close
-        let closed = picker.handle(mut c, sp_quit(), (300.0, 160.0), .None)?
+        let closed = picker.handle(mut c, sp_quit(), (300.0, 160.0))?
         assert closed is .Closed
         assert c.next_id == 1u64
     }
@@ -481,44 +529,42 @@ test "an open picker tracks resizing, redrawing, resetting, and adopting another
         defer c.close()
 
         let sessions = sp_sessions([["s1", "one"], ["s2", "two"], ["s3", "three"], ["s4", "four"]])
-        let picker = sp_picker(move sessions, .Some("s4"), "")
+        let picker = sp_picker(move sessions, .Some("s4"), .Some("s4"), "")
         assert !picker.needs_draw()
 
-        let resized = picker.handle(mut c, sp_resize(420.0, 112.0), (420.0, 112.0), .None)?
-        assert resized is .None
-        assert picker.screen.state.first == 3u64
+        let scene = ui.Scene.new<u64>(300.0, 160.0)
+        defer scene.close()
+        picker.resize(mut scene, (420.0, 112.0))
+        assert picker.state().first == 3u64
         assert picker.needs_draw()
         picker.drawn()
         assert !picker.needs_draw()
 
-        let close_current = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (420.0, 112.0), .Some("s4"))?
+        let close_current = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (420.0, 112.0))?
         assert close_current is .Close
-        assert picker.took_choice()
-        picker.reset(420.0)
-        assert !picker.took_choice()
+        picker.reset(112.0)
         assert picker.needs_draw()
         picker.drawn()
 
-        let typed = picker.handle(mut c, sp_text('a'), (420.0, 112.0), .None)?
+        let typed = picker.handle(mut c, brex.input.decode(text_host('a')), (420.0, 112.0))?
         assert typed is .None
-        assert picker.screen.state.text == "a"
-        assert picker.needs_draw()
-        picker.drawn()
-        let _ = brex.picker.State.set_message(mut picker.screen.state, "oops")
-        picker.reset(420.0)
-        assert picker.screen.state.text == ""
-        assert picker.screen.state.message == ""
+        assert picker.state().text == "a"
         assert picker.needs_draw()
         picker.drawn()
 
-        let chose_current = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (420.0, 112.0), .Some("s1"))?
-        assert chose_current is .Close
-        assert picker.took_choice()
-        let other = sp_picker(sp_sessions([["x", "extra"]]), .Some("x"), "ex")
+        let with_message = sp_with_message(sp_sessions([["s1", "one"], ["s2", "two"], ["s3", "three"], ["s4", "four"]]), "a", "oops")
+        picker.adopt(move with_message)
+        picker.reset(112.0)
+        let reset = picker.state()
+        assert reset.text == ""
+        assert reset.message == ""
+        assert picker.needs_draw()
+        picker.drawn()
+
+        let other = sp_picker(sp_sessions([["x", "extra"]]), .Some("x"), .Some("x"), "ex")
         picker.adopt(move other)
         assert picker.needs_draw()
-        assert !picker.took_choice()
-        assert picker.screen.state.text == "ex"
+        assert picker.state().text == "ex"
         assert c.next_id == 1u64
     }
 }
