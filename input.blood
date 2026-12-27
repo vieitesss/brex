@@ -1,0 +1,299 @@
+/// What the app window reports: the event buffer, its size in points, and the shared decoding
+/// every screen needs. It knows nothing of terminals, tabs, sessions, or Rex.
+namespace brex.input
+
+pub const HOST_FIXED: f32 = 16.0 // host event coordinates are in sixteenths of a point
+
+priv const MAX_EVENTS: u64 = 32
+
+/// How a wheel event moves what is under the pointer.
+@derive(Copy)
+pub enum Wheel {
+    /// A discrete wheel notch, one step up or down.
+    Steps(i64),
+    /// A precise scroll amount in points, such as from a trackpad.
+    Points(f32),
+}
+
+/// The shared meaning of a host event. Everything else stays in `Event.raw`.
+@derive(Copy)
+pub enum Decoded {
+    Other,
+    Size { width: f32, height: f32 },
+    Position { x: f32, y: f32 },
+    Wheel(Wheel),
+}
+
+/// One event as the window gave it, with the parts every screen shares decoded beside it.
+@derive(Copy)
+pub struct Event {
+    pub raw: ui.engine.HostEvent,
+    pub decoded: Decoded,
+}
+
+/// Decodes the shared parts of a host event: window size, pointer position, and wheel movement.
+/// Units are points, with discrete wheel movement reduced to steps.
+pub fn decode(event: ui.engine.HostEvent) -> Event {
+    if event.kind == ui.engine.EV_RESIZE {
+        return Event {
+            raw: event,
+            decoded: Decoded.Size {
+                width: event.a.to_f32() / HOST_FIXED,
+                height: event.b.to_f32() / HOST_FIXED,
+            },
+        }
+    }
+    if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_DOWN || event.kind == ui.engine.EV_UP {
+        return Event {
+            raw: event,
+            decoded: Decoded.Position {
+                x: event.a.to_f32() / HOST_FIXED,
+                y: event.b.to_f32() / HOST_FIXED,
+            },
+        }
+    }
+    if event.kind == ui.engine.EV_SCROLL {
+        let delta = (0.0 - event.a.to_f32() - event.b.to_f32()) / HOST_FIXED
+        let wheel = if ui.engine.wheel_precise(event.mods) {
+            Wheel.Points(delta)
+        } else if delta > 0.0 {
+            Wheel.Steps(1i64)
+        } else if delta < 0.0 {
+            Wheel.Steps(-1i64)
+        } else {
+            Wheel.Steps(0i64)
+        }
+        return Event { raw: event, decoded: Decoded.Wheel(wheel) }
+    }
+    Event { raw: event, decoded: Decoded.Other }
+}
+
+/// Converts a distance in points to host fixed-point units.
+pub fn fixed(points: f32) -> i32 { (points * HOST_FIXED).to_i32() }
+
+/// A host event with a pointer position in points.
+priv fn pointer_event(kind: u32, x: f32, y: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: 0u32, a: fixed(x), b: fixed(y), t_ns: 0u64 }
+}
+
+/// A host event reporting the window's size in points.
+priv fn resize_event(width: f32, height: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: fixed(width), b: fixed(height), t_ns: 0u64 }
+}
+
+/// Shifts a pointer event's y coordinate by `dy` points, such as past a bar above the pane.
+pub fn shift_y(event: ui.engine.HostEvent, dy: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { b: event.b - fixed(dy), ..event }
+}
+
+/// The window's event buffer, its current size in points, and whether the window reported it.
+pub struct Input {
+    events: buf<ui.engine.HostEvent>,
+    pending: u64,
+    at: u64,
+    size: (f32, f32),
+    reported: bool,
+}
+
+pub fn Input.new(size: (f32, f32)) -> Input {
+    let none = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    Input {
+        events: std.buf.filled<ui.engine.HostEvent>(MAX_EVENTS, none),
+        pending: 0u64,
+        at: 0u64,
+        size,
+        reported: false,
+    }
+}
+
+/// Polls up to `wait` ms for host events into the buffer, resetting the batch.
+pub fn Input.poll(mut i: Input, win: ui.Window, wait: u64) needs { ui.WindowHost } {
+    let count = {
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut i.events, 0, MAX_EVENTS)
+        win.poll(wait, mut room)
+    }
+    if count == 0u64 {
+        // An empty poll is an empty batch, set through the same path as scripted events.
+        i.script([])
+        return
+    }
+    i.pending = count
+    i.at = 0u64
+}
+
+/// Takes the next event in the batch. A resize updates the window size before it is handed on.
+pub fn Input.next(mut i: Input) -> Option<Event> {
+    if i.at >= i.pending { return .None }
+    let event = decode(i.events[i.at])
+    i.at += 1u64
+    if event.decoded is .Size { width, height } {
+        i.size = (width, height)
+        i.reported = true
+    }
+    .Some(event)
+}
+
+/// The current window size in points.
+pub fn Input.size(i: Input) -> (f32, f32) { i.size }
+
+/// Whether the window has reported its current size.
+pub fn Input.reported(i: Input) -> bool { i.reported }
+
+/// Records that the size fixed by the caller is the window's own size.
+pub fn Input.mark_reported(mut i: Input) { i.reported = true }
+
+/// Stops the current batch, dropping what is left in it.
+pub fn Input.skip_rest(mut i: Input) { i.at = i.pending }
+
+/// Starts a batch from the given raw events instead of a window poll.
+pub fn Input.script(mut i: Input, events: [ui.engine.HostEvent]) {
+    let count = std.num.min(events.len(), MAX_EVENTS)
+    let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut i.events, 0, count)
+    for n in 0u64..count { room[n] = events[n] }
+    i.pending = count
+    i.at = 0u64
+}
+
+priv fn text_event(ch: u8) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: ch.to_i32(), t_ns: 0u64 }
+}
+
+test "window reports convert sizes and pointer positions to points" {
+    let input = Input.new((300.0, 160.0))
+    assert !input.reported()
+    input.script([
+        ui.engine.HostEvent {
+            kind: ui.engine.EV_RESIZE,
+            mods: 0u32,
+            a: 320 * 16,
+            b: 200 * 16,
+            t_ns: 0u64,
+        },
+        ui.engine.HostEvent {
+            kind: ui.engine.EV_DOWN,
+            mods: 0u32,
+            a: 24 * 16,
+            b: 36 * 16,
+            t_ns: 0u64,
+        },
+    ])
+
+    let .Some(resize) = input.next() else { assert false; return }
+    match resize.decoded {
+        .Size { width, height } => {
+            assert width == 320.0
+            assert height == 200.0
+        }
+        _ => assert false,
+    }
+    assert input.size() == (320.0, 200.0)
+    assert input.reported()
+
+    let .Some(down) = input.next() else { assert false; return }
+    match down.decoded {
+        .Position { x, y } => {
+            assert x == 24.0
+            assert y == 36.0
+        }
+        _ => assert false,
+    }
+}
+
+test "wheel events decode to steps in both directions and to precise points" {
+    let input = Input.new((300.0, 160.0))
+    input.script([
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: 640, t_ns: 0u64 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: -640, t_ns: 0u64 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: -32, b: 0, t_ns: 0u64 },
+        ui.engine.HostEvent {
+            kind: ui.engine.EV_SCROLL,
+            mods: ui.engine.WHEEL_PRECISE,
+            a: -800,
+            b: 0,
+            t_ns: 0u64,
+        },
+    ])
+
+    let steps: [i64; 3] = [-1i64, 1i64, 1i64]
+    for expected in steps {
+        let .Some(event) = input.next() else { assert false; return }
+        match event.decoded {
+            .Wheel(.Steps(step)) => assert step == expected,
+            _ => assert false,
+        }
+    }
+
+    let .Some(precise) = input.next() else { assert false; return }
+    match precise.decoded {
+        .Wheel(.Points(delta)) => assert delta == 50.0,
+        _ => assert false,
+    }
+}
+
+test "a resize reports the new window size only when read" {
+    let input = Input.new((300.0, 160.0))
+    input.script([resize_event(320.0, 200.0)])
+    assert input.size() == (300.0, 160.0)
+    assert !input.reported()
+
+    let .Some(event) = input.next() else { assert false; return }
+    match event.decoded {
+        .Size { width, height } => {
+            assert width == 320.0
+            assert height == 200.0
+        }
+        _ => assert false,
+    }
+    assert input.size() == (320.0, 200.0)
+    assert input.reported()
+}
+
+test "a batch hands its events back in order" {
+    let input = Input.new((300.0, 160.0))
+    input.script([text_event('a'), resize_event(320.0, 200.0), text_event('b')])
+
+    let a: u8 = 'a'
+    let .Some(first) = input.next() else { assert false; return }
+    assert first.raw.b == a.to_i32()
+    assert input.size() == (300.0, 160.0)
+
+    let .Some(second) = input.next() else { assert false; return }
+    match second.decoded {
+        .Size { width, height } => assert width == 320.0 && height == 200.0,
+        _ => assert false,
+    }
+
+    let b: u8 = 'b'
+    let .Some(third) = input.next() else { assert false; return }
+    assert third.raw.b == b.to_i32()
+    match input.next() {
+        .None => {}
+        .Some(_) => assert false,
+    }
+}
+
+test "a batch can be read in parts and skipped" {
+    let input = Input.new((300.0, 160.0))
+    let events: [ui.engine.HostEvent; 2] = [text_event('a'), text_event('b')]
+    input.script(events)
+
+    let a: u8 = 'a'
+    let b: u8 = 'b'
+    let .Some(first) = input.next() else { assert false; return }
+    assert first.raw.b == a.to_i32()
+    let .Some(second) = input.next() else { assert false; return }
+    assert second.raw.b == b.to_i32()
+    match input.next() {
+        .None => {}
+        .Some(_) => assert false,
+    }
+
+    input.script(events)
+    let .Some(again) = input.next() else { assert false; return }
+    assert again.raw.b == a.to_i32()
+    input.skip_rest()
+    match input.next() {
+        .None => {}
+        .Some(_) => assert false,
+    }
+}
