@@ -1,0 +1,225 @@
+/// Keeps all the live terminals of the active tab together, each in its own place.
+namespace brex.splits
+
+priv const MAX_WAIT_MS: u64 = 1_000
+
+/// One block the active tab shows and the terminal attached to it, if any.
+priv struct Slot {
+    priv block_id: str,
+    priv label: str,
+    priv terminal: bool,
+    priv focused: bool,
+    priv rect: brex.terminal.Rect,
+    priv live: Option<brex.terminal.Terminal> = .None,
+}
+
+/// The terminals shown in the active tab.
+pub struct Splits {
+    priv slots: Vec<Slot> = Vec.new_linear<Slot>(),
+    priv lines: Vec<brex.terminal.Rect> = [],
+}
+
+pub fn Splits.new() -> Splits {
+    Splits {}
+}
+
+/// Follows the active tab's blocks: closes terminals no longer shown, moves the rest to their
+/// new rectangles, adopts the new separation lines, and returns the blocks whose terminal must
+/// be opened.
+pub fn Splits.update(mut s: Splits, _win: ui.Window, shown: brex.layout.Shown, _now: u64) -> Vec<str>
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let lines = shown.lines.clone()
+    let old_slots: Vec<Slot> = std.mem.replace(mut s.slots, Vec.new_linear<Slot>())
+    let next: Vec<Slot> = Vec.new_linear<Slot>()
+    let open: Vec<str> = []
+
+    for block in shown.blocks {
+        let live: Option<brex.terminal.Terminal> = if block.terminal && slot_index(old_slots, block.block_id) is .Some(ix) {
+            let kept = std.mem.replace(mut old_slots[ix].live, .None)
+            match move kept {
+                .Some(t) => {
+                    if !same_rect(block.rect, old_slots[ix].rect) {
+                        brex.terminal.Terminal.place(mut t, block.rect)
+                        brex.terminal.Terminal.window_reported(mut t)
+                        brex.terminal.Terminal.redraw(mut t)
+                    }
+                    .Some(move t)
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+
+        let slot = Slot {
+            block_id: block.block_id.clone(),
+            label: block.label.clone(),
+            terminal: block.terminal,
+            focused: block.focused,
+            rect: block.rect,
+            live: move live,
+        }
+        if slot.terminal && slot.live is .None { open.push(slot.block_id.clone()) }
+        next.push_linear(move slot)
+    }
+
+    close_slots(move old_slots)
+    close_slots(std.mem.replace(mut s.slots, move next))
+    s.lines = lines
+    return open
+}
+
+/// Attaches a terminal the window opened for a shown terminal block.
+pub fn Splits.add(mut s: Splits, _win: ui.Window, move t: brex.terminal.Terminal, _now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let block = brex.terminal.Terminal.block(t)
+    if slot_index(s.slots, block) is .Some(ix) {
+        if s.slots[ix].terminal && s.slots[ix].live is .None {
+            brex.terminal.Terminal.place(mut t, s.slots[ix].rect)
+            brex.terminal.Terminal.window_reported(mut t)
+            let displaced = std.mem.replace(mut s.slots[ix].live, .Some(move t))
+            match move displaced {
+                .Some(old) => brex.terminal.Terminal.close(move old),
+                .None => {}
+            }
+            return
+        }
+    }
+
+    brex.terminal.Terminal.close(move t)
+}
+
+/// Closes every terminal still attached.
+pub fn Splits.close(move s: Splits) needs { std.sys.Net, std.sys.Random } {
+    let brex.splits.Splits { slots, .. } = move s
+    close_slots(move slots)
+}
+
+priv fn close_slots(move slots: Vec<Slot>) needs { std.sys.Net, std.sys.Random } {
+    for slot in move slots {
+        let brex.splits.Slot { live, .. } = move slot
+        match move live {
+            .Some(t) => brex.terminal.Terminal.close(move t),
+            .None => {}
+        }
+    }
+}
+
+priv fn slot_index(slots: Vec<Slot>, block_id: str) -> Option<u64> {
+    for i in 0u64..slots.len_linear() {
+        if slots[i].block_id == block_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn same_rect(a: brex.terminal.Rect, b: brex.terminal.Rect) -> bool {
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+namespace brex.rex
+
+priv fn test_splits_rect(x: f32, y: f32, width: f32, height: f32) -> brex.terminal.Rect {
+    brex.terminal.Rect { x, y, width, height }
+}
+
+priv fn test_splits_block(id: str, label: str, terminal: bool, focused: bool, rect: brex.terminal.Rect) -> brex.layout.ShownBlock {
+    brex.layout.ShownBlock {
+        block_id: id.clone(),
+        label: label.clone(),
+        terminal,
+        focused,
+        rect,
+    }
+}
+
+priv fn test_splits_shown(move blocks: Vec<brex.layout.ShownBlock>) -> brex.layout.Shown {
+    brex.layout.Shown { blocks, lines: [] }
+}
+
+priv fn test_splits_slot_rect(s: brex.splits.Splits, block: str) -> Option<brex.terminal.Rect> {
+    for slot in s.slots {
+        if slot.block_id == block {
+            match slot.live {
+                .Some(t) => return .Some(test_placed(t)),
+                .None => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn test_splits_placed(s: brex.splits.Splits, block: str, rect: brex.terminal.Rect) -> bool {
+    match test_splits_slot_rect(s, block) {
+        .Some(found) => brex.splits.same_rect(found, rect),
+        .None => false,
+    }
+}
+
+test "update keeps shown terminals, moves them, and asks to open new ones" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let rect_t = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let first = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+            test_splits_block("t", "notes", false, false, rect_t),
+        ])
+
+        let to_open = s.update(win, first, 0u64)
+        assert to_open.len() == 2u64 && to_open[0] == "a" && to_open[1] == "b"
+
+        let again = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        let still_open = s.update(win, again, 0u64)
+        assert still_open.len() == 2u64 && still_open[0] == "a" && still_open[1] == "b"
+
+        s.add(win, test_terminal("a", (8, 20))?, 0u64)
+        let only_b = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        let pending_b = s.update(win, only_b, 0u64)
+        assert pending_b.len() == 1u64 && pending_b[0] == "b"
+
+        s.add(win, test_terminal("b", (8, 20))?, 0u64)
+        let attached = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(win, attached, 0u64).is_empty()
+        assert test_splits_placed(s, "a", rect_a)
+        assert test_splits_placed(s, "b", rect_b)
+
+        let moved_a = test_splits_rect(0.0, 24.0, 100.0, 136.0)
+        let moved_b = test_splits_rect(101.0, 24.0, 199.0, 136.0)
+        let moved = test_splits_shown([
+            test_splits_block("a", "renamed", true, true, moved_a),
+            test_splits_block("b", "b", true, false, moved_b),
+        ])
+        assert s.update(win, moved, 0u64).is_empty()
+        assert test_splits_placed(s, "a", moved_a)
+        assert test_splits_placed(s, "b", moved_b)
+
+        let removed_b = test_splits_shown([
+            test_splits_block("a", "renamed", true, true, moved_a),
+        ])
+        assert s.update(win, removed_b, 0u64).is_empty()
+        assert test_splits_slot_rect(s, "b") is .None
+
+        let back = test_splits_shown([
+            test_splits_block("a", "renamed", true, true, moved_a),
+            test_splits_block("b", "b", true, false, moved_b),
+        ])
+        let reopen = s.update(win, back, 0u64)
+        assert reopen.len() == 1u64 && reopen[0] == "b"
+    }
+}
