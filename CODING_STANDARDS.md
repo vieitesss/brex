@@ -1,0 +1,16 @@
+# Coding standards
+
+Rules a reviewer can check in a diff. `AGENTS.md` covers layout and naming.
+
+## Structure
+
+- **One step, one place.** When two or more call sites run the same sequence of calls, move the sequence into one function and call it from each site.
+- **One owner per value.** Store a constant, size or flag in one place and pass it to a module by one route. Keep no copy that has to stay in sync.
+
+## Types
+
+- **Types say only what can happen.** Use an enum when fields can't vary on their own, and `Option` in place of a sentinel such as `""`. Delete an enum that maps one-to-one onto another.
+
+## Visibility
+
+- **Public means used in production.** Mark an item `pub` only when production code outside its file uses it. Put a test in the file whose private code it tests. Inline a function whose body only forwards to another.
