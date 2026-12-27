@@ -20,6 +20,7 @@ pub struct Splits {
     priv lines: Vec<brex.terminal.Rect> = [],
     priv app_focused: bool = true,
     priv pending_keys: Vec<str> = [],
+    priv pointer_block: Option<str> = .None,
 }
 
 pub fn Splits.new() -> Splits {
@@ -211,10 +212,33 @@ priv fn push_fd(mut fds: Vec<i32>, fd: i32) {
 priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let (px, py) = pointer
+    if event.kind == ui.engine.EV_DOWN {
+        match block_index(s.slots, px, py) {
+            .Some(ix) => {
+                s.pointer_block = .Some(s.slots[ix].block_id.clone())
+                clear_other_hover(mut s, ix, px, py)
+                send_pointer(mut s, ix, mut win, event, pointer, now)
+            }
+            .None => {
+                s.pointer_block = .None
+                clear_other_hover(mut s, s.slots.len_linear(), px, py)
+            }
+        }
+        return
+    }
+
     if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_UP {
-        if holder_index(s.slots) is .Some(ix) {
-            send_pointer(mut s, ix, mut win, event, pointer, now)
-            return
+        let held = std.mem.replace(mut s.pointer_block, .None)
+        match move held {
+            .Some(block) => {
+                match slot_index(s.slots, block) {
+                    .Some(ix) => send_pointer(mut s, ix, mut win, event, pointer, now),
+                    .None => {}
+                }
+                if event.kind == ui.engine.EV_MOVE { s.pointer_block = .Some(move block) }
+                return
+            }
+            .None => {}
         }
     }
 
@@ -256,26 +280,12 @@ priv fn clear_other_hover(mut s: Splits, keep: u64, px: f32, py: f32)
         let live = std.mem.replace(mut s.slots[i].live, .None)
         match move live {
             .Some(t) => {
-                if !brex.terminal.Terminal.holds_pointer(t) {
-                    if brex.terminal.Terminal.pointer_to_bar(mut t, ui.engine.EV_MOVE, px, py) {}
-                }
+                if brex.terminal.Terminal.pointer_to_bar(mut t, ui.engine.EV_MOVE, px, py) {}
                 put_live(mut s, i, move t)
             }
             .None => {}
         }
     }
-}
-
-priv fn holder_index(slots: Vec<Slot>) -> Option<u64> {
-    for i in 0u64..slots.len_linear() {
-        match slots[i].live {
-            .Some(t) => {
-                if brex.terminal.Terminal.holds_pointer(t) { return .Some(i) }
-            }
-            .None => {}
-        }
-    }
-    .None
 }
 
 priv fn block_index(slots: Vec<Slot>, x: f32, y: f32) -> Option<u64> {
@@ -504,6 +514,21 @@ priv fn test_splits_at(s: brex.splits.Splits, x: f32, y: f32, id: str) -> bool {
     match s.block_at(x, y) {
         .Some(found) => found == id,
         .None => false,
+    }
+}
+
+priv fn test_splits_cell_point(s: brex.splits.Splits, block: str, col: u64, row: u64) -> (f32, f32) {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => {
+                let m = test_metrics(t)
+                let r = s.slots[ix].rect
+                (r.x + m.pad_x + m.cell_w * col.to_f32() + 1.0,
+                 r.y + m.pad_y + m.cell_h * row.to_f32() + 1.0)
+            }
+            .None => (0.0, 0.0),
+        },
+        .None => (0.0, 0.0),
     }
 }
 
@@ -1146,5 +1171,96 @@ test "loop combines redraw, wait, unsent keys, and descriptors across terminals"
         assert test_splits_has_fd(fds, brex.rex.Control.descriptor(rex))
         assert test_splits_has_fd(fds, test_splits_stream_fd(s, "a", rex))
         assert test_splits_has_fd(fds, test_splits_stream_fd(s, "b", rex))
+    }
+}
+
+test "a program that reads the mouse gets the moves and release of a press in its block" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let rect_n = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "a", "\u{1b}[?1002h\u{1b}[?1006h")
+        test_splits_feed(mut s, "b", "\u{1b}[?1002h\u{1b}[?1006h")
+
+        let (bx, by) = test_splits_cell_point(s, "b", 1u64, 1u64)
+        let (ax, ay) = test_splits_cell_point(s, "a", 2u64, 1u64)
+        let down_b = test_splits_pointer_event(ui.engine.EV_DOWN, bx, by)
+        s.feed_event(mut win, down_b, (bx, by), 0u64)
+        assert test_splits_unsent(s, "b") == "\u{1b}[<0;2;2M"
+        assert test_splits_unsent(s, "a") == ""
+
+        let move_a = test_splits_pointer_event(ui.engine.EV_MOVE, ax, ay)
+        s.feed_event(mut win, move_a, (ax, ay), 0u64)
+        let up_a = test_splits_pointer_event(ui.engine.EV_UP, ax, ay)
+        s.feed_event(mut win, up_a, (ax, ay), 0u64)
+        assert test_splits_unsent(s, "b") == "\u{1b}[<0;2;2M\u{1b}[<32;1;2M\u{1b}[<0;1;2m"
+        assert test_splits_unsent(s, "a") == ""
+
+        let again = test_splits_pointer_event(ui.engine.EV_DOWN, bx, by)
+        s.feed_event(mut win, again, (bx, by), 0u64)
+        let closed_b = test_splits_shown([
+            test_splits_block("a", "a", true, false, rect_a),
+            test_splits_block("n", "notes", false, true, rect_n),
+        ])
+        assert s.update(mut win, closed_b, 0u64).is_empty()
+        s.feed_event(mut win, move_a, (ax, ay), 0u64)
+        s.feed_event(mut win, up_a, (ax, ay), 0u64)
+        assert test_splits_unsent(s, "a") == ""
+    }
+}
+
+test "a press in a block that is not a terminal keeps the pointer until release" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 100.0, 136.0)
+        let rect_b = test_splits_rect(101.0, 24.0, 99.0, 136.0)
+        let rect_n = test_splits_rect(201.0, 24.0, 99.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+            test_splits_block("n", "notes", false, false, rect_n),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "a", "\u{1b}[?1002h\u{1b}[?1006h")
+        test_splits_feed(mut s, "b", "\u{1b}[?1002h\u{1b}[?1006h")
+
+        let in_n: (f32, f32) = (221.0, 44.0)
+        let down_n = test_splits_pointer_event(ui.engine.EV_DOWN, in_n.0, in_n.1)
+        s.feed_event(mut win, down_n, in_n, 0u64)
+        let in_a: (f32, f32) = (21.0, 44.0)
+        let move_a = test_splits_pointer_event(ui.engine.EV_MOVE, in_a.0, in_a.1)
+        let up_a = test_splits_pointer_event(ui.engine.EV_UP, in_a.0, in_a.1)
+        s.feed_event(mut win, move_a, in_a, 0u64)
+        s.feed_event(mut win, up_a, in_a, 0u64)
+        assert test_splits_unsent(s, "a") == ""
+        assert test_splits_unsent(s, "b") == ""
+
+        let move_b = test_splits_pointer_event(ui.engine.EV_MOVE, 150.0, 44.0)
+        s.feed_event(mut win, move_b, (150.0, 44.0), 0u64)
+        assert test_splits_unsent(s, "b") == ""
+
+        let down_b = test_splits_pointer_event(ui.engine.EV_DOWN, 150.0, 44.0)
+        s.feed_event(mut win, down_b, (150.0, 44.0), 0u64)
+        assert test_splits_unsent(s, "b") != ""
     }
 }
