@@ -819,6 +819,10 @@ priv fn no_shortcuts() -> brex.actions.Shortcuts {
     return brex.actions.Shortcuts.from_bindings([])
 }
 
+priv fn session_event(session_id: str, revision: u64) -> str {
+    "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"${session_id}\",\"event\":{\"type\":\"session_view_changed\",\"payload\":{\"revision\":${revision}}}}}}"
+}
+
 test "opening a window sends the keymap request with its actions, default layer, and all server actions" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([ok(1, "{\"bindings\":[]}")])?
@@ -1494,6 +1498,84 @@ test "a refused or malformed session.select keeps the old session and prints one
         assert wrong is .None
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: session.select: session_id must be a non-empty string\n"
         assert c.next_id == 2u64
+    }
+}
+
+test "a switch refused for a missing window keeps the old session's waiting events" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${target}}"),
+            ok(2, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let old = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        let args: Option<std.json.Value> = std.json.decode<Option<std.json.Value>>("{\"session_id\":\"t\",\"window_id\":\"missing\"}") catch { std.json.Bad { .. } => return }
+        c.watch("s")
+        c.events.push(brex.rex.SessionEvent.Destroyed)
+
+        let effect = brex.actions.perform(mut c, "s", old, no_shortcuts(), "session.select", args)?
+        assert effect is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: session.select: not_found: session has no tab missing\n"
+        assert c.session_id == "s"
+        assert c.events.len() == 1u64 && c.events[0] == brex.rex.SessionEvent.Destroyed
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"t\"}")
+        assert c.next_id == 3u64
+    }
+}
+
+test "a switch refused for a refused focus keeps the old session's waiting events" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":\"w2\",\"windows\":[{\"window_id\":\"w2\",\"label\":\"main\",\"focused_block_id\":\"b2\",\"layers\":[{\"layer_id\":\"l2\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[{\"block_id\":\"b2\",\"creator_name\":\"com.superlogical.terminal\"}]}]}]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${target}}"),
+            failed(2, "not_found", "no such window"),
+            ok(3, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let old = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        let args: Option<std.json.Value> = std.json.decode<Option<std.json.Value>>("{\"session_id\":\"t\",\"window_id\":\"w2\"}") catch { std.json.Bad { .. } => return }
+        c.watch("s")
+        c.events.push(brex.rex.SessionEvent.ViewChanged { revision: 4 })
+
+        let effect = brex.actions.perform(mut c, "s", old, no_shortcuts(), "session.select", args)?
+        assert effect is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: session.select: not_found: no such window\n"
+        assert c.session_id == "s"
+        assert c.events.len() == 1u64 && c.events[0] == brex.rex.SessionEvent.ViewChanged { revision: 4 }
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.focus_window", "{\"session_id\":\"t\",\"window_id\":\"w2\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"t\"}")
+        assert c.next_id == 4u64
+    }
+}
+
+test "a refused switch keeps old events that arrive during it and drops the refused session's" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            session_event("s", 6),
+            session_event("t", 7),
+            ok(1, "{\"view\":${target}}"),
+            ok(2, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let old = test_view("b1", brex.layout.TERMINAL, ["b1"])
+        let args: Option<std.json.Value> = std.json.decode<Option<std.json.Value>>("{\"session_id\":\"t\",\"window_id\":\"missing\"}") catch { std.json.Bad { .. } => return }
+        c.watch("s")
+
+        let effect = brex.actions.perform(mut c, "s", old, no_shortcuts(), "session.select", args)?
+        assert effect is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: session.select: not_found: session has no tab missing\n"
+        assert c.session_id == "s"
+        assert c.events.len() == 1u64 && c.events[0] == brex.rex.SessionEvent.ViewChanged { revision: 6 }
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"t\"}")
+        assert c.next_id == 3u64
     }
 }
 
