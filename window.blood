@@ -855,6 +855,9 @@ priv fn overlay_event(mut live: Live, mut input: Input, mut shortcuts: brex.acti
         handle_picker_resize(mut scene, mut screen, event)
         input.window = screen.window
         input.window_reported = true
+        if brex.tabbar.State.reveal(mut live.state.tabs_bar, live.state.tabs, input.window.0) {
+            live.terminal.pane.dirty = true
+        }
         live.overlay_dirty = true
         return OverlayEvent.Keep
     }
@@ -4901,6 +4904,125 @@ test "the active tab stays in view when the view changes or the window resizes" 
         assert bar.first == 0u64
         assert t.pane.dirty
         assert !wide.used
+    }
+}
+
+test "closing the picker after a resize brings the active tab into view" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        let view = tabs_view(1u64, "w6", ids)
+        let tabs = brex.layout.tabs(view)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view,
+            shown: "",
+            tabs,
+            tabs_bar: brex.tabbar.State.new(),
+        }
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(500.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let input = brex.window.Input.new((500.0, 160.0))
+        let escape = ui.engine.HostEvent {
+            kind: ui.engine.EV_KEY,
+            mods: 0u32,
+            a: ui.engine.HOST_KEY_ESCAPE,
+            b: 0,
+            t_ns: 0u64,
+        }
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 2u64)
+        room[0] = resize_event(300.0, 160.0)
+        room[1] = escape
+        input.pending = 2u64
+        input.window_reported = true
+
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let overlay = brex.picker.PickScreen { state: brex.picker.State.new(), window: (500.0, 160.0) }
+        let live = brex.window.Live { state, terminal: t, watches: brex.window.Watches { wakes: [] }, overlay: .Some(move overlay) }
+        defer win.close()
+        defer live.terminal.close()
+
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64, gone_open)?
+        assert driven is .None
+        assert live.overlay is .None
+        assert input.window == (300.0, 160.0)
+        assert live.state.tabs_bar.first == 3u64
+        assert live.terminal.pane.dirty
+    }
+}
+
+test "closing the picker without a resize keeps the tab strip scroll" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding { keys: ["ctrl+shift+s"], action: "client.session.pick" }]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let letter: u8 = 's'
+        let shortcut = ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT,
+            mods: raw_ctrl() | HOST_SHIFT,
+            a: 0,
+            b: letter.to_i32(),
+            t_ns: 0u64,
+        }
+        let (c, server) = test_replies([
+            ok(1, "{\"sessions\":[{\"session_id\":\"s\",\"label\":\"dev\"}]}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let pane = brex.older.new_pane(8, 20)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.window.Scrollback { aged, history: .None, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
+        let t = test_terminal(move pane, move scroll)?
+        let view = tabs_view(1u64, "w6", ids)
+        let tabs = brex.layout.tabs(view)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view,
+            shown: "",
+            tabs,
+            tabs_bar: brex.tabbar.State { first: 1u64, pointer: .None },
+        }
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let typed = std.bytes.Bytes.new()
+        let input = brex.window.Input.new((300.0, 160.0))
+        let room: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut input.events, 0, 1u64)
+        room[0] = shortcut
+        input.pending = 1u64
+        let live = brex.window.Live { state, terminal: t, watches: brex.window.Watches { wakes: [] } }
+        defer win.close()
+        defer live.terminal.close()
+
+        let opened = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64, gone_open)?
+        assert opened is .None
+        match live.overlay {
+            .Some(_) => {}
+            .None => assert false,
+        }
+        assert live.state.tabs_bar.first == 1u64
+
+        input.at = 0u64
+        input.pending = 1u64
+        let closed = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, mut typed, 0u64, gone_open)?
+        assert closed is .None
+        assert live.overlay is .None
+        assert live.state.tabs_bar.first == 1u64
     }
 }
 
