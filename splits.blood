@@ -70,8 +70,9 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
                 .Some(t) => {
                     if !same_rect(block.rect, old_slots[ix].rect) {
                         brex.terminal.Terminal.place(mut t, block.rect)
-                        brex.terminal.Terminal.window_reported(mut t)
-                        brex.terminal.Terminal.redraw(mut t)
+                        if old_slots[ix].rect.width != block.rect.width {
+                            brex.terminal.Terminal.redraw(mut t)
+                        }
                     }
                     (.Some(move t), told, drained, sized)
                 }
@@ -119,7 +120,6 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
             let wanted = s.app_focused && s.slots[ix].focused
             if !wanted { brex.terminal.Terminal.set_focus(mut t, mut win, false, now) }
             brex.terminal.Terminal.place(mut t, s.slots[ix].rect)
-            brex.terminal.Terminal.window_reported(mut t)
             let displaced = std.mem.replace(mut s.slots[ix].live, .Some(move t))
             match move displaced {
                 .Some(old) => brex.terminal.Terminal.close(move old),
@@ -164,7 +164,9 @@ pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.Hos
                 let live = std.mem.replace(mut s.slots[i].live, .None)
                 match move live {
                     .Some(t) => {
-                        brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now)
+                        if !brex.terminal.Terminal.ended(t) {
+                            brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now)
+                        }
                         put_live(mut s, i, move t)
                     }
                     .None => {}
@@ -191,6 +193,63 @@ pub fn Splits.needs_redraw(s: Splits) -> bool {
 
 /// Asks for a frame even though no terminal changed, such as after the tab bar changed.
 pub fn Splits.request_redraw(mut s: Splits) { s.dirty = true }
+
+/// Marks every live terminal as needing a frame, such as after a picker over them closes.
+pub fn Splits.redraw_drawings(mut s: Splits) needs { std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        let live = std.mem.replace(mut s.slots[i].live, .None)
+        match move live {
+            .Some(t) => {
+                brex.terminal.Terminal.redraw(mut t)
+                put_live(mut s, i, move t)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// The foreground and background colors the focused terminal draws with.
+pub fn Splits.colors(s: Splits) -> (ui.Color, ui.Color) { palette(s) }
+
+/// Takes one block's live terminal out of the splits, if it has one.
+pub fn Splits.take_terminal(mut s: Splits, block: str) -> Option<brex.terminal.Terminal> {
+    let .Some(ix) = slot_index(s.slots, block) else { return .None }
+    std.mem.replace(mut s.slots[ix].live, .None)
+}
+
+/// Marks a block as holding the pointer until its release.
+pub fn Splits.capture_pointer(mut s: Splits, block: str) { s.pointer_block = .Some(block.clone()) }
+
+/// Runs `visit` on one block's live terminal, if it has one.
+pub fn Splits.with_terminal<R>(mut s: Splits, block: str, visit: (mut brex.terminal.Terminal) -> R) -> Option<R>
+    needs { std.sys.Net, std.sys.Random } {
+    let .Some(ix) = slot_index(s.slots, block) else { return .None }
+    let live = Splits.take_terminal(mut s, block)
+    match move live {
+        .Some(t) => {
+            let out = visit(mut t)
+            put_live(mut s, ix, move t)
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
+/// Cancels a scrollbar drag in one block after its view had to be reread.
+pub fn Splits.cancel_bar(mut s: Splits, block: str) needs { std.sys.Net, std.sys.Random } {
+    let _ = Splits.with_terminal(mut s, block, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.cancel_bar(mut t))
+}
+
+/// Whether any shown terminal holds the pointer for a drag or selection in its text.
+pub fn Splits.holds_text_pointer(s: Splits) -> bool {
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].live {
+            .Some(t) => if brex.terminal.Terminal.holds_text_pointer(t) { return true },
+            .None => {}
+        }
+    }
+    false
+}
 
 /// Prepares every live terminal's snapshot for the frame the caller is about to draw.
 pub fn Splits.prepare_frames(mut s: Splits, mut win: ui.Window)
@@ -396,7 +455,7 @@ pub fn Splits.begin_events(mut s: Splits) needs { std.sys.Net, std.sys.Random } 
 }
 
 /// Loads older lines, fits, and sends keys for every live non-ended terminal.
-pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, now: u64) -> Vec<LoadRefusal>
+pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, reported: bool, now: u64) -> Vec<LoadRefusal>
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let refusals: Vec<LoadRefusal> = []
     for i in 0u64..s.slots.len_linear() {
@@ -406,7 +465,7 @@ pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, now: u64) 
                 if !brex.terminal.Terminal.ended(t) {
                     let block = s.slots[i].block_id.clone()
                     let result = try {
-                        brex.terminal.Terminal.load_and_type(mut t, mut rex, false, now)?
+                        brex.terminal.Terminal.load_and_type(mut t, mut rex, reported, now)?
                     } catch {
                         e => {
                             put_live(mut s, i, move t)
@@ -426,6 +485,35 @@ pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, now: u64) 
         }
     }
     refusals
+}
+
+/// The program title of the focused block when it is a live terminal.
+pub fn Splits.program_title(s: Splits) -> Option<str> {
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].focused {
+            if !s.slots[i].terminal { return .None }
+            match s.slots[i].live {
+                .Some(t) => return brex.terminal.Terminal.program_title(t),
+                .None => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Runs every shown terminal's timers after a batch of input.
+pub fn Splits.tick(mut s: Splits, mut win: ui.Window, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        let live = std.mem.replace(mut s.slots[i].live, .None)
+        match move live {
+            .Some(t) => {
+                brex.terminal.Terminal.tick(mut t, mut win, now)
+                put_live(mut s, i, move t)
+            }
+            .None => {}
+        }
+    }
 }
 
 /// Whether any shown terminal still has unsent keys.
@@ -462,6 +550,26 @@ pub fn Splits.loop_wait(s: Splits, state: brex.terminal.LoopWait, now: u64) -> u
     wait
 }
 
+/// Gives one pointer event over the tab bar to the block holding the pointer or the focused one.
+pub fn Splits.pointer_to_bar(mut s: Splits, kind: u32, x: f32, y: f32) -> bool
+    needs { std.sys.Net, std.sys.Random } {
+    let ix: Option<u64> = match s.pointer_block {
+        .Some(block) => slot_index(s.slots, block),
+        .None => focused_index(s.slots),
+    }
+    let .Some(i) = ix else { return false }
+    if !s.slots[i].terminal || s.slots[i].live is .None { return false }
+    let live = std.mem.replace(mut s.slots[i].live, .None)
+    match move live {
+        .Some(t) => {
+            let took = brex.terminal.Terminal.pointer_to_bar(mut t, kind, x, y)
+            put_live(mut s, i, move t)
+            took
+        }
+        .None => false,
+    }
+}
+
 /// The descriptors to watch: each live terminal's stream, then the control once.
 pub fn Splits.descriptors(s: Splits, rex: brex.rex.Control) -> Vec<i32> {
     let fds: Vec<i32> = []
@@ -492,9 +600,10 @@ priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEv
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let (px, py) = pointer
     if event.kind == ui.engine.EV_DOWN {
-        match block_index(s.slots, px, py) {
+        match pointer_block_index(s, px, py) {
             .Some(ix) => {
-                s.pointer_block = .Some(s.slots[ix].block_id.clone())
+                let block = s.slots[ix].block_id.clone()
+                brex.splits.Splits.capture_pointer(mut s, block)
                 clear_other_hover(mut s, ix, px, py)
                 send_pointer(mut s, ix, mut win, event, pointer, now)
             }
@@ -521,12 +630,19 @@ priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEv
         }
     }
 
-    match block_index(s.slots, px, py) {
+    match pointer_block_index(s, px, py) {
         .Some(ix) => {
             clear_other_hover(mut s, ix, px, py)
             send_pointer(mut s, ix, mut win, event, pointer, now)
         }
         .None => clear_other_hover(mut s, s.slots.len_linear(), px, py),
+    }
+}
+
+priv fn pointer_block_index(s: Splits, x: f32, y: f32) -> Option<u64> {
+    match brex.splits.Splits.block_at(s, x, y) {
+        .Some(block) => slot_index(s.slots, block),
+        .None => .None,
     }
 }
 
@@ -1866,7 +1982,7 @@ test "loading asks each terminal's own size and only the one typed or clicked in
         let (cols_a, rows_a) = test_splits_grid(s, "a")
         let (cols_b, rows_b) = test_splits_grid(s, "b")
 
-        let first = s.load_and_type(mut rex, 0u64)?
+        let first = s.load_and_type(mut rex, true, 0u64)?
         assert first.len() == 0u64
         assert test_splits_unsent(s, "a") == ""
 
@@ -1886,7 +2002,7 @@ test "loading asks each terminal's own size and only the one typed or clicked in
         s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, click_bx, click_by), (click_bx, click_by), 2u64)
         assert test_splits_used(s, "b")
 
-        let second = s.load_and_type(mut rex, 0u64)?
+        let second = s.load_and_type(mut rex, true, 0u64)?
         assert second.len() == 0u64
 
         let own_b = test_splits_sent(server, "session.own_block")
@@ -1925,7 +2041,7 @@ test "begin_events clears whether every terminal was clicked" {
         defer std.sys.Net.close_quiet(move server)
         defer rex.close()
 
-        let refused = s.load_and_type(mut rex, 0u64)?
+        let refused = s.load_and_type(mut rex, true, 0u64)?
         assert refused.len() == 0u64
 
         let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
@@ -1955,7 +2071,7 @@ test "a load refusal names its block and leaves the next terminal loaded" {
         defer std.sys.Net.close_quiet(move server)
         defer rex.close()
 
-        let refused = s.load_and_type(mut rex, 0u64)?
+        let refused = s.load_and_type(mut rex, true, 0u64)?
         assert refused.len() == 1u64
         assert refused[0].block == "a" && refused[0].code == "gone" && refused[0].message == "not here"
         assert test_splits_unsent(s, "a") == "" && test_splits_unsent(s, "b") == ""
@@ -1988,7 +2104,7 @@ test "another load failure stops before the next terminal" {
         defer rex.close()
 
         let stopped = try {
-            let _ = s.load_and_type(mut rex, 0u64)?
+            let _ = s.load_and_type(mut rex, true, 0u64)?
             false
         } catch {
             Error.Json(_) => true,
@@ -2028,7 +2144,7 @@ test "loading skips an ended terminal" {
         defer std.sys.Net.close_quiet(move server)
         defer rex.close()
 
-        let refused = s.load_and_type(mut rex, 0u64)?
+        let refused = s.load_and_type(mut rex, true, 0u64)?
         assert refused.len() == 0u64
 
         let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
