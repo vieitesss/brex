@@ -140,6 +140,71 @@ pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.Hos
     }
 }
 
+/// Whether any shown terminal needs a frame drawn.
+pub fn Splits.needs_redraw(s: Splits) -> bool {
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].live {
+            .Some(t) => {
+                if brex.terminal.Terminal.needs_redraw(t) { return true }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Whether any shown terminal still has unsent keys.
+pub fn Splits.has_unsent_keys(s: Splits) -> bool {
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].live {
+            .Some(t) => {
+                if brex.terminal.Terminal.has_unsent_keys(t) { return true }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// The shortest wait any shown terminal asks for before its next loop pass.
+pub fn Splits.loop_wait(s: Splits, state: brex.terminal.LoopWait, now: u64) -> u64 {
+    let wait = MAX_WAIT_MS
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].live {
+            .Some(t) => {
+                let asked = brex.terminal.Terminal.loop_wait(t, state, now)
+                if asked < wait { wait = asked }
+            }
+            .None => {}
+        }
+    }
+    wait
+}
+
+/// The descriptors to watch: each live terminal's stream, then the control once.
+pub fn Splits.descriptors(s: Splits, rex: brex.rex.Control) -> Vec<i32> {
+    let fds: Vec<i32> = []
+    let control_fd = brex.rex.Control.descriptor(rex)
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].live {
+            .Some(t) => {
+                let pair = brex.terminal.Terminal.descriptors(t, rex)
+                push_fd(mut fds, pair[0])
+            }
+            .None => {}
+        }
+    }
+    push_fd(mut fds, control_fd)
+    fds
+}
+
+priv fn push_fd(mut fds: Vec<i32>, fd: i32) {
+    for i in 0u64..fds.len() {
+        if fds[i] == fd { return }
+    }
+    fds.push(fd)
+}
+
 priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let (px, py) = pointer
@@ -510,6 +575,47 @@ priv fn test_splits_has_selection(s: brex.splits.Splits, block: str) -> bool {
         },
         .None => false,
     }
+}
+
+priv fn test_splits_redraw(mut s: brex.splits.Splits, block: str)
+    needs { std.sys.Net, std.sys.Random } {
+    let live = brex.splits.take_slot_live(mut s, block)
+    match move live {
+        .Some(t) => {
+            brex.terminal.Terminal.redraw(mut t)
+            brex.splits.put_slot_live(mut s, block, move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn test_splits_type(mut s: brex.splits.Splits, block: str, text: str)
+    needs { std.sys.Net, std.sys.Random } {
+    let live = brex.splits.take_slot_live(mut s, block)
+    match move live {
+        .Some(t) => {
+            test_type(mut t, text)
+            brex.splits.put_slot_live(mut s, block, move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn test_splits_stream_fd(s: brex.splits.Splits, block: str, rex: brex.rex.Control) -> i32 {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => brex.terminal.Terminal.descriptors(t, rex)[0],
+            .None => -1i32,
+        },
+        .None => -1i32,
+    }
+}
+
+priv fn test_splits_has_fd(fds: Vec<i32>, fd: i32) -> bool {
+    for i in 0u64..fds.len() {
+        if fds[i] == fd { return true }
+    }
+    false
 }
 
 test "keys go only to the focused terminal, and are dropped on a block that is not one" {
@@ -895,5 +1001,51 @@ test "a scrollbar drag started in one block keeps the pointer until release" {
         s.feed_event(mut win, test_splits_text('q'), (0.0, 0.0), 0u64)
         assert test_splits_unsent(s, "a") == "q"
         assert test_splits_unsent(s, "b") == ""
+    }
+}
+
+test "loop combines redraw, wait, unsent keys, and descriptors across terminals" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        test_splits_clear_redraw(mut s, "a")
+        test_splits_clear_redraw(mut s, "b")
+        assert !s.needs_redraw()
+        test_splits_redraw(mut s, "b")
+        assert s.needs_redraw()
+        test_splits_clear_redraw(mut s, "b")
+        assert !s.needs_redraw()
+
+        let idle = brex.terminal.LoopWait { drained: true, changed: false }
+        assert !s.has_unsent_keys()
+        assert s.loop_wait(idle, 0u64) > 0u64
+        assert s.loop_wait(brex.terminal.LoopWait { drained: false, changed: false }, 0u64) == 0u64
+        assert s.loop_wait(brex.terminal.LoopWait { drained: true, changed: true }, 0u64) == 1u64
+        test_splits_type(mut s, "b", "x")
+        assert s.has_unsent_keys()
+        assert s.loop_wait(idle, 0u64) == 0u64
+
+        let (rex, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+        let fds = s.descriptors(rex)
+        assert fds.len() == 3u64
+        assert test_splits_has_fd(fds, brex.rex.Control.descriptor(rex))
+        assert test_splits_has_fd(fds, test_splits_stream_fd(s, "a", rex))
+        assert test_splits_has_fd(fds, test_splits_stream_fd(s, "b", rex))
     }
 }
