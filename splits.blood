@@ -21,6 +21,13 @@ pub struct Output {
     pub ended: Vec<str>,
 }
 
+/// Why loading, fitting, or typing in one terminal was refused.
+pub struct LoadRefusal {
+    pub block: str,
+    pub code: str,
+    pub message: str,
+}
+
 /// The terminals shown in the active tab.
 pub struct Splits {
     priv slots: Vec<Slot> = Vec.new_linear<Slot>(),
@@ -213,6 +220,53 @@ pub fn Splits.read_output(mut s: Splits, mut rex: brex.rex.Control, mut win: ui.
 
     if first_live is .Some(ix) { s.read_cursor = (ix + 1u64) % count }
     Output { drained, ended }
+}
+
+/// Starts a batch of host events, clearing whether each terminal used them.
+pub fn Splits.begin_events(mut s: Splits) needs { std.sys.Net, std.sys.Random } {
+    for i in 0u64..s.slots.len_linear() {
+        let live = std.mem.replace(mut s.slots[i].live, .None)
+        match move live {
+            .Some(t) => {
+                brex.terminal.Terminal.begin_events(mut t)
+                put_live(mut s, i, move t)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Loads older lines, fits, and sends keys for every live non-ended terminal.
+pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, now: u64) -> Vec<LoadRefusal>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let refusals: Vec<LoadRefusal> = []
+    for i in 0u64..s.slots.len_linear() {
+        let live = std.mem.replace(mut s.slots[i].live, .None)
+        match move live {
+            .Some(t) => {
+                if !brex.terminal.Terminal.ended(t) {
+                    let block = s.slots[i].block_id.clone()
+                    let result = try {
+                        brex.terminal.Terminal.load_and_type(mut t, mut rex, false, now)?
+                    } catch {
+                        e => {
+                            put_live(mut s, i, move t)
+                            fail e
+                        }
+                    }
+                    match result {
+                        .Done => {}
+                        .Refused { code, message } => {
+                            refusals.push(LoadRefusal { block, code, message })
+                        }
+                    }
+                }
+                put_live(mut s, i, move t)
+            }
+            .None => {}
+        }
+    }
+    refusals
 }
 
 /// Whether any shown terminal still has unsent keys.
@@ -757,6 +811,84 @@ priv fn test_splits_marker_output(text: str) -> str {
 
 priv fn test_splits_marker_end() -> str {
     "\u{1b}_rex1;7;{\"type\":\"child_exited\",\"exit_code\":0}\u{1b}\\"
+}
+
+priv fn test_splits_two(mut s: brex.splits.Splits, mut win: ui.Window, rect_a: brex.terminal.Rect, rect_b: brex.terminal.Rect)
+    -> (std.os.Fd, std.os.Fd)
+    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random }
+    fails { Error } {
+    let initial = test_splits_shown([
+        test_splits_block("a", "a", true, true, rect_a),
+        test_splits_block("b", "b", true, false, rect_b),
+    ])
+    assert s.update(mut win, initial, 0u64).len() == 2u64
+
+    let (ta, peer_a) = test_terminal_pair("a", (4, 12))?
+    let (tb, peer_b) = try {
+        test_terminal_pair("b", (4, 12))?
+    } catch {
+        e => {
+            brex.terminal.Terminal.close(move ta)
+            std.sys.Net.close_quiet(move peer_a)
+            fail e
+        }
+    }
+    s.add(mut win, move ta, 0u64)
+    s.add(mut win, move tb, 0u64)
+    (move peer_a, move peer_b)
+}
+
+priv fn test_splits_grid(s: brex.splits.Splits, block: str) -> (u64, u64) {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => {
+                let grid = test_metrics(t).grid_for(s.slots[ix].rect.width, s.slots[ix].rect.height)
+                (grid.cols, grid.rows)
+            }
+            .None => (0u64, 0u64),
+        },
+        .None => (0u64, 0u64),
+    }
+}
+
+priv fn test_splits_used(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_used(t),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+@derive(std.Json) priv struct TestSplitsSent {
+    method: str,
+    payload: std.json.Value,
+}
+
+priv fn test_splits_next_frame(server: std.os.Fd) -> Option<TestSplitsSent> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        match http.ws_decode_frame(rx, 1_048_576) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                let msg = std.bytes.to_str(frame.payload) catch { std.Malformed { .. } => return .None }
+                let sent = std.json.decode<TestSplitsSent>(msg) catch { std.json.Bad { .. } => return .None }
+                return .Some(sent)
+            }
+            .Incomplete => {
+                let got = std.sys.Net.recv_upto(server, mut rx, 1u64) catch { std.sys.IoError { .. } => return .None }
+                if got == 0u64 { return .None }
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn test_splits_sent(server: std.os.Fd, method: str) -> str needs { std.sys.Net } {
+    let .Some(sent) = test_splits_next_frame(server) else { assert false; return "" }
+    assert sent.method == method
+    std.json.encode(sent.payload)
 }
 
 test "keys go only to the focused terminal, and are dropped on a block that is not one" {
@@ -1495,5 +1627,209 @@ test "output rotates which terminal goes first and shares one time limit" {
         assert second.ended[0] == "b" && second.ended[1] == "a"
         let third = s.read_output(mut rex, mut win, 1u64)?
         assert third.drained && third.ended.len() == 0u64
+    }
+}
+
+test "loading asks each terminal's own size and only the one typed or clicked in takes over" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        let (click_x, click_y) = test_splits_cell_point(s, "b", 1u64, 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, click_x, click_y), (click_x, click_y), 0u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, click_x, click_y), (click_x, click_y), 0u64)
+        assert test_splits_used(s, "b")
+
+        s.begin_events()
+        assert !test_splits_used(s, "b")
+
+        s.feed_event(mut win, test_splits_text('x'), (0.0, 0.0), 1u64)
+        assert test_splits_used(s, "a") && !test_splits_used(s, "b")
+
+        let (rex, server) = test_replies([
+            ok(1, "{}"), ok(2, "{}"), ok(3, "{\"bytes_written\":1}"), ok(4, "{}"), ok(5, "{}"), ok(6, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let (cols_a, rows_a) = test_splits_grid(s, "a")
+        let (cols_b, rows_b) = test_splits_grid(s, "b")
+
+        let first = s.load_and_type(mut rex, 0u64)?
+        assert first.len() == 0u64
+        assert test_splits_unsent(s, "a") == ""
+
+        let own_a = test_splits_sent(server, "session.own_block")
+        assert own_a.contains("\"block_ids\":[\"a\"]")
+        let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_a.contains("\"block_id\":\"a\"") && resize_a.contains("\"columns\":${cols_a},\"rows\":${rows_a}")
+        let write_a = test_splits_sent(server, "com.superlogical.terminal.write")
+        assert write_a.contains("\"block_id\":\"a\"") && write_a.contains("\"data\":\"x\"")
+        let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b.contains("\"block_id\":\"b\"") && resize_b.contains("\"columns\":${cols_b},\"rows\":${rows_b}")
+
+        s.begin_events()
+        assert !test_splits_used(s, "a")
+        let (click_bx, click_by) = test_splits_cell_point(s, "b", 1u64, 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, click_bx, click_by), (click_bx, click_by), 2u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, click_bx, click_by), (click_bx, click_by), 2u64)
+        assert test_splits_used(s, "b")
+
+        let second = s.load_and_type(mut rex, 0u64)?
+        assert second.len() == 0u64
+
+        let own_b = test_splits_sent(server, "session.own_block")
+        assert own_b.contains("\"block_ids\":[\"b\"]")
+        let resize_b2 = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b2.contains("\"block_id\":\"b\"") && resize_b2.contains("\"columns\":${cols_b},\"rows\":${rows_b}")
+    }
+}
+
+test "begin_events clears whether every terminal was clicked" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        let (ax, ay) = test_splits_cell_point(s, "a", 1u64, 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, ax, ay), (ax, ay), 0u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, ax, ay), (ax, ay), 0u64)
+        let (bx, by) = test_splits_cell_point(s, "b", 1u64, 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, bx, by), (bx, by), 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, bx, by), (bx, by), 1u64)
+        assert test_splits_used(s, "a") && test_splits_used(s, "b")
+
+        s.begin_events()
+        assert !test_splits_used(s, "a") && !test_splits_used(s, "b")
+
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let refused = s.load_and_type(mut rex, 0u64)?
+        assert refused.len() == 0u64
+
+        let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_a.contains("\"block_id\":\"a\"")
+        let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b.contains("\"block_id\":\"b\"")
+    }
+}
+
+test "a load refusal names its block and leaves the next terminal loaded" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        test_splits_type(mut s, "a", "x")
+        test_splits_type(mut s, "b", "y")
+        let (rex, server) = test_replies([failed(1, "gone", "not here"), ok(2, "{}"), ok(3, "{\"bytes_written\":1}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let refused = s.load_and_type(mut rex, 0u64)?
+        assert refused.len() == 1u64
+        assert refused[0].block == "a" && refused[0].code == "gone" && refused[0].message == "not here"
+        assert test_splits_unsent(s, "a") == "" && test_splits_unsent(s, "b") == ""
+
+        let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_a.contains("\"block_id\":\"a\"")
+        let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b.contains("\"block_id\":\"b\"")
+        let write_b = test_splits_sent(server, "com.superlogical.terminal.write")
+        assert write_b.contains("\"block_id\":\"b\"") && write_b.contains("\"data\":\"y\"")
+    }
+}
+
+test "another load failure stops before the next terminal" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        let (rex, server) = test_replies(["not json", ok(2, "{}"), ok(3, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let stopped = try {
+            let _ = s.load_and_type(mut rex, 0u64)?
+            false
+        } catch {
+            Error.Json(_) => true,
+            e => fail e,
+        }
+        assert stopped
+
+        let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_a.contains("\"block_id\":\"a\"")
+    }
+}
+
+test "loading skips an ended terminal" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        let (empty_rex, empty_server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move empty_server)
+        defer empty_rex.close()
+
+        test_splits_send(peer_a, test_splits_marker_end())?
+        let ended = s.read_output(mut empty_rex, mut win, 1_000_000_000u64)?
+        assert ended.drained && ended.ended.len() == 1u64 && ended.ended[0] == "a"
+        test_splits_type(mut s, "a", "x")
+
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let refused = s.load_and_type(mut rex, 0u64)?
+        assert refused.len() == 0u64
+
+        let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b.contains("\"block_id\":\"b\"")
     }
 }
