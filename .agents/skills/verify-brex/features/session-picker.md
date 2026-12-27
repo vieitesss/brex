@@ -1,12 +1,12 @@
 # Session picker
 
 The picker lists the sessions in a window. The user types to filter it, then opens a session or
-creates one with the typed name. It is the first screen of `brex window`, and it also opens over a
+creates one with the typed name. It is the first screen when there is no last session, and it also opens over a
 session to switch to another.
 
 ## Sub-features
 
-- `picker-start` shows the picker when no session is named.
+- `picker-start` shows the picker when there is no last session.
 - `picker-empty` shows a hint when there are no sessions.
 - `picker-filter` narrows the list as the user types, ignoring case.
 - `picker-open` opens the highlighted or clicked session in the same window.
@@ -18,7 +18,7 @@ session to switch to another.
 
 ## How to get to it (user POV)
 
-- Run `brex window` with no name.
+- Run `brex` when it has never shown a session, or its last one ended.
 - Press ctrl+shift+s in a window that shows a session.
 - End the session the window shows.
 

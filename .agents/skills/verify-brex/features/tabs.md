@@ -17,13 +17,13 @@ with keys or the mouse, and a new tab starts in the directory of the current one
 - Press ctrl+shift+t, or click `+`, for a new tab.
 - Click a tab, or use the keys the user bound for next, previous and numbered tabs.
 - Use the key the user bound to close a tab, or end its program.
-- Run `brex window NAME TAB`, with the tab's number or label.
+- Run `brex -s NAME -w TAB`, with the tab's number or label.
 
 ## Driving it with drive
 
 Preconditions:
 
-- The baseline, then `$d open alpha`. The title says `tab 1/1`.
+- The baseline, then `$d open -s alpha`. The title says `tab 1/1`.
 
 - **New by key.** Run `$d key -M ctrl -M shift -k t -m shift -m ctrl`, then `$d title`. It says `tab 2/2`.
 - **New by mouse, same directory.** Run `$d key "mkdir -p sub; cd sub" -k Return`, `$d click 984 12`, `$d key pwd -k Return`, `$d capture alpha`. The path ends in `/sub`, and the title says `tab 3/3`.
@@ -32,8 +32,8 @@ Preconditions:
 - **Go to a number.** Run `$d key -M ctrl -M alt -k 2 -m alt -m ctrl`, then `$d title`: `tab 2/3`.
 - **Close.** Run `$d key -M ctrl -k space -m ctrl x`, then `$d title` and `$d view alpha`. Both show two tabs.
 - **Program ends.** Run `$d key exit -k Return`, then `$d title`: `tab 1/1`.
-- **Start on a tab.** Press ctrl+shift+t once more, then run `$d close` and `$d open alpha 1`. The title says `tab 1/2`.
-- **Unknown tab.** Run `$d close`, then `$d open alpha 9`. It exits 1 and lists the tabs there are.
+- **Start on a tab.** Press ctrl+shift+t once more, then run `$d close` and `$d open -s alpha -w 1`. The title says `tab 1/2`.
+- **Unknown tab.** Run `$d close`, then `$d open -s alpha -w 9`. It exits 1 and lists the tabs there are.
 
 ## Gotchas
 

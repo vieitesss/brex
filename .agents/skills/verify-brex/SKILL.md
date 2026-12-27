@@ -1,12 +1,12 @@
 ---
 name: verify-brex
-description: Drives the real brex app (a Rex client for Linux) to prove behavior - its desktop window in a hidden sway, and the `brex` command in a terminal - against a private Rex server. Use when a change to brex needs proof beyond `blood test`, when asked to run, screenshot or reproduce something in brex, or before claiming a window, tab, session picker, key or scrolling change works.
+description: Drives the real brex app (a Rex client for Linux) to prove behavior - its app window in a hidden sway - against a private Rex server. Use when a change to brex needs proof beyond `blood test`, when asked to run, screenshot or reproduce something in brex, or before claiming a window, tab, session picker, key or scrolling change works.
 ---
 
 # Verify brex
 
-brex shows Rex sessions. Its main surface is a desktop window (`brex window [NAME [TAB]]`); it also
-has a terminal client (`brex NAME`) and a list (`brex`). The words used here are in `GLOSSARY.md`.
+brex is a desktop app that shows Rex sessions: `brex` opens its app window on the last session, and
+`brex -s NAME -w TAB` on a named one. The words used here are in `GLOSSARY.md`.
 
 `scripts/drive` runs everything: a hidden 1000x700 `sway`, a virtual mouse, and a **private Rex
 server** with its own home, config and state. The user works in their own Rex server, so never run
@@ -22,7 +22,7 @@ Each `RUN=NAME` is a separate instance, so independent checks can run in paralle
 
     $d up            # builds this checkout, starts sway, mouse and server, then runs doctor
     $d new alpha     # creates a session and waits for its prompt
-    $d open alpha    # opens the window
+    $d open -s alpha # opens the window
 
 Ready means `up` exits 0 and `open` prints a title such as
 `Window 17ffe115 — alpha · tab 1/1 · block 1/1`. There are no sessions until you create one.
@@ -65,7 +65,7 @@ Keep a command and its output with `$d log`:
 
 A proof needs all of these:
 
-- The user's path: keys, clicks or the `brex` command. `drive rex` may set up state or act as
+- The user's path: keys, clicks or `brex` and its flags. `drive rex` may set up state or act as
   another client, never stand in for the action being proved.
 - The state before, the action, and the state after.
 - Two views that agree: the window (`title`, `shot`) and Rex (`view`, `capture`, `rex ls`). Look at

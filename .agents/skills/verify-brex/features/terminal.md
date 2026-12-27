@@ -13,7 +13,7 @@ the scrollbar, selects text with the mouse, and copies and pastes.
 
 ## How to get to it (user POV)
 
-- Open a session with `brex window NAME`, or from the picker.
+- Open a session with `brex -s NAME`, or from the picker.
 - Turn the wheel over the text, or drag the bar at the right edge.
 - Drag over text and press ctrl+shift+c; press ctrl+shift+v to paste.
 
@@ -21,7 +21,7 @@ the scrollbar, selects text with the mouse, and copies and pastes.
 
 Preconditions:
 
-- The baseline, then `$d open alpha`.
+- The baseline, then `$d open -s alpha`.
 
 - **Type.** Run `$d key "clear; seq 1 300; echo SELECTME word" -k Return`, then `$d capture alpha` and `$d shot typed`. The last lines are `300`, `SELECTME word` and the prompt.
 - **Wheel up.** Run `$d pointer move 400 300`, then `$d pointer wheel -1` five times, then `$d shot wheel-up`. The rows end well before `300`, and the bar's thumb is higher.
