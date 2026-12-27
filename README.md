@@ -1,0 +1,65 @@
+# brex
+
+A [Rex](https://www.superlogical.com/rex/docs) client for Linux with its own window. It shows a Rex
+session's tabs and terminals, and switches between sessions.
+
+## Requirements
+
+- Linux on x86_64, with Wayland or X11
+- A Vulkan driver
+- Rex, with its server running on this machine
+- glibc 2.38 or newer, and the Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig libraries,
+  which desktop distributions usually have
+
+## Install
+
+Download `install.sh` from the latest release and run it:
+
+```sh
+gh release download --repo vieitesss/brex --pattern install.sh
+sh install.sh
+```
+
+It checks the download and installs to `~/.local`, with an entry for your app launcher. To choose
+another place or a certain release:
+
+```sh
+BREX_PREFIX=/opt/brex BREX_VERSION=v0.1.0 sh install.sh
+```
+
+## Use
+
+Open **brex** from your app launcher, or run it:
+
+| Command | Opens |
+|---|---|
+| `brex` | the last session you had open, or a list to pick one from |
+| `brex -s work` | the session `work` |
+| `brex -s work -w notes` | its window `notes`, which brex shows as a tab |
+
+Your Rex shortcuts work in brex too. It adds these, which your Rex config can change:
+
+| Keys | Do |
+|---|---|
+| `ctrl+shift+s` | open, create or switch session |
+| `ctrl+shift+t` | new tab |
+| `ctrl+shift+w` | close the terminal |
+
+brex connects to `$REX_SERVER` when it is set to a Unix socket, and to your own Rex server otherwise.
+
+## Develop
+
+You need [mise](https://mise.jdx.dev), Clang 19 or newer, and the development packages of the
+libraries above. `sudo tools/get-wgpu` installs the version of wgpu-native that brex draws with.
+
+```sh
+mise exec -- blood pkg fetch   # once, after cloning
+mise run check                 # typecheck, lint and test
+mise run install               # build this checkout and install it in ~/.local
+```
+
+To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.1.0`.
+
+## License
+
+[MIT](LICENSE). Releases include wgpu-native, under MIT or Apache 2.0.
