@@ -12,6 +12,13 @@ priv struct Slot {
     priv rect: brex.terminal.Rect,
     priv live: Option<brex.terminal.Terminal> = .None,
     priv told_focus: bool = true,
+    priv drained: bool = true,
+}
+
+/// What reading every terminal left: whether all output drained and which blocks ended.
+pub struct Output {
+    pub drained: bool,
+    pub ended: Vec<str>,
 }
 
 /// The terminals shown in the active tab.
@@ -21,6 +28,7 @@ pub struct Splits {
     priv app_focused: bool = true,
     priv pending_keys: Vec<str> = [],
     priv pointer_block: Option<str> = .None,
+    priv read_cursor: u64 = 0,
 }
 
 pub fn Splits.new() -> Splits {
@@ -39,9 +47,10 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
 
     for block in shown.blocks {
         let old_ix: Option<u64> = if block.terminal { slot_index(old_slots, block.block_id) } else { .None }
-        let live_and_told: (Option<brex.terminal.Terminal>, bool) = if old_ix is .Some(ix) {
+        let live_and_told: (Option<brex.terminal.Terminal>, bool, bool) = if old_ix is .Some(ix) {
             let kept = std.mem.replace(mut old_slots[ix].live, .None)
             let told = old_slots[ix].told_focus
+            let drained = old_slots[ix].drained
             match move kept {
                 .Some(t) => {
                     if !same_rect(block.rect, old_slots[ix].rect) {
@@ -49,14 +58,14 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
                         brex.terminal.Terminal.window_reported(mut t)
                         brex.terminal.Terminal.redraw(mut t)
                     }
-                    (.Some(move t), told)
+                    (.Some(move t), told, drained)
                 }
-                .None => (.None, true)
+                .None => (.None, true, true)
             }
         } else {
-            (.None, true)
+            (.None, true, true)
         }
-        let (live, told) = live_and_told
+        let (live, told, drained) = live_and_told
 
         let slot = Slot {
             block_id: block.block_id.clone(),
@@ -66,6 +75,7 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
             rect: block.rect,
             live: move live,
             told_focus: told,
+            drained,
         }
         if slot.terminal && slot.live is .None { open.push(slot.block_id.clone()) }
         next.push_linear(move slot)
@@ -157,12 +167,60 @@ pub fn Splits.needs_redraw(s: Splits) -> bool {
     false
 }
 
+/// Reads every live terminal within one shared time limit, rotating which one goes first.
+pub fn Splits.read_output(mut s: Splits, mut rex: brex.rex.Control, mut win: ui.Window, limit_ns: u64) -> Output
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { brex.rex.Error } {
+    let started = std.sys.Clock.now()
+    let count = s.slots.len_linear()
+    let ended: Vec<str> = []
+    let drained = true
+    if count == 0u64 { return Output { drained, ended } }
+
+    let start = s.read_cursor % count
+    let offset = 0u64
+    let first_live: Option<u64> = .None
+    while offset < count {
+        let ix = (start + offset) % count
+        let live = std.mem.replace(mut s.slots[ix].live, .None)
+        match move live {
+            .Some(t) => {
+                if !brex.terminal.Terminal.ended(t) {
+                    if first_live is .None { first_live = .Some(ix) }
+                    let elapsed = std.sys.Clock.now() - started
+                    let remaining = if elapsed >= limit_ns { 0u64 } else { limit_ns - elapsed }
+                    let block = s.slots[ix].block_id.clone()
+                    let output = try {
+                        brex.terminal.Terminal.read_output(mut t, mut rex, mut win, remaining)?
+                    } catch {
+                        e => {
+                            put_live(mut s, ix, move t)
+                            fail e
+                        }
+                    }
+                    s.slots[ix].drained = output.drained
+                    if !output.drained { drained = false }
+                    if output.ended { ended.push(block) }
+                } else {
+                    s.slots[ix].drained = true
+                }
+                put_live(mut s, ix, move t)
+            }
+            .None => {}
+        }
+        offset += 1
+    }
+
+    if first_live is .Some(ix) { s.read_cursor = (ix + 1u64) % count }
+    Output { drained, ended }
+}
+
 /// Whether any shown terminal still has unsent keys.
 pub fn Splits.has_unsent_keys(s: Splits) -> bool {
     for i in 0u64..s.slots.len_linear() {
         match s.slots[i].live {
             .Some(t) => {
-                if brex.terminal.Terminal.has_unsent_keys(t) { return true }
+                if !brex.terminal.Terminal.ended(t) && brex.terminal.Terminal.has_unsent_keys(t) { return true }
             }
             .None => {}
         }
@@ -176,8 +234,14 @@ pub fn Splits.loop_wait(s: Splits, state: brex.terminal.LoopWait, now: u64) -> u
     for i in 0u64..s.slots.len_linear() {
         match s.slots[i].live {
             .Some(t) => {
-                let asked = brex.terminal.Terminal.loop_wait(t, state, now)
-                if asked < wait { wait = asked }
+                if !brex.terminal.Terminal.ended(t) {
+                    let own = brex.terminal.LoopWait {
+                        drained: state.drained && s.slots[i].drained,
+                        changed: state.changed,
+                    }
+                    let asked = brex.terminal.Terminal.loop_wait(t, own, now)
+                    if asked < wait { wait = asked }
+                }
             }
             .None => {}
         }
@@ -192,8 +256,10 @@ pub fn Splits.descriptors(s: Splits, rex: brex.rex.Control) -> Vec<i32> {
     for i in 0u64..s.slots.len_linear() {
         match s.slots[i].live {
             .Some(t) => {
-                let pair = brex.terminal.Terminal.descriptors(t, rex)
-                push_fd(mut fds, pair[0])
+                if !brex.terminal.Terminal.ended(t) {
+                    let pair = brex.terminal.Terminal.descriptors(t, rex)
+                    push_fd(mut fds, pair[0])
+                }
             }
             .None => {}
         }
@@ -669,6 +735,28 @@ priv fn test_splits_has_fd(fds: Vec<i32>, fd: i32) -> bool {
         if fds[i] == fd { return true }
     }
     false
+}
+
+priv fn test_splits_send(peer: std.os.Fd, payload: str) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.send(peer, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, payload, .None)) catch { e => fail .Io(e) }
+}
+
+priv fn test_splits_row_text(s: brex.splits.Splits, block: str, row: u64) -> str {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].live {
+            .Some(t) => test_row_text(t, row),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn test_splits_marker_output(text: str) -> str {
+    "SNAPSHOT\u{1b}_rex1;7;{\"type\":\"theme\"}\u{1b}\\${text}"
+}
+
+priv fn test_splits_marker_end() -> str {
+    "\u{1b}_rex1;7;{\"type\":\"child_exited\",\"exit_code\":0}\u{1b}\\"
 }
 
 test "keys go only to the focused terminal, and are dropped on a block that is not one" {
@@ -1262,5 +1350,150 @@ test "a press in a block that is not a terminal keeps the pointer until release"
         let down_b = test_splits_pointer_event(ui.engine.EV_DOWN, 150.0, 44.0)
         s.feed_event(mut win, down_b, (150.0, 44.0), 0u64)
         assert test_splits_unsent(s, "b") != ""
+    }
+}
+
+test "output drains every terminal, reports ended blocks, and keeps an ended block asleep" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        let (ta, peer_a) = test_terminal_pair("a", (4, 12))?
+        defer std.sys.Net.close_quiet(move peer_a)
+        let (tb, peer_b) = try {
+            test_terminal_pair("b", (4, 12))?
+        } catch {
+            e => {
+                brex.terminal.Terminal.close(move ta)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer_b)
+        s.add(mut win, move ta, 0u64)
+        s.add(mut win, move tb, 0u64)
+
+        let (rex, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        test_splits_send(peer_a, test_splits_marker_output("A"))?
+        test_splits_send(peer_b, test_splits_marker_output("B"))?
+        let out = s.read_output(mut rex, mut win, 1_000_000_000u64)?
+        assert out.drained && out.ended.len() == 0u64
+        assert test_splits_row_text(s, "a", 0u64).starts_with("A")
+        assert test_splits_row_text(s, "b", 0u64).starts_with("B")
+
+        test_splits_send(peer_a, test_splits_marker_end())?
+        let ended = s.read_output(mut rex, mut win, 1_000_000_000u64)?
+        assert ended.drained && ended.ended.len() == 1u64 && ended.ended[0] == "a"
+        let again = s.read_output(mut rex, mut win, 1_000_000_000u64)?
+        assert again.drained && again.ended.len() == 0u64
+    }
+}
+
+test "an ended terminal has no unsent keys, descriptors, or wait" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        let (ta, peer_a) = test_terminal_pair("a", (4, 12))?
+        defer std.sys.Net.close_quiet(move peer_a)
+        let (tb, peer_b) = try {
+            test_terminal_pair("b", (4, 12))?
+        } catch {
+            e => {
+                brex.terminal.Terminal.close(move ta)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer_b)
+        s.add(mut win, move ta, 0u64)
+        s.add(mut win, move tb, 0u64)
+
+        let (rex, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        test_splits_send(peer_a, test_splits_marker_end())?
+        let ended = s.read_output(mut rex, mut win, 1_000_000_000u64)?
+        assert ended.drained && ended.ended.len() == 1u64 && ended.ended[0] == "a"
+
+        test_splits_type(mut s, "a", "x")
+        assert !s.has_unsent_keys()
+        let idle = brex.terminal.LoopWait { drained: true, changed: false }
+        assert s.loop_wait(idle, 0u64) > 0u64
+        let fds = s.descriptors(rex)
+        assert fds.len() == 2u64
+        assert test_splits_has_fd(fds, brex.rex.Control.descriptor(rex))
+        assert test_splits_has_fd(fds, test_splits_stream_fd(s, "b", rex))
+        assert !test_splits_has_fd(fds, test_splits_stream_fd(s, "a", rex))
+    }
+}
+
+test "output rotates which terminal goes first and shares one time limit" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        let (ta, peer_a) = test_terminal_pair("a", (4, 12))?
+        defer std.sys.Net.close_quiet(move peer_a)
+        let (tb, peer_b) = try {
+            test_terminal_pair("b", (4, 12))?
+        } catch {
+            e => {
+                brex.terminal.Terminal.close(move ta)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer_b)
+        s.add(mut win, move ta, 0u64)
+        s.add(mut win, move tb, 0u64)
+
+        let (rex, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        test_splits_send(peer_a, test_splits_marker_output("A1"))?
+        test_splits_send(peer_a, test_splits_marker_end())?
+        test_splits_send(peer_b, test_splits_marker_output("B1"))?
+        test_splits_send(peer_b, test_splits_marker_end())?
+
+        let first = s.read_output(mut rex, mut win, 1u64)?
+        assert !first.drained && first.ended.len() == 0u64
+        let second = s.read_output(mut rex, mut win, 1u64)?
+        assert second.drained && second.ended.len() == 2u64
+        assert second.ended[0] == "b" && second.ended[1] == "a"
+        let third = s.read_output(mut rex, mut win, 1u64)?
+        assert third.drained && third.ended.len() == 0u64
     }
 }
