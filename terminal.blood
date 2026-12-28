@@ -85,7 +85,7 @@ priv fn install_face(mut win: ui.Window, face: u8, file: Option<str>) -> u8 need
 /// Opens a terminal's stream and loads its screen, scrollback, and first size.
 /// Returns none if the program exits before the window can show it.
 pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, session: str, block: str,
-    faces: StyleFaces, size_pt: f32) -> Option<Terminal>
+    faces: StyleFaces, colors: brex.theme.Colors, size_pt: f32) -> Option<Terminal>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
     let startup_title = startup_title(mut rex, session, block)?
@@ -104,6 +104,7 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
         }
 
         let pane = brex.older.new_pane(size.rows, size.cols)
+        pane.set_custom_theme(colors.terminal.clone(), colors.kind)
         pane.set_metrics(cell_metrics(win, size_pt), size_pt)
         apply_style_faces(mut pane, faces)
 
@@ -205,9 +206,7 @@ pub fn Terminal.preferred_size(t: Terminal) -> (f32, f32) {
 
 /// The terminal's foreground and background colors.
 pub fn Terminal.colors(t: Terminal) -> (ui.Color, ui.Color) {
-    let fg = ui.terminal.srgb_to_ui(t.pane.snap_theme.fg, 1.0)
-    let bg = ui.terminal.srgb_to_ui(t.pane.snap_theme.bg, 1.0)
-    (fg, bg)
+    brex.theme.fg_bg(t.pane.snap_theme)
 }
 
 /// Prepares the terminal's snapshot for the frame the caller is about to draw.
@@ -1786,7 +1785,7 @@ priv fn serve_open(server: std.os.Fd, theme_refusal: Option<str>) -> Vec<str> ne
 }
 
 /// Opens a terminal against a fake Rex and returns the requests Rex saw as "method payload".
-priv fn requests_on_open(theme_refusal: Option<str>) -> Vec<str>
+priv fn requests_on_open(theme_refusal: Option<str>, colors: brex.theme.Colors) -> Vec<str>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
     fails { std.sys.IoError, brex.rex.Error } {
     let dir = std.r#test.TempDir.with_prefix("t")?
@@ -1807,7 +1806,7 @@ priv fn requests_on_open(theme_refusal: Option<str>) -> Vec<str>
         let stream_task: std.tasks.Task<(), std.sys.IoError> = fork { serve_stream(listener)? }
         let control_task: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { serve_open(server, theme_refusal)? }
         let opened: Result<Option<brex.terminal.Terminal>, brex.rex.Error> = try brex.terminal.Terminal.open(
-            path, mut win, mut c, "s", "b", faces, brex.terminal.FONT_SIZE)
+            path, mut win, mut c, "s", "b", faces, colors, brex.terminal.FONT_SIZE)
         c.close()
         // Unblock serve_stream when Terminal.open returned without connecting.
         let woken = try {
@@ -1844,7 +1843,7 @@ priv fn theme_request(scheme: str) -> str {
 
 test "opening a terminal switches the scheme so a running program asks for the palette again" {
     provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let seen = requests_on_open(.None)?
+        let seen = requests_on_open(.None, brex.theme.builtin())?
         let themes: Vec<str> = []
         for request in seen {
             if request.starts_with("com.superlogical.terminal.set_theme ") { themes.push(request.clone()) }
@@ -1854,9 +1853,32 @@ test "opening a terminal switches the scheme so a running program asks for the p
     }
 }
 
+/// `theme_request` with the three colors the light test below changes.
+priv fn latte_request(scheme: str) -> str {
+    theme_request(scheme).replace("#e0e4eb", "#4c4f69").replace("#0f1116", "#eff1f5").replace("#84b0f0", "#1e66f5")
+}
+
+test "Rex is told the theme's colors, and light for a light theme" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let colors = brex.theme.builtin()
+        colors.kind = .Light
+        colors.terminal.fg = ui.terminal.Srgb { r: 76u8, g: 79u8, b: 105u8 }
+        colors.terminal.bg = ui.terminal.Srgb { r: 239u8, g: 241u8, b: 245u8 }
+        colors.terminal.ansi[4] = ui.terminal.Srgb { r: 30u8, g: 102u8, b: 245u8 }
+
+        let seen = requests_on_open(.None, colors)?
+        let themes: Vec<str> = []
+        for request in seen {
+            if request.starts_with("com.superlogical.terminal.set_theme ") { themes.push(request.clone()) }
+        }
+
+        assert themes == [latte_request("dark"), latte_request("light")]
+    }
+}
+
 test "a terminal opens when Rex refuses the theme" {
     provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let seen = requests_on_open(.Some("unknown_method"))?
+        let seen = requests_on_open(.Some("unknown_method"), brex.theme.builtin())?
 
         assert seen.contains(theme_request("light"))
     }
