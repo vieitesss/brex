@@ -2144,6 +2144,25 @@ test "the title uses the program title, else the tab label, and the session labe
     assert brex.window.title_text("fallback", unnamed, .None) is .Some(text) && text == "work — fallback · tab 1/1 · block 1/1"
 }
 
+@derive(std.Json) priv struct SeenResize {
+    session_id: str,
+    block_id: str,
+    args: brex.rex.Size,
+}
+
+priv fn seen_resizes(seen: Vec<str>) -> Vec<SeenResize> {
+    let prefix = "com.superlogical.terminal.resize "
+    let out: Vec<SeenResize> = []
+    for sent in seen {
+        if !sent.starts_with(prefix) { continue }
+        let resize = std.json.decode<SeenResize>(sent[prefix.len()..]) catch {
+            std.json.Bad { .. } => { assert false; continue }
+        }
+        out.push(resize)
+    }
+    out
+}
+
 @derive(std.Json) priv struct FrameSent {
     method: str,
     payload: std.json.Value,
@@ -5630,6 +5649,53 @@ test "a session opened in an already open window reports its size to its termina
             }
         }
         assert resized
+    }
+}
+
+test "a font size change right before switching sessions reaches Rex" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let switch_args: Option<std.json.Value> = std.json.decode<Option<std.json.Value>>("{\"session_id\":\"t\"}") catch { std.json.Bad { .. } => return }
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+="], action: "client.font.increase" },
+            brex.keys.Binding { keys: ["ctrl+-"], action: "session.select", args: switch_args },
+        ]
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '='), key_host(raw_ctrl(), '-')]
+        let (outcome, seen) = run_terminal_session(events, move bindings, view, (300.0, 160.0), target, false, "")?
+        assert outcome is .Switch
+        let resizes = seen_resizes(seen)
+        assert resizes.len() == 2u64
+        assert resizes[0].session_id == "s" && resizes[0].block_id == "b1"
+        assert resizes[1].session_id == "s" && resizes[1].block_id == "b1"
+        assert resizes[1].args.columns <= resizes[0].args.columns
+        assert resizes[1].args.rows <= resizes[0].args.rows
+        assert resizes[1].args.cell_width_px >= resizes[0].args.cell_width_px
+        assert resizes[1].args.cell_height_px >= resizes[0].args.cell_height_px
+        assert resizes[1].args != resizes[0].args
+    }
+}
+
+test "a window resize right before switching sessions reaches Rex" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let switch_args: Option<std.json.Value> = std.json.decode<Option<std.json.Value>>("{\"session_id\":\"t\"}") catch { std.json.Bad { .. } => return }
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+0"], action: "client.font.reset" },
+            brex.keys.Binding { keys: ["ctrl+-"], action: "session.select", args: switch_args },
+        ]
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '0'), resize_event(420.0, 112.0), key_host(raw_ctrl(), '-')]
+        let (outcome, seen) = run_terminal_session(events, move bindings, view, (300.0, 160.0), target, false, "")?
+        assert outcome is .Switch
+        let resizes = seen_resizes(seen)
+        assert resizes.len() == 2u64
+        assert resizes[0].session_id == "s" && resizes[0].block_id == "b1"
+        assert resizes[1].session_id == "s" && resizes[1].block_id == "b1"
+        assert resizes[1].args.columns > resizes[0].args.columns
+        assert resizes[1].args.rows < resizes[0].args.rows
+        assert resizes[1].args.cell_width_px == resizes[0].args.cell_width_px
+        assert resizes[1].args.cell_height_px == resizes[0].args.cell_height_px
     }
 }
 
