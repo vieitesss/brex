@@ -1,9 +1,16 @@
 /// Fontconfig lookups for the files of the terminal's monospace family.
 namespace brex.fonts
 
+priv const FORMAT: str = "%{family}\t%{style}\t%{file}\n"
+priv const LOOKUP_TIMEOUT_NS: u64 = 100_000_000
+priv const PLAIN_PATTERN: str = "monospace"
+priv const BOLD_PATTERN: str = "monospace:weight=bold"
+priv const ITALIC_PATTERN: str = "monospace:slant=italic"
+priv const BOLD_ITALIC_PATTERN: str = "monospace:weight=bold:slant=italic"
+
 /// One font file fontconfig matched, with the family and style it named.
 @derive(Eq)
-pub struct Match {
+priv struct Match {
     pub family: str,
     pub style: str,
     pub file: str,
@@ -22,15 +29,73 @@ pub fn monospace() -> Styles needs { std.sys.Process } {
     monospace_with("fc-match")
 }
 
-priv fn monospace_with(_program: str) -> Styles needs { std.sys.Process } {
-    Styles { plain: .None, bold: .None, italic: .None, bold_italic: .None }
+priv fn monospace_with(program: str) -> Styles needs { std.sys.Process } {
+    let plain = match find_with(program, PLAIN_PATTERN) {
+        .Some(found) => found,
+        .None => return Styles { plain: .None, bold: .None, italic: .None, bold_italic: .None },
+    }
+    let bold = match find_with(program, BOLD_PATTERN) {
+        .Some(found) => found,
+        .None => return only_plain(plain),
+    }
+    let italic = match find_with(program, ITALIC_PATTERN) {
+        .Some(found) => found,
+        .None => return only_plain(plain),
+    }
+    let bold_italic = match find_with(program, BOLD_ITALIC_PATTERN) {
+        .Some(found) => found,
+        .None => return only_plain(plain),
+    }
+    styles_for(plain, bold, italic, bold_italic)
 }
 
-priv fn styles_for(_plain: Match, _bold: Match, _italic: Match, _bold_italic: Match) -> Styles {
-    Styles { plain: .None, bold: .None, italic: .None, bold_italic: .None }
+priv fn only_plain(plain: Match) -> Styles {
+    Styles { plain: .Some(plain.file.clone()), bold: .None, italic: .None, bold_italic: .None }
 }
 
-priv fn parse_output(_output: str) -> Option<Match> { .None }
+priv fn styles_for(plain: Match, bold: Match, italic: Match, bold_italic: Match) -> Styles {
+    Styles {
+        plain: .Some(plain.file.clone()),
+        bold: style_file(plain, bold),
+        italic: style_file(plain, italic),
+        bold_italic: style_file(plain, bold_italic),
+    }
+}
+
+priv fn style_file(plain: Match, found: Match) -> Option<str> {
+    if found.family != plain.family || found.file == plain.file { return .None }
+    .Some(found.file.clone())
+}
+
+priv fn find_with(program: str, pattern: str) -> Option<Match> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, FORMAT)
+    std.sys.arg(mut cmd, pattern)
+    std.sys.timeout(mut cmd, LOOKUP_TIMEOUT_NS)
+
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if output.timed_out || !(output.status is std.sys.Exit.Code { code: 0 }) { return .None }
+    parse_output(output.stdout)
+}
+
+priv fn parse_output(output: str) -> Option<Match> {
+    if !output.ends_with("\n") { return .None }
+    let line = output[0..output.len - 1u64].clone()
+    if line.contains("\n") || line.contains("\r") { return .None }
+
+    let fields = line.split("\t")
+    if fields.len() != 3u64 { return .None }
+    let family = fields[0u64]
+    let style = fields[1u64]
+    let file = fields[2u64]
+    if family.is_empty() || style.is_empty() || !file.starts_with("/") { return .None }
+    .Some(Match { family: family.clone(), style: style.clone(), file: file.clone() })
+}
 
 priv fn test_match(family: str, style: str, file: str) -> Match {
     Match { family: family.clone(), style: style.clone(), file: file.clone() }

@@ -169,10 +169,11 @@ priv fn classify_refusal(code: str, message: str) -> Refusal {
 }
 
 /// Opens a block, rereading the view if it vanished while opening.
-priv fn attempt_open(path: str, session: str, mut win: ui.Window, mut rex: brex.rex.Control, block: str) -> Attempt
+priv fn attempt_open(path: str, session: str, mut win: ui.Window, mut rex: brex.rex.Control, block: str,
+    faces: brex.terminal.StyleFaces) -> Attempt
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
     let opened: Option<brex.terminal.Terminal> = try {
-        brex.terminal.Terminal.open(path, mut win, mut rex, session, block)?
+        brex.terminal.Terminal.open(path, mut win, mut rex, session, block, faces)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             match classify_refusal(code, message) {
@@ -203,12 +204,6 @@ priv fn attempt_open(path: str, session: str, mut win: ui.Window, mut rex: brex.
             }
         }
     }
-}
-
-/// Opens a block of the session this window shows.
-priv fn open_rex(path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window) -> Attempt
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
-    return attempt_open(path, session, mut win, mut rex, block)
 }
 
 /// Reloads the view once when any control event in this batch is newer than it.
@@ -442,6 +437,7 @@ priv enum WindowNext {
 priv fn run_session_next(session: str, session_label: str, path: str, mut win: ui.Window,
     mut rex: brex.rex.Control, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
     mut poll: brex.rex.ControlPoll, window_seen: bool, from: SessionFrom,
+    faces: brex.terminal.StyleFaces,
     mut picker: brex.session_picker.OpenPicker, mut input: Input, mut scene: ui.Scene<Nothing>,
     move pending: Vec<brex.rex.ClientAction>) -> WindowNext
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
@@ -449,7 +445,7 @@ priv fn run_session_next(session: str, session_label: str, path: str, mut win: u
     let overlay: Option<brex.session_picker.OpenPicker> = .None
     let outcome = try {
         run_session(session_label, path, mut win, mut rex, session, view,
-            mut shortcuts, mut poll, window_seen, mut input, mut overlay, move pending)?
+            mut shortcuts, mut poll, window_seen, faces, mut input, mut overlay, move pending)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             if from is .Named {
@@ -746,7 +742,7 @@ priv fn session_size(mut win: ui.Window, terminal: brex.terminal.Terminal, windo
 /// Keeps `overlay` as its open picker, if any; `input` holds the app window's size.
 priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: brex.rex.Control,
     session: str, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
-    mut poll: brex.rex.ControlPoll, window_seen: bool, mut input: Input,
+    mut poll: brex.rex.ControlPoll, window_seen: bool, faces: brex.terminal.StyleFaces, mut input: Input,
     mut overlay: Option<brex.session_picker.OpenPicker>, move pending: Vec<brex.rex.ClientAction>) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
@@ -766,7 +762,9 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         state.view = open_first_tab(mut rex, state.session, state.view)?
         FirstStart.OpenWithoutTerminalSize
     } else {
-        first_start(mut state, mut win, mut rex, open_rex)?
+        first_start(mut state, mut win, mut rex,
+            { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window) -> Attempt =>
+                attempt_open(path, session, mut win, mut rex, block, faces) })?
     }
     let (window, scene_size, preopened) = match move first {
         .Opened(t) => {
@@ -811,7 +809,9 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         }
         .None => {}
     }
-    match follow_view(mut live, mut win, mut rex, mut input, open_rex)? {
+    match follow_view(mut live, mut win, mut rex, mut input,
+        { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window) -> Attempt =>
+            attempt_open(path, session, mut win, mut rex, block, faces) })? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -821,7 +821,9 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     let queued = pending
     let outcome = loop {
         let batch = std.mem.replace(mut queued, [])
-        match session_pass(mut live, mut win, mut rex, mut poll, mut shortcuts, mut scene, mut input, mut drawn_at, move batch, open_rex)? {
+        match session_pass(mut live, mut win, mut rex, mut poll, mut shortcuts, mut scene, mut input, mut drawn_at, move batch,
+            { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window) -> Attempt =>
+                attempt_open(path, session, mut win, mut rex, block, faces) })? {
             .Continue => {}
             outcome => break outcome,
         }
@@ -3699,7 +3701,8 @@ priv fn click_session_tab(view: SessionView, window: (f32, f32), input_at: (f32,
             serve_replies_within(server, replies, TEST_SERVER_WAIT_NS)?
         }
         let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.run_session(
-            "dev", "/work", mut win, mut c, "s", view, mut shortcuts, mut poll, true, mut input, mut overlay, [])
+            "dev", "/work", mut win, mut c, "s", view, mut shortcuts, mut poll, true,
+            brex.terminal.StyleFaces.plain(), mut input, mut overlay, [])
         let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
             .Ok(seen) => seen,
             .Err(_) => { assert false; let empty: Vec<str> = []; empty },
