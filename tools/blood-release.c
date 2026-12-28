@@ -12,7 +12,7 @@
 #define TERMINAL_FONT "Terminess Nerd Font Mono" // fixed-width, with bitmaps at 14 and 16 pixels
 #define TERMINAL_FACE 16u
 #define SANS_FACE     0u
-#define DRAWN_CAP     8u
+#define DRAWN_CAP     16u
 
 typedef struct {
     uint32_t  count;
@@ -43,9 +43,11 @@ static bool drawn_apart(UiText *t, const char *a, const char *b, uint8_t face) {
 static float advance(UiText *t, const char *text) {
     char line[16];
     snprintf(line, sizeof(line), "%sH", text);
-    Drawn alone = draw(t, "H", TERMINAL_FACE, 20u), after = draw(t, line, TERMINAL_FACE, 20u);
-    if (alone.count != 1u || after.count != 2u) return 0.0f;
-    return after.glyphs[1].pos[0] - alone.glyphs[0].pos[0];
+    Drawn alone = draw(t, "H", TERMINAL_FACE, 20u);
+    Drawn before = draw(t, text, TERMINAL_FACE, 20u);
+    Drawn after = draw(t, line, TERMINAL_FACE, 20u);
+    if (alone.count != 1u || after.count != before.count + 1u) return 0.0f;
+    return after.glyphs[before.count].pos[0] - alone.glyphs[0].pos[0];
 }
 
 static bool draws_missing_characters(UiText *t) {
@@ -67,6 +69,45 @@ static bool draws_bitmap_fonts(UiText *t) {
 static bool fits_terminal_cells(UiText *t) {
     float cell = advance(t, "M"), borrowed = advance(t, "✻");
     return drawn_apart(t, "✻", "✶", TERMINAL_FACE) && cell > 0.0f && borrowed > 0.0f && borrowed <= cell * 1.25f;
+}
+
+// A Chinese character borrows a proportional font, which may also have the next character, so a
+// borrowed one after it can leave the terminal's cell.
+static bool fits_terminal_cells_after_chinese(UiText *t) {
+    float cell = advance(t, "M"), borrowed = advance(t, "中⎿") - advance(t, "中");
+    return drawn_apart(t, "⎿", "✶", TERMINAL_FACE) && cell > 0.0f && borrowed > 0.0f && borrowed <= cell * 1.25f;
+}
+
+// In right-to-left text the first word sits on the right. The first word here is wider, so the
+// two words are told apart by their width when their letters come from a fallback font. Two
+// spaces keep the gap between them wider than any gap inside a word.
+static bool keeps_rtl_word_order(UiText *t) {
+    Drawn d = draw(t, "مرحبا  بك", TERMINAL_FACE, 20u);
+    if (d.count < 2u || d.count > DRAWN_CAP) return false;
+
+    float xs[DRAWN_CAP];
+    for (uint32_t i = 0; i < d.count; i++) xs[i] = (float)d.glyphs[i].pos[0];
+    for (uint32_t i = 1u; i < d.count; i++) {
+        float x = xs[i];
+        uint32_t j = i;
+        while (j > 0u && xs[j - 1u] > x) {
+            xs[j] = xs[j - 1u];
+            j--;
+        }
+        xs[j] = x;
+    }
+
+    uint32_t split = 1u;
+    float gap = xs[1] - xs[0];
+    for (uint32_t i = 2u; i < d.count; i++) {
+        if (xs[i] - xs[i - 1u] > gap) {
+            gap = xs[i] - xs[i - 1u];
+            split = i;
+        }
+    }
+    float left = xs[split - 1u] - xs[0];
+    float right = xs[d.count - 1u] - xs[split];
+    return drawn_apart(t, "م", "ر", TERMINAL_FACE) && right > left;
 }
 
 // The file of an installed font that matches 'pattern'.
@@ -91,10 +132,15 @@ static bool report(const char *what, bool fixed) {
 int main(void) {
     FcInit();
     char terminal[1024], other[1024];
-    const char *needed[3] = {
-        TERMINAL_FONT ":style=Regular", ":charset=82f9 679c:scalable=true", ":charset=273b 2736:spacing=100:scalable=true",
+    const char *needed[6] = {
+        TERMINAL_FONT ":style=Regular",
+        ":charset=82f9 679c:scalable=true",
+        ":charset=273b 2736:spacing=100:scalable=true",
+        ":charset=4e2d:scalable=true",
+        ":charset=23bf:spacing=100:scalable=true",
+        ":charset=627 628 62d 631 643 645:scalable=true",
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 6; i++) {
         if (!installed(needed[i], i == 0 ? terminal : other, sizeof(other))) {
             printf("can't tell: no installed font matches %s\n", needed[i]);
             return 2;
@@ -115,6 +161,8 @@ int main(void) {
     bool all = report("characters a font lacks come from other fonts", draws_missing_characters(t));
     all &= report("text draws at every size with bitmap fonts", draws_bitmap_fonts(t));
     all &= report("borrowed characters fit a terminal's cells", fits_terminal_cells(t));
+    all &= report("a borrowed character fits its cell after a Chinese character", fits_terminal_cells_after_chinese(t));
+    all &= report("right-to-left words keep their order when their letters are borrowed", keeps_rtl_word_order(t));
     ui_text_destroy(t);
     return all ? 0 : 1;
 }
