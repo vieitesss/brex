@@ -3341,6 +3341,43 @@ priv fn take_pointer_bar(mut t: brex.terminal.Terminal, mut bar: brex.tabbar.Sta
     take_in(mut t, mut bar, window, brex.window.pane_rect(window), events)
 }
 
+priv fn click_session_tab(view: SessionView, window: (f32, f32), input_at: (f32, f32),
+    old_events: [ui.engine.HostEvent], click: (f32, f32), replies: Vec<Vec<str>>)
+    -> (brex.window.SessionOutcome, brex.window.Input, Vec<str>)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { brex.rex.Error } {
+    let (c, server) = test_replies([])?
+    defer std.sys.Net.close_quiet(move server)
+    defer c.close()
+    let poll = brex.rex.ControlPoll.open(c)?
+    defer poll.close()
+    let win = ui.Window.open(window.0, window.1, "session click", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    assert win.is_open()
+    defer win.close()
+    assert win.post_event(ui.engine.EV_DOWN, 0u32, brex.input.fixed(click.0), brex.input.fixed(click.1))
+    assert win.post_event(ui.engine.EV_UP, 0u32, brex.input.fixed(click.0), brex.input.fixed(click.1))
+    assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+
+    let input = brex.window.Input.new(input_at)
+    input.script(old_events)
+    let bindings: Vec<brex.keys.Binding> = []
+    let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+    let overlay: Option<brex.session_picker.OpenPicker> = .None
+    let (outcome, seen) = scope {
+        let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+            serve_replies(server, replies)?
+        }
+        let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.run_session(
+            "dev", "/work", mut win, mut c, "s", view, mut shortcuts, mut poll, true, mut input, mut overlay, [])
+        let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+            .Ok(seen) => seen,
+            .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+        }
+        (result?, seen)
+    }
+    (outcome, input, seen)
+}
+
 priv fn take_pointer(mut t: brex.terminal.Terminal, window: (f32, f32), events: Vec<ui.engine.HostEvent>) -> brex.window.Input
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let bar = empty_bar(window.0, 0.0)
@@ -4730,6 +4767,79 @@ test "a resize in the picker is the size of the session that comes after it" {
         let (window, scene_size) = brex.window.session_size(mut win, t, true, mut input)
         assert window == (420.0, 112.0)
         assert scene_size == window
+    }
+}
+
+test "a resize after a choice in the picker is the size of the session that comes after it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let view = std.json.encode(view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]))
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let win = ui.Window.open(300.0, 160.0, "picker choice resize", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let watches = brex.window.Watches { wakes: [] }
+        defer watches.clear()
+
+        let state = brex.picker.State.new()
+        let sessions: Vec<brex.rex.Session> = [brex.rex.Session { session_id: "s", label: "dev" }]
+        let _ = brex.picker.State.set_sessions(mut state, move sessions)
+        let screen = brex.session_picker.OpenPicker.from_state(.None, move state)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let letter: u8 = 'x'
+        assert win.post_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0)
+        assert win.post_event(ui.engine.EV_TEXT, 0u32, 0, letter.to_i32())
+        assert win.post_event(ui.engine.EV_RESIZE, 0u32, brex.input.fixed(420.0), brex.input.fixed(112.0))
+
+        let replies: Vec<Vec<str>> = [[ok(1, "{\"view\":$view}")]]
+        let next = scope {
+            let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                serve_replies(server, replies)?
+            }
+            let result: Result<brex.window.WindowNext, brex.rex.Error> = try brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)
+            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+                .Ok(seen) => seen,
+                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+            }
+            assert seen.len() == 1u64
+            result?
+        }
+        assert input.size() == (420.0, 112.0)
+        match next {
+            brex.window.WindowNext.Session { session_id, window_seen, .. } => {
+                assert session_id == "s"
+                assert window_seen
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "a resize left after a session choice sizes the session that opens" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let view = tabs_view(1u64, "w1", ["w1", "w2"])
+        let picked = tabs_view(2u64, "w2", ["w1", "w2"])
+        let measure = ui.Window.headless(.Dark)
+        defer measure.close()
+        let name_w = measure.measure_text("dev", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
+        let m = brex.tabbar.layout_named(2u64, 420.0, 0u64, name_w)
+        let click = (m.name_w + m.tab_w * 1.5, brex.tabbar.HEIGHT / 2.0)
+        let old_events: [ui.engine.HostEvent; 2] = [text_host('a'), resize_event(420.0, 112.0)]
+        let replies: Vec<Vec<str>> = [[ok(1, "{}"), ok(2, std.json.encode(picked))]]
+
+        let (outcome, input, seen) = click_session_tab(view, (300.0, 160.0), (300.0, 160.0), old_events, click, replies)?
+        assert outcome is .Closed
+        assert input.size() == (420.0, 112.0)
+        assert seen.len() == 2u64
+        assert seen[0] == "session.focus_window {\"session_id\":\"s\",\"window_id\":\"w2\"}"
+        assert seen[1] == "session.view {\"session_id\":\"s\"}"
     }
 }
 
