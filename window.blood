@@ -2209,6 +2209,20 @@ priv fn refuse_open(_path: str, _session: str, _block: str, mut _rex: brex.rex.C
     return brex.window.Attempt.Unavailable
 }
 
+priv fn refuse_once_open(_path: str, _session: str, block: str, mut _rex: brex.rex.Control, mut _win: ui.Window) -> brex.window.Attempt
+    needs { std.sys.Fs } {
+    let marker = "/tried-${block}"
+    if std.sys.Fs.exists(marker) ?? false { return brex.window.Attempt.Gone }
+    let wrote = try {
+        std.sys.write_text(marker, "1")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return brex.window.Attempt.Gone }
+    brex.window.Attempt.Unavailable
+}
+
 priv fn live_of(mut win: ui.Window, move state: brex.window.SessionState, move t: brex.terminal.Terminal,
     move watches: brex.window.Watches, size: (f32, f32)) -> brex.window.Live
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
@@ -6069,6 +6083,64 @@ test "a resize gives each tiled block the size of its own rectangle" {
         }
         assert outcome is .Continue
         assert c.next_id == 3u64
+    }
+}
+
+test "a refused block is not asked for again until the view changes" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+
+        let t = test_terminal("b1", (24, 80))?
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: split_view(1u64, "b1", "horizontal", ["b1", "b2"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        defer live.watches.clear()
+
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, refuse_once_open)? is .Continue
+        assert test_splits_with_terminal(mut live.splits, "b2", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.block(t)) is .None
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, refuse_once_open)? is .Continue
+
+        live.state.view = split_view(2u64, "b1", "horizontal", ["b1", "b2"])
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, refuse_once_open)? is .Gone
+    }
+}
+
+test "a tab whose only block is refused ends" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = brex.window.Live {
+            state,
+            splits: brex.splits.Splits.new(),
+            watches: brex.window.Watches { wakes: [] },
+        }
+        defer live.splits.close()
+        defer live.watches.clear()
+
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, refuse_open)? is .Gone
     }
 }
 
