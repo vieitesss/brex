@@ -918,6 +918,7 @@ priv enum Taken {
     NewTab,
     Pick,
     FocusBlock { block: str, event: ui.engine.HostEvent },
+    MoveTab(brex.tabbar.Move),
 }
 
 priv fn draw_nothing(_state: Nothing, mut _v: ui.View<Nothing>) {}
@@ -954,6 +955,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
             .NewTab => return Taken.NewTab,
             .Pick => return Taken.Pick,
             .FocusBlock(block) => return Taken.FocusBlock { block, event: event.raw },
+            .MoveTab(moved) => return Taken.MoveTab(moved),
         }
         if quiet_swallows(mut i, event.raw, now) { continue }
         match shortcuts.feed(brex.keys.event_to_bindings(event.raw)) {
@@ -968,7 +970,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
             .Run { action, args, key, prefix, .. } => return Taken.Action { action, args, key, prefix },
         }
     }
-    live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.tick(mut splits, mut win, now))
+    brex.contents.Contents.tick(mut live.contents, mut win, now)
     return Taken.Done
 }
 
@@ -1224,6 +1226,9 @@ fn drive_events(
                 brex.actions.tab_new(mut rex, live.state.session, live.state.view)?
             }
             .Pick => brex.actions.Effect.Pick,
+            .MoveTab(moved) => {
+                brex.actions.tab_move(mut rex, live.state.session, moved)?
+            }
             .FocusBlock { block, event } => {
                 match focus_clicked_block(mut live, mut win, mut rex, mut input, block, event, now, open)? {
                     .Continue => {}
@@ -7251,5 +7256,73 @@ test "a focus change during the quiet time still reaches the terminal" {
         let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
         assert taken is .Done
         assert test_splits_unsent(live.contents.splits, "b") == "\u{1b}[I"
+    }
+}
+
+test "a tab dragged in the running window is moved in Rex, and the view read again" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let view = two_tab_view("w1", TwoTabLabels { first: "work", second: "other" })
+        let state = brex.live.SessionState { path: "/work", session: "s", label: "dev", view: view.clone(), shown: "" }
+        let (c, server) = test_replies([
+            ok(1, "{\"revision\":2}"),
+            ok(2, std.json.encode(two_tab_view("w1", TwoTabLabels { first: "work", second: "other" }))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+        let _ = brex.contents.Contents.follow(mut live.contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.resize(mut live.contents, view, mut win, (300.0, 160.0), false, 0u64)
+
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        input.script([
+            pointer_event(ui.engine.EV_DOWN, 10.0, bar_y),
+            pointer_event(ui.engine.EV_MOVE, 260.0, bar_y),
+            pointer_event(ui.engine.EV_UP, 260.0, bar_y),
+        ])
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64,
+            test_open)?
+        assert driven is .Continue
+        expect_sent(server, "session.move_window", "{\"session_id\":\"s\",\"window_id\":\"w1\",\"before_window_id\":null}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+    }
+}
+
+test "the running window schedules the next scroll under a tab held at the end of the strip" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let view = tabs_view(1u64, "w1", ["w1", "w2", "w3", "w4", "w5", "w6"])
+        let state = brex.live.SessionState { path: "/work", session: "s", label: "dev", view: view.clone(), shown: "" }
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let live = brex.live.Live.new(move state)
+        defer win.close()
+        defer live.contents.close()
+        let _ = brex.contents.Contents.follow(mut live.contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.resize(mut live.contents, view, mut win, (300.0, 160.0), false, 0u64)
+
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        input.script([
+            pointer_event(ui.engine.EV_DOWN, 10.0, bar_y),
+            pointer_event(ui.engine.EV_MOVE, 260.0, bar_y),
+        ])
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64,
+            test_open)?
+        assert driven is .Continue
+        assert brex.window.wait_ms(live, true, false, 0u64) == 250u64
     }
 }

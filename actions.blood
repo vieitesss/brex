@@ -7,6 +7,7 @@ priv const TAB_NEXT: str = "client.tab.next"
 priv const TAB_PREVIOUS: str = "client.tab.previous"
 priv const TAB_GOTO: str = "client.tab.goto"
 priv const TAB_CLOSE: str = "client.tab.close"
+priv const TAB_MOVE: str = "session.move_window"
 priv const PANE_SPLIT: str = "pane.split"
 priv const PANE_FOCUS: str = "pane.focus"
 priv const PANE_ZOOM: str = "pane.zoom"
@@ -422,6 +423,23 @@ priv fn select_session(mut rex: brex.rex.Control, session: str, view: brex.rex.S
             Effect.None
         }
     }
+}
+
+/// Moves a tab in Rex's order. The view is read again either way, so a refused move puts back the
+/// order Rex has.
+pub fn tab_move(mut rex: brex.rex.Control, session: str, moved: brex.tabbar.Move) -> Effect
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let sent = try {
+        rex.move_window(session, moved.window_id, moved.before)?
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
+            complain(TAB_MOVE, detail)
+        }
+        e => fail e,
+    }
+    let _ = sent
+    Effect.View
 }
 
 pub fn tab_new(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Effect
@@ -1668,3 +1686,34 @@ test "a refused switch keeps old events that arrive during it and drops the refu
     }
 }
 
+
+namespace brex.rex
+
+test "a moved tab is sent to Rex before another one, or to the end" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let moves: [(str, str, str); 2] = [
+            ("w2", "w0", "{\"session_id\":\"s\",\"window_id\":\"w2\",\"before_window_id\":\"w0\"}"),
+            ("w0", "", "{\"session_id\":\"s\",\"window_id\":\"w0\",\"before_window_id\":null}"),
+        ]
+        for (id, before, sent) in moves {
+            let (c, server) = test_replies([ok(1, "{\"revision\":2}")])?
+            defer std.sys.Net.close_quiet(move server)
+            defer c.close()
+            let after: Option<str> = if before.is_empty() { .None } else { .Some(before.clone()) }
+            let effect = brex.actions.tab_move(mut c, "s", brex.tabbar.Move { window_id: id.clone(), before: after })?
+            assert effect is .View
+            expect_sent(server, "session.move_window", sent)
+        }
+    }
+}
+
+test "a refused tab move is reported, and the view is read again" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([failed(1, "not_found", "gone")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let effect = brex.actions.tab_move(mut c, "s", brex.tabbar.Move { window_id: "w1", before: .None })?
+        assert effect is .View
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: session.move_window: not_found: gone\n"
+    }
+}
