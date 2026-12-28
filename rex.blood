@@ -44,6 +44,14 @@ pub const VERSION: str = "0.1.0"
 @derive(std.Json) priv struct NewWindowArgs { session_id: str, layout: std.json.Value }
 @derive(std.Json) priv struct NewSplitArgs { session_id: str, direction: str, side: str, layout: std.json.Value, focus: bool }
 @derive(std.Json) priv struct FocusDirectionArgs { session_id: str, direction: str }
+/// Moves the border between two blocks to a fraction of their split's space.
+@derive(std.Json) pub struct ResizePane {
+    pub session_id: str,
+    pub direction: str,
+    pub before_block_id: str,
+    pub after_block_id: str,
+    pub ratio: f32,
+}
 @derive(std.Json) priv struct NextWindowArgs { session_id: str, wrap: bool }
 @derive(std.Json) priv struct ZoomBlockArgs { session_id: str }
 @derive(std.Json) priv struct CloseWindowArgs { session_id: str, undoable: bool }
@@ -144,6 +152,7 @@ pub const VERSION: str = "0.1.0"
     pub layer_id: Option<str> = .None,
     pub kind: str = "",
     pub state: str = "",
+    pub bounds: Vec<f32> = [],
     pub blocks: Option<Vec<Block>> = .None,
     pub layout: Option<Layout> = .None,
 }
@@ -569,6 +578,11 @@ pub fn Control.focus_direction(mut c: Control, session_id: str, direction: str) 
     let _ = c.call<FocusDirectionArgs, Revised>("session.focus_direction", args)?
 }
 
+/// Moves the border between two blocks to the request's ratio of their split's space.
+pub fn Control.resize_pane(mut c: Control, move args: ResizePane) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let _ = c.call<ResizePane, Revised>("session.resize_pane", args)?
+}
+
 /// Makes the next window active, optionally wrapping from the last to the first.
 pub fn Control.focus_next_window(mut c: Control, session_id: str, wrap: bool) -> () needs { std.sys.Net, std.sys.Random } fails { Error } {
     let args = NextWindowArgs { session_id: session_id.clone(), wrap }
@@ -988,6 +1002,9 @@ priv fn decode_event(msg: str) -> Option<IncomingEvent> fails { Error } {
         }
         if event.type == "session_destroyed" {
             return .Some(.SessionDestroyed { session_id })
+        }
+        if event.type == "session_label_changed" {
+            return .Some(.SessionsChanged)
         }
         return .None
     }
@@ -1605,6 +1622,32 @@ test "focus block requests name the session and the block" {
     assert back.payload.block_id == "b2"
 }
 
+test "resize pane sends the border blocks and the new ratio" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{\"revision\":2}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        c.resize_pane(ResizePane {
+            session_id: "s",
+            direction: "horizontal",
+            before_block_id: "a",
+            after_block_id: "b",
+            ratio: 0.55,
+        })?
+        assert sent_at(server, "session.resize_pane", "{\"session_id\":\"s\",\"direction\":\"horizontal\",\"before_block_id\":\"a\",\"after_block_id\":\"b\",\"ratio\":0.55}")
+        assert c.next_id == 2u64
+    }
+}
+
+test "focus window requests name the window" {
+    let args = FocusWindowArgs { session_id: "s", window_id: .Some("w1") }
+    let text = std.json.encode(Request<FocusWindowArgs> { id: "1", method: "session.focus_window", payload: args })
+    let back = std.json.decode<Request<FocusWindowArgs>>(text)?
+    assert back.method == "session.focus_window"
+    assert back.payload.window_id is .Some(id) && id == "w1"
+}
+
 test "session list events set the list flag while another session's view change is dropped" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
         let (c, server) = test_replies([
@@ -1626,6 +1669,7 @@ test "session list events set the list flag while another session's view change 
         "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"x\",\"label\":\"ex\"}}}}",
         "{\"type\":\"event\",\"payload\":{\"type\":\"session_moved\",\"payload\":{\"session_id\":\"x\"}}}",
         "{\"type\":\"event\",\"payload\":{\"type\":\"session_destroyed\",\"payload\":{\"session_id\":\"x\"}}}",
+        "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"x\",\"event\":{\"type\":\"session_label_changed\",\"payload\":{\"label\":\"renamed\"}}}}}",
     ] {
         provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
             let (c, server) = test_replies([event.clone()])?
