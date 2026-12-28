@@ -125,7 +125,7 @@ priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Contro
                 let step = run_session_next(session_id, session_label, places.socket, mut win, mut rex, view,
                     mut shortcuts, mut poll, window_seen, from, visits, after_end, created_at,
                     mut shell, mut scene, move pending)?
-                if step.ended { visits = forget_visit(visits, left) }
+                if step.ended { visits = remove_visit(visits, left) }
                 next = step.next
             }
         }
@@ -134,16 +134,13 @@ priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Contro
 
 /// Adds a shown session at the end of the visit order, keeping each session once.
 priv fn record_visit(visits: Vec<str>, session_id: str) -> Vec<str> {
-    let kept: Vec<str> = []
-    for visit in visits {
-        if visit != session_id { kept.push(visit.clone()) }
-    }
+    let kept = remove_visit(visits, session_id)
     kept.push(session_id.clone())
     kept
 }
 
-/// Removes a session that ended from the visit order, even if Rex still has a detached block.
-priv fn forget_visit(visits: Vec<str>, session_id: str) -> Vec<str> {
+/// Removes a session from the visit order, even if Rex still has it with a detached block.
+priv fn remove_visit(visits: Vec<str>, session_id: str) -> Vec<str> {
     let kept: Vec<str> = []
     for visit in visits {
         if visit != session_id { kept.push(visit.clone()) }
@@ -378,6 +375,73 @@ test "the next session is remembered and keeps the window size, while keys typed
     }
 }
 
+test "three ended sessions move through visits in order even when Rex still lists the earlier ones" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let view_a = "{\"revision\":1,\"session_id\":\"a\",\"label\":\"one\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wa\",\"label\":\"\",\"layers\":[{\"layer_id\":\"la\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let view_b = "{\"revision\":1,\"session_id\":\"b\",\"label\":\"two\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wb\",\"label\":\"\",\"layers\":[{\"layer_id\":\"lb\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let view_c = "{\"revision\":1,\"session_id\":\"c\",\"label\":\"three\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wc\",\"label\":\"\",\"layers\":[{\"layer_id\":\"lc\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let view_d = "{\"revision\":1,\"session_id\":\"d\",\"label\":\"four\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wd\",\"label\":\"\",\"layers\":[{\"layer_id\":\"ld\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let all = "{\"sessions\":[{\"session_id\":\"a\",\"label\":\"one\"},{\"session_id\":\"b\",\"label\":\"two\"},{\"session_id\":\"c\",\"label\":\"three\"}]}"
+        let only_c = "{\"sessions\":[{\"session_id\":\"c\",\"label\":\"three\"}]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"bindings\":[],\"actions\":[],\"config\":{\"hash\":\"h\"}}"),
+            ok(2, all),
+            ok(3, "{\"view\":$view_a}"),
+            ok(4, "{\"blocks\":[]}"),
+            ok(5, all),
+            ok(6, "{}"),
+            ok(7, "{\"view\":$view_b}"),
+            ok(8, "{\"blocks\":[]}"),
+            ok(9, all),
+            ok(10, "{}"),
+            ok(11, "{\"view\":$view_c}"),
+            ok(12, "{\"blocks\":[]}"),
+            ok(13, only_c),
+            ok(14, "{}"),
+            ok(15, "{\"session_id\":\"d\"}"),
+            ok(16, "{\"view\":$view_d}"),
+            ok(17, "{\"blocks\":[]}"),
+            ok(18, "{}"),
+            ok(19, "{\"sessions\":[]}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.open(300.0, 160.0, "loop order", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
+        defer scene.close()
+        let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), faces, visible: true }
+        let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
+        assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let opening = brex.window.Wanted.Named { session: "one", window: .None }
+        brex.window.window_loop(places, mut win, mut c, mut scene, mut shell, mut opening)?
+
+        let .Some(initial) = next_frame(server) else { assert false; return }
+        assert initial.method == "client.keymap"
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"a\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"a\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"a\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"b\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"b\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"b\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"c\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"c\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"c\"}")
+        expect_sent(server, "session.create", "{\"label\":\"\",\"initial_windows\":[{\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}]}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"d\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"d\"}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"d\"}")
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        assert brex.last.read(SAVED) == .Some("d")
+    }
+}
+
 test "visit order keeps each session once, latest last, and drops one that ended" {
     let visits: Vec<str> = []
     visits = brex.window.record_visit(visits, "a")
@@ -388,7 +452,7 @@ test "visit order keeps each session once, latest last, and drops one that ended
     visits = brex.window.record_visit(visits, "a")
     assert std.text.join(visits, ",") == "b,c,a"
 
-    visits = brex.window.forget_visit(visits, "c")
+    visits = brex.window.remove_visit(visits, "c")
     assert std.text.join(visits, ",") == "b,a"
 
     visits = brex.window.record_visit(visits, "d")

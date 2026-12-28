@@ -15,7 +15,7 @@ of returning here.
 - `picker-switch` opens over a session and changes the window to another.
 - `picker-cancel` closes without changing anything.
 - `picker-live` follows sessions that others create or end.
-- `picker-return` stays or comes back when a shown session brex just created ends, or ends under the open picker.
+- `picker-return` stays or comes back when a shown session brex just created ends, ends under the open picker, or creating a session is refused.
 
 ## How to get to it (user POV)
 
@@ -38,13 +38,14 @@ Preconditions:
 - **Cancel.** Open the picker with ctrl+shift+s again, then run `$d key -k Escape` and `$d title`. It still names `alpha`.
 - **Live list.** Open the picker again and run `$d new omega`, then `$d shot live`. An `omega` row appeared without a key press. Run `$d rex kill omega` and `$d shot live-gone`. The row is gone. Press Escape.
 - **Create.** Open the picker again and run `$d key delta -k Return`, then `$d title` and `$d rex ls`. The title names `delta`, and Rex lists it.
-- **Return.** Run `$d rex kill delta`, then `$d title`. It names `alpha`, the next session in Rex's order, and `$d rex ls` no longer lists `delta`. Run `$d rex kill alpha`, then `$d title`; it names `beta`.
+- **Return.** Run `$d rex kill delta`, then `$d title`. It names `alpha`, the latest session shown before it that Rex still has, and `$d rex ls` no longer lists `delta`. Run `$d rex kill alpha`, then `$d title`; it names `gamma`, the session shown before `alpha` in this window.
 - **Picker stays when its session ends.** Open the picker with ctrl+shift+s, type `x`, then run `$d rex kill beta`. The title is still `brex` and the typed text remains. Press Escape; `$d title` says brex is not running, with nothing on stderr.
 
 ## Gotchas
 
 - Escape closes the picker when a session is behind it, but closes the whole window when none is.
-- A session the shown one ends into is the previous session the window showed if Rex still has it, else the next one in Rex's order wrapping around, else a new session Rex names.
+- A session the shown one ends into is the latest session shown earlier in this window that Rex still has, else the next one in Rex's order wrapping around, else a new session Rex names. The window keeps the order it showed sessions in, each once, latest last; a session that ended leaves it even if Rex still has a detached block. A return through the picker keeps the order.
+- Keys, text, and paste typed as brex opens the next session by itself are thrown away until the new session is on screen plus 300 ms. A key held through the change does not repeat into the new session, and releasing it leaves no modifier stuck. Resize, focus, closing the window, and the pointer still work during that time; user switches and the picker are unchanged.
 - Enter opens the first match. To create `be` while `beta` exists, move down to the create row first.
 - A name that matches a session exactly, including case, has no create row.
 
