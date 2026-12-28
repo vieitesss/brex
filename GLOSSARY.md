@@ -24,6 +24,10 @@ _Avoid_: active block, selection
 A named set of **Windows** that Rex keeps running. An **App window** shows one at a time.
 _Avoid_: workspace, project
 
+**Contents**:
+What an **App window** shows of its **Session**: the tab bar and the active **Window**'s **Blocks**. The **Session picker** can cover it.
+_Avoid_: screen, view, layout
+
 **Session picker**:
 The list in an **App window** for opening, creating and switching **Sessions**.
 _Avoid_: session list, switcher
