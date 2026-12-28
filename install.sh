@@ -5,9 +5,6 @@
 # BREX_PREFIX        where it goes (default: ~/.local)
 # BREX_DOWNLOAD_URL  directory holding the release's files (default: GitHub)
 #
-# The GitHub CLI does the download when it is logged in, so this also works while the repository
-# is private. Otherwise curl does.
-#
 # Everything runs from main, called on the last line, so a truncated download of this script does
 # nothing.
 set -eu
@@ -28,10 +25,6 @@ check_machine() {
 download() { # DIRECTORY
     if [ -n "${BREX_DOWNLOAD_URL:-}" ]; then
         fetch "$BREX_DOWNLOAD_URL" "$1"
-    elif command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
-        # Without a tag, gh takes the latest release.
-        gh release download ${BREX_VERSION:+"$BREX_VERSION"} --repo "$repo" --dir "$1" \
-            --pattern "$archive" --pattern checksums.txt || fail "the download failed"
     elif [ -n "${BREX_VERSION:-}" ]; then
         fetch "https://github.com/$repo/releases/download/$BREX_VERSION" "$1"
     else
@@ -40,7 +33,7 @@ download() { # DIRECTORY
 }
 
 fetch() { # URL DIRECTORY
-    command -v curl >/dev/null 2>&1 || fail "it needs curl, or the GitHub CLI logged in"
+    command -v curl >/dev/null 2>&1 || fail "it needs curl"
     for file in "$archive" checksums.txt; do
         curl -fsSL "$1/$file" -o "$2/$file" || fail "can't download $1/$file"
     done
