@@ -1,0 +1,316 @@
+/// brex's colors: those of Omarchy's current theme, or the built-in dark palette.
+///
+/// The only module that knows Omarchy's file.
+namespace brex.theme
+
+/// Where Omarchy keeps the current theme under the home directory, and where older versions did.
+priv const THEME_FILE: str = ".local/state/omarchy/current/theme/colors.toml"
+priv const OLDER_THEME_FILE: str = ".config/omarchy/current/theme/colors.toml"
+
+/// Above this sum of red, green and blue, a background is light.
+priv const LIGHT_BACKGROUND: u64 = 382
+
+pub struct Colors {
+    terminal: ui.terminal.Theme,
+    kind: ui.terminal.ThemeKind,
+    /// The color of the active split's frame; the built-in palette has none.
+    accent: Option<ui.Color>,
+}
+
+/// The key a theme file gives no usable color for.
+@derive(std.Show) priv struct Unusable { key: str }
+
+pub fn builtin() -> Colors {
+    Colors { terminal: ui.terminal.Theme.dark(), kind: .Dark, accent: .None }
+}
+
+/// A theme's foreground and background, as brex draws its own chrome with them.
+pub fn fg_bg(theme: ui.terminal.Theme) -> (ui.Color, ui.Color) {
+    (ui.terminal.srgb_to_ui(theme.fg, 1.0), ui.terminal.srgb_to_ui(theme.bg, 1.0))
+}
+
+/// The colors of Omarchy's current theme under `home`, saying on stderr why a theme file that is
+/// there can't be used.
+pub fn load(home: Option<str>) -> Colors needs { std.sys.Fs, std.sys.Stdio } {
+    let (colors, problem) = read(home)
+    if problem is .Some(why) { std.sys.Stdio.eprintln("brex: $why; using the built-in colors") }
+    colors
+}
+
+/// The colors of the theme file under `home`, and what is wrong with it when it can't be used.
+priv fn read(home: Option<str>) -> (Colors, Option<str>) needs { std.sys.Fs } {
+    let dir = home ?? return (builtin(), .None)
+    for name in [THEME_FILE, OLDER_THEME_FILE] {
+        let file = "$dir/$name"
+        if !(std.sys.Fs.exists(file) ?? false) { continue }
+
+        let text = std.sys.Fs.read_text(file) ?? return (builtin(), .Some("can't read $file"))
+        return try {
+            (parse(text)?, Option<str>.None)
+        } catch {
+            Unusable { key } => (builtin(), .Some("no usable $key in $file")),
+        }
+    }
+    (builtin(), .None)
+}
+
+/// Reads a theme file as Omarchy does: each color by its name, else by the names it had before.
+priv fn parse(text: str) -> Colors fails { Unusable } {
+    let values = assignments(text)
+
+    let bg = color(values, ["background", "bg", "color0"])?
+    let fg = color(values, ["foreground", "fg", "color7"])?
+
+    // Where Omarchy's terminals disagree on a slot, this is foot's choice.
+    let ansi: [ui.terminal.Srgb; 16] = [
+        bg,
+        color(values, ["red", "color1"])?,
+        color(values, ["green", "color2"])?,
+        color(values, ["yellow", "color3"])?,
+        color(values, ["blue", "color4"])?,
+        color(values, ["purple", "magenta", "color5"])?,
+        color(values, ["cyan", "color6"])?,
+        fg,
+        color(values, ["muted", "color8"])?,
+        color(values, ["bright_red", "color9"])?,
+        color(values, ["bright_green", "color10"])?,
+        color(values, ["bright_yellow", "color11"])?,
+        color(values, ["bright_blue", "color12"])?,
+        color(values, ["bright_magenta", "color13", "bright_purple"])?,
+        color(values, ["bright_cyan", "color14"])?,
+        color(values, ["bright_foreground", "bright_fg", "color15"])?,
+    ]
+
+    let kind: ui.terminal.ThemeKind = if is_light(values, bg) { .Light } else { .Dark }
+
+    // Omarchy has no colors for search matches or links: the preset of the same kind has them.
+    let terminal = ui.terminal.Theme.for_kind(kind)
+    terminal.fg = fg
+    terminal.bg = bg
+    terminal.cursor = ansi[15]
+    terminal.cursor_text = bg
+    terminal.selection_bg = color(values, ["selection", "selection_background"]) catch { Unusable { .. } => ansi[8] }
+    terminal.selection_alpha = 1.0
+    terminal.ansi = ansi
+
+    let accent = color(values, ["accent"]) catch { Unusable { .. } => ansi[4] }
+
+    Colors { terminal, kind, accent: .Some(ui.terminal.srgb_to_ui(accent, 1.0)) }
+}
+
+/// The `key = "value"` lines of a theme file, without quotes and comments.
+priv fn assignments(text: str) -> Map<str, str> {
+    let values = Map.new<str, str>()
+    for line in text.lines() {
+        let equals = line.find("=") ?? continue
+        let key = line[0u64..equals].trim()
+        let value = unquoted(line[equals + 1u64..line.len()].trim())
+        values.insert(key.clone(), value)
+    }
+    values
+}
+
+priv fn unquoted(value: str) -> str {
+    if !value.starts_with("\"") { return value.clone() }
+    let end = value.find_from("\"", 1u64) ?? value.len()
+    value[1u64..end].clone()
+}
+
+/// The first of `keys` the file has, as a `#rrggbb` color. The error names the first key.
+priv fn color(values: Map<str, str>, keys: Vec<str>) -> ui.terminal.Srgb fails { Unusable } {
+    for key in keys {
+        if values.lookup(key) is .Some(value) {
+            return hex_color(value) ?? fail Unusable { key: keys[0].clone() }
+        }
+    }
+    fail Unusable { key: keys[0].clone() }
+}
+
+priv fn hex_color(value: str) -> Option<ui.terminal.Srgb> {
+    if value.len() != 7u64 || !value.starts_with("#") { return .None }
+
+    let rgb: u32 = 0
+    for i in 1u64..value.len() {
+        let digit = hex_digit(value.byte(i)) ?? return .None
+        rgb = rgb * 16u32 + digit.to_u32()
+    }
+
+    .Some(ui.terminal.Srgb {
+        r: (rgb >> 16u32).to_u8(),
+        g: ((rgb >> 8u32) & 255u32).to_u8(),
+        b: (rgb & 255u32).to_u8(),
+    })
+}
+
+priv fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b if b >= '0' && b <= '9' => .Some(b - '0'),
+        b if b >= 'a' && b <= 'f' => .Some(b - 'a' + 10u8),
+        b if b >= 'A' && b <= 'F' => .Some(b - 'A' + 10u8),
+        _ => .None,
+    }
+}
+
+/// What `mode` says, else what `theme_type` did, else how bright the background is.
+priv fn is_light(values: Map<str, str>, bg: ui.terminal.Srgb) -> bool {
+    let mode = match values.lookup("mode") {
+        .Some(mode) => Option.Some(mode),
+        .None => values.lookup("theme_type"),
+    }
+    match mode {
+        .Some(mode) => mode == "light",
+        .None => bg.r.to_u64() + bg.g.to_u64() + bg.b.to_u64() > LIGHT_BACKGROUND,
+    }
+}
+
+priv const CATPPUCCIN: str = """
+    mode = "dark"
+
+    accent = "#89b4fa"
+    selection = "#45475a"
+    muted = "#585b70"
+
+    background = "#1e1e2e"
+    foreground = "#cdd6f4"
+    bright_foreground = "#cdd6f5"
+
+    red = "#f38ba8"
+    yellow = "#f9e2af"
+    green = "#a6e3a1"
+    cyan = "#94e2d5"
+    blue = "#89b4fb"
+    magenta = "#f5c2e7"
+
+    bright_red = "#f38ba1"
+    bright_yellow = "#f9e2a1"
+    bright_green = "#a6e3a2"
+    bright_cyan = "#94e2d6" # a comment
+    bright_blue = "#89b4fc"
+    bright_magenta = "#f5c2e8"
+    """
+
+priv const STATE_FILE: str = "/home/u/.local/state/omarchy/current/theme/colors.toml"
+
+/// What `read` makes of `text` in the theme file.
+priv fn read_file(file: str, text: str) -> (Colors, Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+    std.sys.write_text(file, text)?
+    read(.Some("/home/u"))
+}
+
+priv fn rgb(value: u32) -> ui.terminal.Srgb {
+    ui.terminal.Srgb {
+        r: ((value >> 16u32) & 255u32).to_u8(),
+        g: ((value >> 8u32) & 255u32).to_u8(),
+        b: (value & 255u32).to_u8(),
+    }
+}
+
+test "a full theme file gives its colors" {
+    provide { std.sys.MemFs } {
+        let (colors, problem) = read_file(STATE_FILE, CATPPUCCIN)?
+
+        assert problem is .None
+        assert colors.kind is .Dark
+        assert colors.accent == .Some(ui.terminal.srgb_to_ui(rgb(0x89b4fau32), 1.0))
+        assert colors.terminal.fg == rgb(0xcdd6f4u32)
+        assert colors.terminal.bg == rgb(0x1e1e2eu32)
+        assert colors.terminal.cursor == rgb(0xcdd6f5u32)
+        assert colors.terminal.cursor_text == rgb(0x1e1e2eu32)
+        assert colors.terminal.selection_bg == rgb(0x45475au32)
+        assert colors.terminal.selection_alpha == 1.0f32
+        let ansi: [u32; 16] = [
+            0x1e1e2e, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fb, 0xf5c2e7, 0x94e2d5, 0xcdd6f4,
+            0x585b70, 0xf38ba1, 0xa6e3a2, 0xf9e2a1, 0x89b4fc, 0xf5c2e8, 0x94e2d6, 0xcdd6f5,
+        ]
+        for i in 0u64..16u64 { assert colors.terminal.ansi[i] == rgb(ansi[i]) }
+    }
+}
+
+/// An older theme file: ANSI names only, and no `mode`.
+priv const LATTE_BY_NUMBER: str = """
+    foreground = "#4c4f69"
+    background = "#eff1f5"
+    selection_background = "#ccd0da"
+    color0 = "#000000"
+    color1 = "#d20f31"
+    color2 = "#d20f32"
+    color3 = "#d20f33"
+    color4 = "#d20f34"
+    color5 = "#d20f35"
+    color6 = "#d20f36"
+    color7 = "#000000"
+    color8 = "#d20f38"
+    color9 = "#d20f39"
+    color10 = "#d20f3a"
+    color11 = "#d20f3b"
+    color12 = "#d20f3c"
+    color13 = "#d20f3d"
+    color14 = "#d20f3e"
+    color15 = "#d20f3f"
+    """
+
+test "an older light theme file, where older versions kept it, gives its colors" {
+    provide { std.sys.MemFs } {
+        let (colors, problem) = read_file("/home/u/.config/omarchy/current/theme/colors.toml", LATTE_BY_NUMBER)?
+
+        assert problem is .None
+        assert colors.kind is .Light
+        assert colors.terminal.fg == rgb(0x4c4f69u32)
+        assert colors.terminal.bg == rgb(0xeff1f5u32)
+        assert colors.terminal.cursor == rgb(0xd20f3fu32)
+        assert colors.terminal.selection_bg == rgb(0xccd0dau32)
+        assert colors.accent == .Some(ui.terminal.srgb_to_ui(rgb(0xd20f34u32), 1.0))
+        assert colors.terminal.ansi[0] == rgb(0xeff1f5u32)
+        assert colors.terminal.ansi[5] == rgb(0xd20f35u32)
+        assert colors.terminal.ansi[7] == rgb(0x4c4f69u32)
+        assert colors.terminal.ansi[14] == rgb(0xd20f3eu32)
+        assert colors.terminal.link_color == ui.terminal.Theme.light().link_color
+    }
+}
+
+priv fn assert_builtin(colors: Colors) {
+    assert colors.kind is .Dark
+    assert colors.accent is .None
+    assert colors.terminal == ui.terminal.Theme.dark()
+}
+
+test "with no theme file, or no home, brex has its built-in colors and nothing to report" {
+    provide { std.sys.MemFs } {
+        for home in [Option.Some("/home/u"), Option<str>.None] {
+            let (colors, problem) = read(home)
+            assert_builtin(colors)
+            assert problem is .None
+        }
+    }
+}
+
+test "a theme file that lacks a usable color gives the whole built-in palette, and says why" {
+    let cases = [
+        ("background", "\nbackground = ", "\nunused = "),
+        ("foreground", "\nforeground = ", "\nunused = "),
+        ("yellow", "\nyellow = ", "\nunused = "),
+        ("bright_cyan", "\"#94e2d6\"", "\"cyan\""),
+        ("blue", "\"#89b4fb\"", "\"#89b4\""),
+    ]
+    for (key, from, to) in cases {
+        provide { std.sys.MemFs } {
+            let (colors, problem) = read_file(STATE_FILE, CATPPUCCIN.replace(from, to))?
+
+            assert_builtin(colors)
+            assert problem == .Some("no usable $key in $STATE_FILE")
+        }
+    }
+}
+
+test "a theme file that can't be read gives the built-in palette, and says so" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(std.path.parent(STATE_FILE) ?? ".")?
+        std.sys.Fs.write(STATE_FILE, [255u8, 254u8])?
+
+        let (colors, problem) = read(.Some("/home/u"))
+
+        assert_builtin(colors)
+        assert problem == .Some("can't read $STATE_FILE")
+    }
+}
