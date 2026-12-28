@@ -42,5 +42,5 @@ section may follow when something can't be driven. Keep implementation details o
 - [Terminal](./terminal.md): typing, scrolling, the scrollbar, copy and paste.
 - [Opening](./opening.md): the last session, flags, errors, and Rex not running.
 
-Not mapped yet: resizing the window, resizing blocks, sending keys, `session.select`, and other
-clients calling `client.perform`.
+Not mapped yet: resizing the window, sending keys, `session.select`, and other clients calling
+`client.perform`.
