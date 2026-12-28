@@ -53,10 +53,13 @@ You need [mise](https://mise.jdx.dev), Clang 19 or newer, and the development pa
 libraries above. `sudo tools/get-wgpu` installs the version of wgpu-native that brex draws with.
 
 ```sh
-mise exec -- blood pkg fetch   # once, after cloning
-mise run check                 # typecheck, lint and test
-mise run install               # build this checkout and install it in ~/.local
+mise exec -- blood pkg fetch          # once, after cloning
+git config core.hooksPath .githooks   # once, after cloning
+mise run check                        # typecheck, lint and test
+mise run install                      # build this checkout and install it in ~/.local
 ```
+
+The commit hook checks the working tree, not only what is staged.
 
 To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.1.0`.
 

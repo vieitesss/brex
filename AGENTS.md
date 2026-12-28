@@ -2,8 +2,9 @@ This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib
 signatures, and `blood guide list` for all topics. After edits run `mise run
 check`, which typechecks, lints, checks for unused code and tests; lint must
-report 0 findings. Run every other Blood command through `mise exec --`: a
-long-lived shell can keep an older version on `PATH`.
+report 0 findings. The pre-commit hook runs `mise run check`. Run every other
+Blood command through `mise exec --`: a long-lived shell can keep an older
+version on `PATH`.
 
 Before reporting a change, check its diff against `CODING_STANDARDS.md`.
 
