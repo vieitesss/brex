@@ -2016,6 +2016,103 @@ test "a refused step 6 request maps conflict, session loss, and other errors" {
     }
 }
 
+test "send_keys_first cancels a scrollbar drag in a block whose load was refused" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let t = test_terminal("b", (4, 12))?
+        let win = ui.Window.headless(.Dark)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let live = live_of(mut win, move state, move t, move brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+        let (c, server) = test_replies([
+            failed(1, "not_found", "closed"),
+            ok(2, std.json.encode(view_of(2u64, "b", brex.layout.TERMINAL, ["b"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        for n in 0..20 { test_splits_feed(mut live.splits, "b", "line $n\r\n") }
+        test_splits_open_older(mut live.splits, "b")
+        let (gx, gy) = test_splits_bar_grab(live.splits, "b")
+        let down = pointer_event(ui.engine.EV_DOWN, gx, gy)
+        brex.splits.Splits.feed_event(mut live.splits, mut win, down, (gx, gy), 0u64)
+        assert test_splits_bar_dragging(live.splits, "b")
+        let _ = test_splits_with_terminal(mut live.splits, "b", |mut t: brex.terminal.Terminal| test_type(mut t, "x"))
+
+        let input = brex.window.Input.new((300.0, 160.0))
+        assert brex.window.send_keys_first(mut live, mut win, mut c, mut input, 0u64, test_open)? is .Continue
+        assert !test_splits_bar_dragging(live.splits, "b")
+        assert test_splits_bar_captured(live.splits, "b")
+    }
+}
+
+test "a whole pass cancels a scrollbar drag in a block whose load was refused" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let replies: Vec<Vec<str>> = [
+            [failed(1, "not_found", "closed")],
+            [ok(2, std.json.encode(view_of(2u64, "b", brex.layout.TERMINAL, ["b"])))],
+        ]
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.session_id = "s"
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let win = ui.Window.open(300.0, 160.0, "pass cancel drag", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let (t, peer) = pass_terminal("b", (24, 80))?
+        defer std.sys.Net.close_quiet(move peer)
+        for n in 0..30 { test_feed(mut t, "line $n\r\n") }
+        test_open_older(mut t)
+        test_clear_redraw(mut t)
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let drawn_at = std.sys.Clock.now()
+
+        let (gx, gy) = test_splits_bar_grab(live.splits, "b")
+        let down = pointer_event(ui.engine.EV_DOWN, gx, gy)
+        brex.splits.Splits.feed_event(mut live.splits, mut win, down, (gx, gy), drawn_at)
+        assert test_splits_bar_dragging(live.splits, "b")
+        let _ = test_splits_with_terminal(mut live.splits, "b", |mut t: brex.terminal.Terminal| test_type(mut t, "x"))
+
+        let outcome = scope {
+            let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                serve_replies(server, replies)?
+            }
+            let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.session_pass(mut live, mut win, mut c, mut poll, mut shortcuts,
+                mut scene, mut input, mut drawn_at, [], test_open)
+            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+                .Ok(seen) => seen,
+                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+            }
+            assert seen.len() == 2u64
+            assert seen[1] == "session.view {\"session_id\":\"s\"}"
+            result?
+        }
+        assert outcome is .Continue
+        assert !test_splits_bar_dragging(live.splits, "b")
+        assert test_splits_bar_captured(live.splits, "b")
+    }
+}
+
 priv fn fail_test_view() -> SessionView { view_of(0, "", brex.layout.TERMINAL, []) }
 
 test "the title uses the program title, else the tab label, and the session label when unnamed" {
