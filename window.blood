@@ -7105,3 +7105,56 @@ test "waiting does not block while keys are unsent and the picker is open" {
         assert brex.window.wait_ms(live, true, false, 0) == 0u64
     }
 }
+
+test "a blur with the picker open reaches Rex and lets the loop wait again" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let win = ui.Window.open(300.0, 160.0, "pass picker blur", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        assert win.post_event(ui.engine.EV_BLUR, 0u32, 0, 0)
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (t, peer) = pass_terminal("b1", (24, 80))?
+        defer std.sys.Net.close_quiet(move peer)
+        test_clear_redraw(mut t)
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        live.overlay = .Some(brex.session_picker.OpenPicker.new())
+        let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_feed(mut t, "\u{1b}[?1004h"))
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let drawn_at = std.sys.Clock.now()
+
+        let outcome = scope {
+            let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                serve_replies_within(server, [[ok(1, "{\"bytes_written\":1}")]], TEST_SERVER_WAIT_NS)?
+            }
+            let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.session_pass(mut live, mut win, mut c, mut poll, mut shortcuts,
+                mut scene, mut input, mut drawn_at, [], test_open)
+            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+                .Ok(seen) => seen,
+                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+            }
+            assert seen.len() == 1u64
+            assert seen[0] == "com.superlogical.terminal.write {\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"\\u001b[O\"}}"
+            result?
+        }
+        assert outcome is .Continue
+        assert live.overlay is .Some(_)
+        assert !brex.splits.Splits.has_unsent_keys(live.splits)
+        assert brex.window.wait_ms(live, true, false, 0) == brex.window.MAX_WAIT_MS
+    }
+}
