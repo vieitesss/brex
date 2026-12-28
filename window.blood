@@ -737,13 +737,19 @@ priv fn overlay_event(mut live: Live, mut win: ui.Window, mut input: Input, mut 
             for forwarded in events {
                 let platform = brex.keys.event_to_platform(forwarded)
                 let decoded = brex.input.decode(platform)
-                match picker.handle(mut rex, decoded, input.size())? {
-                    .None | .Refused => {}
+                match picker.feed(decoded, input.size()) {
+                    .None | .Redraw => {}
                     .Close => { outcome = brex.session_picker.Outcome.Close; break }
                     .Closed => { outcome = brex.session_picker.Outcome.Closed; break }
-                    .Opened { session_id, label, view } => {
-                        outcome = brex.session_picker.Outcome.Opened { session_id, label, view }
-                        break
+                    .Choose(row) => {
+                        flush_before_switch(mut live, mut rex, true, now)?
+                        match picker.choose(mut rex, row, input.size().1)? {
+                            .Opened { session_id, label, view } => {
+                                outcome = brex.session_picker.Outcome.Opened { session_id, label, view }
+                                break
+                            }
+                            .None | .Refused | .Close | .Closed => {}
+                        }
                     }
                 }
             }
@@ -759,10 +765,6 @@ priv fn overlay_take(mut live: Live, mut win: ui.Window, mut input: Input, mut s
     let .Some(opened) = found else { return .None }
     let picker = opened
     while input.next() is .Some(event) {
-        // A picker choice switches sessions inside overlay_event, so send held-back sizes first.
-        if !(event.decoded is .Size) {
-            brex.splits.Splits.flush_sizes(mut live.splits, mut rex, now)?
-        }
         match overlay_event(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut picker, event, now)? {
             .None | .Refused => {}
             .Close => {
@@ -783,10 +785,10 @@ priv fn overlay_take(mut live: Live, mut win: ui.Window, mut input: Input, mut s
     .None
 }
 
-/// Sends held-back terminal sizes before an action can switch to another session.
-priv fn flush_before_switch(mut live: Live, mut rex: brex.rex.Control, action: str, now: u64)
+/// Sends held-back terminal sizes before an action or picker choice leaves the session.
+priv fn flush_before_switch(mut live: Live, mut rex: brex.rex.Control, leaves: bool, now: u64)
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    if action == brex.actions.SESSION_SELECT {
+    if leaves {
         brex.splits.Splits.flush_sizes(mut live.splits, mut rex, now)?
     }
 }
@@ -800,7 +802,7 @@ priv fn run_queued(mut live: Live, mut win: ui.Window, mut input: Input,
     let at = 0u64
     while at < queued.len() {
         let step = queued[at].clone()
-        flush_before_switch(mut live, mut rex, step.action, now)?
+        flush_before_switch(mut live, mut rex, step.action == brex.actions.SESSION_SELECT, now)?
         let effect = brex.actions.perform(mut rex, live.state.session, live.state.view,
             shortcuts, step.action, step.args)?
         match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, move effect, now, open)? {
@@ -1023,8 +1025,8 @@ priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.
         }
     }
     overlay = std.mem.replace(mut live.overlay, .None)
-    // A switch or a closed window leaves the session while it keeps running in Rex.
-    if outcome is .Switch || outcome is .Closed {
+    // A closed window leaves the session while it keeps running in Rex.
+    if outcome is .Closed {
         brex.splits.Splits.flush_sizes(mut live.splits, mut rex, std.sys.Clock.now())?
     }
     outcome
@@ -1493,7 +1495,7 @@ priv fn service_rex(
         let pending = rex.take_performs()
         if pending.is_empty() { return .Continue }
         for request in pending {
-            flush_before_switch(mut live, mut rex, request.action, now)?
+            flush_before_switch(mut live, mut rex, request.action == brex.actions.SESSION_SELECT, now)?
             let effect = brex.actions.serve_perform(mut rex, live.state.session, live.state.view, shortcuts, request)?
             match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open)? {
                 .Continue => {}
@@ -1555,7 +1557,7 @@ fn drive_events(
                     .Continue => {}
                     outcome => return outcome,
                 }
-                flush_before_switch(mut live, mut rex, action, now)?
+                flush_before_switch(mut live, mut rex, action == brex.actions.SESSION_SELECT, now)?
                 brex.actions.perform_bound(mut rex, live.state.session,
                     live.state.view, shortcuts, action, args, key, prefix)?
             }
@@ -2470,12 +2472,15 @@ priv fn serve_until(server: std.os.Fd, last_method: str) -> Vec<str> needs { std
 
 /// Answers one terminal session's control requests until the client hangs up.
 priv fn serve_terminal_session(server: std.os.Fd, session: str, target: str, gone_after: str,
-    allow_resizes: u64) -> Vec<str>
+    allow_resizes: u64, sessions: str, end_waker: std.os.Fd, end_program: bool) -> Vec<str>
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let seen: Vec<str> = []
     let id = 1u64
     let resizes = 0u64
     let sent_gone = false
+    let signaled = false
+    let target_reply = target.clone()
+    let sessions_reply = if sessions.is_empty() { "{}" } else { sessions.clone() }
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller) ?? ()
     let read = std.sys.Interest.of(.Readable)
@@ -2502,6 +2507,10 @@ priv fn serve_terminal_session(server: std.os.Fd, session: str, target: str, gon
             "{\"content\":\"\"}"
         } else if sent.method == "session.attach" {
             "{\"view\":${target}}"
+        } else if sent.method == "session.view" {
+            target_reply
+        } else if sent.method == "session.attach_all" {
+            sessions_reply
         } else if sent.method == "com.superlogical.terminal.write" {
             "{\"bytes_written\":1}"
         } else {
@@ -2514,6 +2523,10 @@ priv fn serve_terminal_session(server: std.os.Fd, session: str, target: str, gon
             ok(id, body)
         }
         std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, reply, .None))?
+        if sent.method == "com.superlogical.terminal.format" && end_program && !signaled {
+            std.sys.Net.send(end_waker, "1")?
+            signaled = true
+        }
         if sent.method == gone_after {
             std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, gone_event(session), .None))?
             sent_gone = true
@@ -2523,18 +2536,35 @@ priv fn serve_terminal_session(server: std.os.Fd, session: str, target: str, gon
     seen
 }
 
+/// What one session run over a real stream and a test control server should do.
+priv struct TerminalSessionOptions {
+    view: SessionView,
+    window: (f32, f32),
+    target: str,
+    events: Vec<ui.engine.HostEvent> = [],
+    bindings: Vec<brex.keys.Binding> = [],
+    headless: bool = false,
+    gone_after: str = "",
+    allow_resizes: u64 = 1_000_000u64,
+    sessions: str = "",
+    end_program: bool = false,
+}
+
 /// Runs one session with one terminal over a real stream and a test control server.
-priv fn run_terminal_session(events: Vec<ui.engine.HostEvent>, move bindings: Vec<brex.keys.Binding>,
-    move view: SessionView, window: (f32, f32), target: str, headless: bool, gone_after: str,
-    allow_resizes: u64)
+priv fn run_terminal_session(move options: TerminalSessionOptions)
     -> (brex.window.SessionOutcome, Vec<str>)
     needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
     fails { brex.rex.Error, std.sys.IoError } {
+    let TerminalSessionOptions { view, window, target, events, bindings, headless, gone_after,
+        allow_resizes, sessions, end_program } = move options
     let dir = std.r#test.TempDir.with_prefix("session")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let path = std.r#test.TempDir.join(dir, "stream")?
     let listener = std.sys.Unix.listen(path, 1)?
     defer std.sys.Net.close_quiet(move listener)
+    let (end_waker, end_waiter) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move end_waker)
+    defer std.sys.Net.close_quiet(move end_waiter)
 
     let (c, server) = test_replies([])?
     c.watch("s")
@@ -2569,9 +2599,11 @@ priv fn run_terminal_session(events: Vec<ui.engine.HostEvent>, move bindings: Ve
     let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
 
     let (outcome, seen) = scope {
-        let stream_task: std.tasks.Task<(), std.sys.IoError> = fork { serve_stream(listener)? }
+        let stream_task: std.tasks.Task<(), std.sys.IoError> = fork {
+            serve_stream_ending(listener, end_waiter, end_program)?
+        }
         let control_task: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
-            serve_terminal_session(server, "s", target, gone_after, allow_resizes)?
+            serve_terminal_session(server, "s", target, gone_after, allow_resizes, sessions, end_waker, end_program)?
         }
         let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.run_session(
             move state, mut win, mut c, mut shortcuts, mut poll, true, faces, mut input, mut overlay, [])
@@ -6102,11 +6134,16 @@ test "a session opened with a window gives its tab bar the window width" {
 
 test "a session opened in an already open window reports its size to its terminal" {
     provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let bindings: Vec<brex.keys.Binding> = []
         let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
         let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
-        let no_events: Vec<ui.engine.HostEvent> = []
-        let (outcome, seen) = run_terminal_session(no_events, move bindings, view, (300.0, 160.0), target, true, "com.superlogical.terminal.resize", 1_000_000u64)?
+        let options = TerminalSessionOptions {
+            view,
+            window: (300.0, 160.0),
+            target,
+            headless: true,
+            gone_after: "com.superlogical.terminal.resize",
+        }
+        let (outcome, seen) = run_terminal_session(options)?
         assert outcome is .Gone
         let resized = false
         for sent in seen {
@@ -6129,7 +6166,8 @@ test "a font size change right before switching sessions reaches Rex" {
         let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
         let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
         let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '='), key_host(raw_ctrl(), '-')]
-        let (outcome, seen) = run_terminal_session(events, move bindings, view, (300.0, 160.0), target, false, "", 1_000_000u64)?
+        let options = TerminalSessionOptions { view, window: (300.0, 160.0), target, events, bindings }
+        let (outcome, seen) = run_terminal_session(options)?
         assert outcome is .Switch
         let resizes = seen_resizes(seen)
         assert resizes.len() == 2u64
@@ -6153,7 +6191,8 @@ test "a window resize right before switching sessions reaches Rex" {
         let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
         let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
         let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '0'), resize_event(420.0, 112.0), key_host(raw_ctrl(), '-')]
-        let (outcome, seen) = run_terminal_session(events, move bindings, view, (300.0, 160.0), target, false, "", 1_000_000u64)?
+        let options = TerminalSessionOptions { view, window: (300.0, 160.0), target, events, bindings }
+        let (outcome, seen) = run_terminal_session(options)?
         assert outcome is .Switch
         let resizes = seen_resizes(seen)
         assert resizes.len() == 2u64
@@ -6176,9 +6215,103 @@ test "a refused held-back size does not stop the switch" {
         let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
         let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
         let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '='), key_host(raw_ctrl(), '-')]
-        let (outcome, seen) = run_terminal_session(events, move bindings, view, (300.0, 160.0), target, false, "", 1u64)?
+        let options = TerminalSessionOptions { view, window: (300.0, 160.0), target, events, bindings, allow_resizes: 1u64 }
+        let (outcome, seen) = run_terminal_session(options)?
         assert outcome is .Switch
         assert seen_resizes(seen).len() == 2u64
+    }
+}
+
+test "closing the window right after a font size change reaches Rex" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+="], action: "client.font.increase" },
+        ]
+        let quit = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '='), quit]
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let options = TerminalSessionOptions { view, window: (300.0, 160.0), target, events, bindings }
+        let (outcome, seen) = run_terminal_session(options)?
+        assert outcome is .Closed
+        let resizes = seen_resizes(seen)
+        assert resizes.len() == 2u64
+        assert resizes[0].session_id == "s" && resizes[0].block_id == "b1"
+        assert resizes[1].session_id == "s" && resizes[1].block_id == "b1"
+        assert resizes[1].args != resizes[0].args
+    }
+}
+
+test "choosing a session in the picker right after a font size change reaches Rex first" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+="], action: "client.font.increase" },
+            brex.keys.Binding { keys: ["ctrl+shift+s"], action: "client.session.pick" },
+        ]
+        let letter: u8 = 's'
+        let shortcut = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: raw_ctrl() | HOST_SHIFT, a: 0, b: letter.to_i32(), t_ns: 0u64 }
+        let down = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_DOWN, b: 0, t_ns: 0u64 }
+        let enter = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: ui.engine.HOST_KEY_ENTER, b: 0, t_ns: 0u64 }
+        let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '='), shortcut, down, enter]
+        let sessions = "{\"sessions\":[{\"session_id\":\"s\",\"label\":\"dev\"},{\"session_id\":\"t\",\"label\":\"work\"}]}"
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let options = TerminalSessionOptions { view, window: (300.0, 160.0), target, events, bindings, sessions }
+        let (outcome, seen) = run_terminal_session(options)?
+        assert outcome is .Switch
+        let resizes = seen_resizes(seen)
+        assert resizes.len() == 2u64
+        assert resizes[1].args != resizes[0].args
+        let resize_at = 0u64
+        let attach_at = 0u64
+        for i in 0u64..seen.len() {
+            if seen[i].starts_with("com.superlogical.terminal.resize ") { resize_at = i }
+            if seen[i] == "session.attach {\"session_id\":\"t\"}" { attach_at = i }
+        }
+        assert attach_at > 0u64
+        assert resize_at < attach_at
+    }
+}
+
+test "typing in the picker with a size held back sends nothing early" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+="], action: "client.font.increase" },
+            brex.keys.Binding { keys: ["ctrl+shift+s"], action: "client.session.pick" },
+        ]
+        let letter: u8 = 's'
+        let shortcut = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: raw_ctrl() | HOST_SHIFT, a: 0, b: letter.to_i32(), t_ns: 0u64 }
+        let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '='), shortcut, text_host('x')]
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let options = TerminalSessionOptions {
+            view,
+            window: (300.0, 160.0),
+            target,
+            events,
+            bindings,
+            gone_after: "session.attach_all",
+        }
+        let (outcome, seen) = run_terminal_session(options)?
+        assert outcome is .Gone
+        assert seen_resizes(seen).len() == 1u64
+    }
+}
+
+test "an ended terminal with a size held back sends nothing" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let switch_args: Option<std.json.Value> = std.json.decode<Option<std.json.Value>>("{\"session_id\":\"t\"}") catch { std.json.Bad { .. } => return }
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+="], action: "client.font.increase" },
+            brex.keys.Binding { keys: ["ctrl+-"], action: "session.select", args: switch_args },
+        ]
+        let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '='), key_host(raw_ctrl(), '-')]
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let target = std.json.encode(view_of(2u64, "b1", brex.layout.TERMINAL, ["b1"]))
+        let options = TerminalSessionOptions { view, window: (300.0, 160.0), target, events, bindings, end_program: true }
+        let (outcome, seen) = run_terminal_session(options)?
+        assert outcome is .Switch
+        assert seen_resizes(seen).len() == 0u64
     }
 }
 

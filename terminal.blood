@@ -1683,7 +1683,14 @@ priv fn header_value(head: str, name: str) -> str {
 }
 
 /// Accepts one data connection and feeds it the welcome and first resize Rex sends.
-priv fn serve_stream(listener: std.os.Fd) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+priv fn serve_stream(listener: std.os.Fd)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    serve_stream_ending(listener, listener, false)?
+}
+
+/// Accepts one data connection and sends the program's exit once `end_signal` is readable.
+priv fn serve_stream_ending(listener: std.os.Fd, end_signal: std.os.Fd, ends: bool)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let conn = std.sys.Unix.accept(listener)?
     defer std.sys.Net.close_quiet(move conn)
 
@@ -1702,6 +1709,19 @@ priv fn serve_stream(listener: std.os.Fd) needs { std.sys.Unix, std.sys.Net } fa
     std.sys.Net.send(conn, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, welcome, .None))?
     let resize = "\u{1b}_rex1;0;{\"type\":\"resize\",\"cols\":80,\"rows\":24}\u{1b}\\"
     std.sys.Net.send(conn, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, resize, .None))?
+    if ends {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let read = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, end_signal.borrow(), std.sys.Token { raw: 0 }, read)?
+        loop {
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+            if (events.any { e => e.token.raw == 0 }) { break }
+        }
+        let exited = "\u{1b}_rex1;0;{\"type\":\"child_exited\",\"exit_code\":0}\u{1b}\\"
+        std.sys.Net.send(conn, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, exited, .None))?
+    }
 
     let sink = std.bytes.Bytes.new()
     loop {
