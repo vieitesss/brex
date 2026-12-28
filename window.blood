@@ -309,6 +309,21 @@ priv fn load_splits(mut splits: brex.splits.Splits, session: str, mut rex: brex.
     needs { std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     let refused = brex.splits.Splits.load_and_type(mut splits, mut rex, input.reported(), now)?
+    resolve_splits(move refused, session, mut rex)?
+}
+
+/// Sends queued keys in every shown terminal without loading or fitting, rereading once for a vanished block.
+priv fn type_splits(mut splits: brex.splits.Splits, session: str, mut rex: brex.rex.Control) -> SplitsStep
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let refused = brex.splits.Splits.type_queued(mut splits, mut rex)?
+    resolve_splits(move refused, session, mut rex)?
+}
+
+/// Turns load or typing refusals into a reread step.
+priv fn resolve_splits(move refused: Vec<brex.splits.LoadRefusal>, session: str, mut rex: brex.rex.Control) -> SplitsStep
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
     if refused.is_empty() { return .Done }
 
     let blocks: Vec<str> = []
@@ -527,6 +542,17 @@ priv fn close_picker(mut live: Live, mut shortcuts: brex.actions.Shortcuts, mut 
     give_scene_to_splits(mut live, mut scene, size)
 }
 
+/// Tells the blocks whether the app window has keyboard focus.
+priv fn apply_focus_event(mut live: Live, mut win: ui.Window, event: ui.engine.HostEvent, now: u64)
+    needs { ui.WindowHost } {
+    if event.kind == ui.engine.EV_BLUR {
+        brex.splits.Splits.set_focus(mut live.splits, mut win, false, now)
+    }
+    if event.kind == ui.engine.EV_FOCUS {
+        brex.splits.Splits.set_focus(mut live.splits, mut win, true, now)
+    }
+}
+
 priv fn overlay_event(mut live: Live, mut win: ui.Window, mut input: Input, mut shortcuts: brex.actions.Shortcuts,
     mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control, mut picker: brex.session_picker.OpenPicker,
     event: brex.input.Event, now: u64) -> brex.session_picker.Outcome
@@ -536,6 +562,7 @@ priv fn overlay_event(mut live: Live, mut win: ui.Window, mut input: Input, mut 
         place_splits_behind_picker(mut live, mut win, input.size(), now)
         return brex.session_picker.Outcome.None
     }
+    apply_focus_event(mut live, mut win, event.raw, now)
     if plain_picker_escape(event.raw) { return brex.session_picker.Outcome.Close }
     match shortcuts.feed_picker(brex.keys.event_to_bindings(event.raw)) {
         .Wait | .Swallow => brex.session_picker.Outcome.None,
@@ -941,10 +968,14 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
         .Continue => {}
         outcome => return outcome,
     }
-    if live.overlay is .Some(_) { return .Continue }
-
-    // 6. Make every terminal fit its rectangle, before the keys reach it.
-    match load_splits(mut live.splits, live.state.session, mut rex, input, std.sys.Clock.now())? {
+    // 6. With the picker open send only queued keys; otherwise make every terminal fit its
+    // rectangle. Either way, do it before the keys reach the terminal.
+    let step = if live.overlay is .Some(_) {
+        type_splits(mut live.splits, live.state.session, mut rex)?
+    } else {
+        load_splits(mut live.splits, live.state.session, mut rex, input, std.sys.Clock.now())?
+    }
+    match step {
         .Done => {}
         .Close => return .Gone,
         .Refresh(seen, blocks) => return refresh_splits(mut live, mut win, mut rex, mut input, move seen, move blocks, open)?,
@@ -1098,12 +1129,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
             continue
         }
 
-        if event.raw.kind == ui.engine.EV_BLUR {
-            brex.splits.Splits.set_focus(mut live.splits, mut win, false, now)
-        }
-        if event.raw.kind == ui.engine.EV_FOCUS {
-            brex.splits.Splits.set_focus(mut live.splits, mut win, true, now)
-        }
+        apply_focus_event(mut live, mut win, event.raw, now)
 
         if event.decoded is .Position { x, y } {
             i.pointer = (x, y)
@@ -5847,6 +5873,121 @@ test "closing the overlay drops a half-typed picker shortcut" {
     }
 }
 
+test "a blur reaches the blocks while the picker is open" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let blur = ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        input.script([blur])
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+        live.overlay = .Some(brex.session_picker.OpenPicker.new())
+        let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_feed(mut t, "\u{1b}[?1004h"))
+
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, gone_open)?
+        assert driven is .Continue
+        assert live.overlay is .Some(_)
+        assert test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_unsent_text(t)) == .Some("\u{1b}[O")
+    }
+}
+
+test "a focus reaches the blocks while the picker is open" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let focus = ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        input.script([focus])
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+        live.overlay = .Some(brex.session_picker.OpenPicker.new())
+        let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_feed(mut t, "\u{1b}[?1004h"))
+        brex.splits.Splits.set_focus(mut live.splits, mut win, false, 0u64)
+        let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.take_unsent(mut t))
+
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, gone_open)?
+        assert driven is .Continue
+        assert live.overlay is .Some(_)
+        assert test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_unsent_text(t)) == .Some("\u{1b}[I")
+    }
+}
+
+test "a blur drops a half-typed picker shortcut while the picker is open" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+space", "x"], action: "client.session.pick" },
+        ]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let prefix = ui.engine.HostEvent {
+            kind: ui.engine.EV_KEY,
+            mods: raw_ctrl(),
+            a: ui.engine.HOST_KEY_SPACE,
+            b: 0,
+            t_ns: 0u64,
+        }
+        let blur = ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let input = brex.window.Input.new((300.0, 160.0))
+        input.script([prefix, blur, text_host('x')])
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+        live.overlay = .Some(brex.session_picker.OpenPicker.new())
+
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, gone_open)?
+        assert driven is .Continue
+        match live.overlay {
+            .Some(screen) => assert brex.session_picker.OpenPicker.state(screen).text == "x",
+            .None => assert false,
+        }
+    }
+}
+
 test "choosing another session in the overlay attaches it before detaching the old one" {
     provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding { keys: ["ctrl+shift+s"], action: "client.session.pick" }]
@@ -6981,5 +7122,58 @@ test "waiting does not block while keys are unsent and the picker is open" {
         let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_type(mut t, "x"))
         assert brex.splits.Splits.has_unsent_keys(live.splits)
         assert brex.window.wait_ms(live, true, false, 0) == 0u64
+    }
+}
+
+test "a blur with the picker open reaches Rex and lets the loop wait again" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let win = ui.Window.open(300.0, 160.0, "pass picker blur", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        assert win.post_event(ui.engine.EV_BLUR, 0u32, 0, 0)
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (t, peer) = pass_terminal("b1", (24, 80))?
+        defer std.sys.Net.close_quiet(move peer)
+        test_clear_redraw(mut t)
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        live.overlay = .Some(brex.session_picker.OpenPicker.new())
+        let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_feed(mut t, "\u{1b}[?1004h"))
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let drawn_at = std.sys.Clock.now()
+
+        let outcome = scope {
+            let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                serve_replies_within(server, [[ok(1, "{\"bytes_written\":1}")]], TEST_SERVER_WAIT_NS)?
+            }
+            let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.session_pass(mut live, mut win, mut c, mut poll, mut shortcuts,
+                mut scene, mut input, mut drawn_at, [], test_open)
+            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+                .Ok(seen) => seen,
+                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+            }
+            assert seen.len() == 1u64
+            assert seen[0] == "com.superlogical.terminal.write {\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"\\u001b[O\"}}"
+            result?
+        }
+        assert outcome is .Continue
+        assert live.overlay is .Some(_)
+        assert !brex.splits.Splits.has_unsent_keys(live.splits)
+        assert brex.window.wait_ms(live, true, false, 0) == brex.window.MAX_WAIT_MS
     }
 }
