@@ -10,12 +10,17 @@ priv enum Content {
     Terminal(Option<brex.terminal.Terminal>),
 }
 
+/// What a slot keeps when the active tab shows its block again.
+priv struct Carryover {
+    content: Content,
+    told_focus: bool,
+    drained: bool,
+    needs_open: bool,
+}
+
 /// One block the active tab shows and the terminal attached to it, if any.
 priv struct Slot {
-    priv block_id: str,
-    priv label: str,
-    priv focused: bool,
-    priv rect: brex.terminal.Rect,
+    priv shown: brex.layout.ShownBlock,
     priv content: Content = .Label,
     priv told_focus: bool = true,
     priv drained: bool = true,
@@ -81,41 +86,39 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
 
     for block in shown.blocks {
         let old_ix: Option<u64> = if block.terminal { slot_index(old_slots, block.block_id) } else { .None }
-        let carried: (Content, bool, bool, bool) = if old_ix is .Some(ix) {
+        let carried: Carryover = if old_ix is .Some(ix) {
             let placeholder: Content = if content_is_terminal(old_slots[ix].content) { .Terminal(.None) } else { .Label }
             let kept = std.mem.replace(mut old_slots[ix].content, move placeholder)
-            let told = old_slots[ix].told_focus
+            let told_focus = old_slots[ix].told_focus
             let drained = old_slots[ix].drained
             match move kept {
                 .Terminal(.Some(t)) => {
-                    if !same_rect(block.rect, old_slots[ix].rect) {
+                    if !same_rect(block.rect, old_slots[ix].shown.rect) {
                         brex.terminal.Terminal.place(mut t, block.rect)
-                        if old_slots[ix].rect.width != block.rect.width {
+                        if old_slots[ix].shown.rect.width != block.rect.width {
                             brex.terminal.Terminal.redraw(mut t)
                         }
                     }
-                    (.Terminal(.Some(move t)), told, drained, false)
+                    Carryover { content: .Terminal(.Some(move t)), told_focus, drained, needs_open: false }
                 }
-                .Terminal(.None) => (.Terminal(.None), true, true, true)
-                .Label => (.Terminal(.None), true, true, true)
+                .Terminal(.None) => Carryover { content: .Terminal(.None), told_focus: true, drained: true, needs_open: true }
+                .Label => Carryover { content: .Terminal(.None), told_focus: true, drained: true, needs_open: true }
             }
         } else if block.terminal {
-            (.Terminal(.None), true, true, true)
+            Carryover { content: .Terminal(.None), told_focus: true, drained: true, needs_open: true }
         } else {
-            (.Label, true, true, false)
+            Carryover { content: .Label, told_focus: true, drained: true, needs_open: false }
         }
-        let (content, told, drained, needs_open) = carried
+        if carried.needs_open { open.push(block.block_id.clone()) }
 
-        let slot = Slot {
+        let shown = brex.layout.ShownBlock {
             block_id: block.block_id.clone(),
             label: block.label.clone(),
+            terminal: block.terminal,
             focused: block.focused,
             rect: block.rect,
-            content,
-            told_focus: told,
-            drained,
         }
-        if needs_open { open.push(slot.block_id.clone()) }
+        let slot = Slot { shown, content: carried.content, told_focus: carried.told_focus, drained: carried.drained }
         next.push_linear(move slot)
     }
 
@@ -142,15 +145,14 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
                 brex.terminal.Terminal.close(move t)
                 return
             }
-            let Slot { block_id, label, focused, rect, content, told_focus, drained } = move slot
+            let Slot { shown, content, told_focus, drained } = move slot
             match move content {
                 .Terminal(.None) => {
-                    let wanted = s.app_focused && focused
+                    let wanted = s.app_focused && shown.focused
                     if !wanted { brex.terminal.Terminal.set_focus(mut t, mut win, false, now) }
-                    brex.terminal.Terminal.place(mut t, rect)
+                    brex.terminal.Terminal.place(mut t, shown.rect)
                     let slot = Slot {
-                        block_id, label, focused, rect,
-                        content: .Terminal(.Some(move t)), told_focus: wanted, drained,
+                        shown, content: .Terminal(.Some(move t)), told_focus: wanted, drained,
                     }
                     restore_slot(mut s, ix, last, move slot)
                     mark_streams_changed(mut s)
@@ -159,13 +161,12 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
                 }
                 .Terminal(.Some(existing)) => {
                     let slot = Slot {
-                        block_id, label, focused, rect,
-                        content: .Terminal(.Some(move existing)), told_focus, drained,
+                        shown, content: .Terminal(.Some(move existing)), told_focus, drained,
                     }
                     restore_slot(mut s, ix, last, move slot)
                 }
                 .Label => {
-                    let slot = Slot { block_id, label, focused, rect, content: .Label, told_focus, drained }
+                    let slot = Slot { shown, content: .Label, told_focus, drained }
                     restore_slot(mut s, ix, last, move slot)
                 }
             }
@@ -185,7 +186,7 @@ pub fn Splits.set_focus(mut s: Splits, mut win: ui.Window, focused: bool, now: u
 /// Returns the block under a point in app window points.
 priv fn Splits.block_at(s: Splits, x: f32, y: f32) -> Option<str> {
     match block_index(s.slots, x, y) {
-        .Some(ix) => .Some(s.slots[ix].block_id.clone()),
+        .Some(ix) => .Some(s.slots[ix].shown.block_id.clone()),
         .None => .None,
     }
 }
@@ -194,10 +195,10 @@ priv fn Splits.block_at(s: Splits, x: f32, y: f32) -> Option<str> {
 pub fn Splits.unfocused_block_at(s: Splits, x: f32, y: f32) -> Option<str> {
     match block_index(s.slots, x, y) {
         .Some(ix) => {
-            if s.slots[ix].focused {
+            if s.slots[ix].shown.focused {
                 .None
             } else {
-                .Some(s.slots[ix].block_id.clone())
+                .Some(s.slots[ix].shown.block_id.clone())
             }
         }
         .None => .None,
@@ -213,7 +214,7 @@ pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.Hos
     }
 
     for i in 0u64..s.slots.len_linear() {
-        if s.slots[i].focused {
+        if s.slots[i].shown.focused {
             let _ = with_slot(mut s, i, |mut t: brex.terminal.Terminal| {
                 if !brex.terminal.Terminal.ended(t) {
                     brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now)
@@ -271,27 +272,23 @@ priv fn restore_slot(mut s: Splits, ix: u64, last: u64, move slot: Slot) {
 /// Runs `visit` on the terminal attached to one slot, if it has one.
 priv fn with_slot<R>(mut s: Splits, ix: u64, visit: (mut brex.terminal.Terminal) -> R) -> Option<R> {
     let .Some((slot, last)) = detach_slot(mut s, ix) else { return .None }
-    let Slot { block_id, label, focused, rect, content, told_focus, drained } = move slot
+    let Slot { shown, content, told_focus, drained } = move slot
     let out = match move content {
         .Terminal(.Some(t)) => {
             let out = visit(mut t)
             let slot = Slot {
-                block_id, label, focused, rect,
-                content: .Terminal(.Some(move t)), told_focus, drained,
+                shown, content: .Terminal(.Some(move t)), told_focus, drained,
             }
             restore_slot(mut s, ix, last, move slot)
             .Some(out)
         }
         .Terminal(.None) => {
-            let slot = Slot {
-                block_id, label, focused, rect,
-                content: .Terminal(.None), told_focus, drained,
-            }
+            let slot = Slot { shown, content: .Terminal(.None), told_focus, drained }
             restore_slot(mut s, ix, last, move slot)
             .None
         }
         .Label => {
-            let slot = Slot { block_id, label, focused, rect, content: .Label, told_focus, drained }
+            let slot = Slot { shown, content: .Label, told_focus, drained }
             restore_slot(mut s, ix, last, move slot)
             .None
         }
@@ -336,7 +333,7 @@ pub fn Splits.draw<Msg>(s: Splits, mut v: ui.View<Msg>) {
     v.stack("brex_splits", ui.Box { style: area_style, ..ui.Box.fill() }, { mut v =>
         draw_lines(s, faint, mut v)
         for i in 0u64..s.slots.len_linear() {
-            let mark: Option<ui.Color> = if s.slots[i].focused { frame } else { .None }
+            let mark: Option<ui.Color> = if s.slots[i].shown.focused { frame } else { .None }
             draw_slot(s.slots[i], i, block_style, label_style, mark, mut v)
         }
     })
@@ -345,7 +342,7 @@ pub fn Splits.draw<Msg>(s: Splits, mut v: ui.View<Msg>) {
 /// The foreground and background colors the focused terminal draws with.
 pub fn Splits.colors(s: Splits) -> (ui.Color, ui.Color) {
     for i in 0u64..s.slots.len_linear() {
-        if s.slots[i].focused {
+        if s.slots[i].shown.focused {
             match s.slots[i].content {
                 .Terminal(.Some(t)) => return brex.terminal.Terminal.colors(t),
                 _ => {}
@@ -371,17 +368,17 @@ priv fn draw_lines<Msg>(s: Splits, faint: ui.Color, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_slot<Msg>(slot: Slot, i: u64, block_style: ui.StyleId, label_style: ui.StyleId, frame: Option<ui.Color>, mut v: ui.View<Msg>) {
-    let left = slot.rect.x
-    let top = slot.rect.y - brex.tabbar.HEIGHT
+    let left = slot.shown.rect.x
+    let top = slot.shown.rect.y - brex.tabbar.HEIGHT
 
     v.col_at("brex_block_slot", i, ui.Box.fill(), { mut v =>
         v.spacer("brex_block_top", ui.Sizing.Fixed { pt: 0.0 }, ui.Sizing.Fixed { pt: top })
-        v.row("brex_block_line", ui.Box { h: ui.Sizing.Fixed { pt: slot.rect.height } }, { mut v =>
-            v.spacer("brex_block_left", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: slot.rect.height })
+        v.row("brex_block_line", ui.Box { h: ui.Sizing.Fixed { pt: slot.shown.rect.height } }, { mut v =>
+            v.spacer("brex_block_left", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: slot.shown.rect.height })
             v.col_at("brex_block", i, ui.Box {
                 style: block_style,
-                w: ui.Sizing.Fixed { pt: slot.rect.width },
-                h: ui.Sizing.Fixed { pt: slot.rect.height },
+                w: ui.Sizing.Fixed { pt: slot.shown.rect.width },
+                h: ui.Sizing.Fixed { pt: slot.shown.rect.height },
                 align: ui.Align.Center,
                 justify: ui.Justify.Center,
             }, { mut v =>
@@ -390,9 +387,9 @@ priv fn draw_slot<Msg>(slot: Slot, i: u64, block_style: ui.StyleId, label_style:
                     .Terminal(.None) => {},
                     .Label => {
                         if frame is .Some(color) {
-                            brex.terminal.draw_focus_frame(slot.rect.width, slot.rect.height, color, mut v)
+                            brex.terminal.draw_focus_frame(slot.shown.rect.width, slot.shown.rect.height, color, mut v)
                         }
-                        v.text("brex_block_label", slot.label, label_style)
+                        v.text("brex_block_label", slot.shown.label, label_style)
                     }
                 }
             })
@@ -424,7 +421,7 @@ pub fn Splits.read_output(mut s: Splits, mut rex: brex.rex.Control, mut win: ui.
         } else if content_is_live(s.slots[ix].content) {
             let elapsed = std.sys.Clock.now() - started
             let remaining = if elapsed >= limit_ns { 0u64 } else { limit_ns - elapsed }
-            let block = s.slots[ix].block_id.clone()
+            let block = s.slots[ix].shown.block_id.clone()
             let result = with_slot(mut s, ix, |mut t: brex.terminal.Terminal| {
                 try brex.terminal.Terminal.read_output(mut t, mut rex, mut win, remaining)
             })
@@ -469,7 +466,7 @@ pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, reported: 
                 .Some(result) => match result? {
                     .Done => {}
                     .Refused { code, message } => {
-                        let block = s.slots[i].block_id.clone()
+                        let block = s.slots[i].shown.block_id.clone()
                         refusals.push(LoadRefusal { block, code, message })
                     }
                 },
@@ -483,7 +480,7 @@ pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, reported: 
 /// The program title of the focused block when it is a live terminal.
 pub fn Splits.program_title(s: Splits) -> Option<str> {
     for i in 0u64..s.slots.len_linear() {
-        if s.slots[i].focused {
+        if s.slots[i].shown.focused {
             match s.slots[i].content {
                 .Terminal(.Some(t)) => return brex.terminal.Terminal.program_title(t),
                 _ => return .None,
@@ -552,10 +549,7 @@ pub fn Splits.descriptors(s: Splits, rex: brex.rex.Control) -> Vec<i32> {
 }
 
 priv fn push_fd(mut fds: Vec<i32>, fd: i32) {
-    for i in 0u64..fds.len() {
-        if fds[i] == fd { return }
-    }
-    fds.push(fd)
+    if !fds.contains(fd) { fds.push(fd) }
 }
 
 priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
@@ -564,7 +558,7 @@ priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEv
     if event.kind == ui.engine.EV_DOWN {
         match pointer_block_index(s, px, py) {
             .Some(ix) => {
-                let block = s.slots[ix].block_id.clone()
+                let block = s.slots[ix].shown.block_id.clone()
                 brex.splits.Splits.capture_pointer(mut s, block)
                 clear_other_hover(mut s, ix, px, py)
                 send_pointer(mut s, ix, mut win, event, pointer, now)
@@ -633,7 +627,7 @@ priv fn clear_other_hover(mut s: Splits, keep: u64, px: f32, py: f32) {
 
 priv fn block_index(slots: Vec<Slot>, x: f32, y: f32) -> Option<u64> {
     for i in 0u64..slots.len_linear() {
-        if inside(slots[i].rect, x, y) { return .Some(i) }
+        if inside(slots[i].shown.rect, x, y) { return .Some(i) }
     }
     .None
 }
@@ -649,12 +643,12 @@ priv fn is_pointer_event(kind: u32) -> bool {
 priv fn sync_focus(mut s: Splits, mut win: ui.Window, now: u64)
     needs { ui.WindowHost } {
     for i in 0u64..s.slots.len_linear() {
-        if !(s.app_focused && s.slots[i].focused) {
+        if !(s.app_focused && s.slots[i].shown.focused) {
             set_slot_focus(mut s, i, mut win, false, now)
         }
     }
     for i in 0u64..s.slots.len_linear() {
-        if s.app_focused && s.slots[i].focused {
+        if s.app_focused && s.slots[i].shown.focused {
             set_slot_focus(mut s, i, mut win, true, now)
         }
     }
@@ -735,14 +729,14 @@ priv fn close_slots(move slots: Vec<Slot>) needs { std.sys.Net, std.sys.Random }
 
 priv fn slot_index(slots: Vec<Slot>, block_id: str) -> Option<u64> {
     for i in 0u64..slots.len_linear() {
-        if slots[i].block_id == block_id { return .Some(i) }
+        if slots[i].shown.block_id == block_id { return .Some(i) }
     }
     .None
 }
 
 priv fn focused_index(slots: Vec<Slot>) -> Option<u64> {
     for i in 0u64..slots.len_linear() {
-        if slots[i].focused { return .Some(i) }
+        if slots[i].shown.focused { return .Some(i) }
     }
     .None
 }
@@ -755,11 +749,8 @@ priv fn layout_differs(old: Vec<Slot>, next: Vec<Slot>, old_lines: Vec<brex.term
     if old.len_linear() != next.len_linear() { return true }
     if old_lines.len() != new_lines.len() { return true }
     for i in 0u64..old.len_linear() {
-        if old[i].block_id != next[i].block_id { return true }
-        if old[i].label != next[i].label { return true }
+        if old[i].shown != next[i].shown { return true }
         if content_is_terminal(old[i].content) != content_is_terminal(next[i].content) { return true }
-        if old[i].focused != next[i].focused { return true }
-        if !same_rect(old[i].rect, next[i].rect) { return true }
     }
     for i in 0u64..old_lines.len() {
         if !same_rect(old_lines[i], new_lines[i]) { return true }
@@ -789,7 +780,7 @@ priv fn test_splits_shown(move blocks: Vec<brex.layout.ShownBlock>) -> brex.layo
 
 priv fn test_splits_slot_rect(s: brex.splits.Splits, block: str) -> Option<brex.terminal.Rect> {
     for slot in s.slots {
-        if slot.block_id == block {
+        if slot.shown.block_id == block {
             match slot.content {
                 .Terminal(.Some(t)) => return .Some(test_placed(t)),
                 _ => return .None,
@@ -848,7 +839,7 @@ priv fn test_splits_cell_point(s: brex.splits.Splits, block: str, col: u64, row:
         .Some(ix) => match s.slots[ix].content {
             .Terminal(.Some(t)) => {
                 let m = test_metrics(t)
-                let r = s.slots[ix].rect
+                let r = s.slots[ix].shown.rect
                 (r.x + m.pad_x + m.cell_w * col.to_f32() + 1.0,
                  r.y + m.pad_y + m.cell_h * row.to_f32() + 1.0)
             }
@@ -891,7 +882,7 @@ priv fn test_splits_bar_grab(s: brex.splits.Splits, block: str) -> (f32, f32) {
         .Some(ix) => match s.slots[ix].content {
             .Terminal(.Some(t)) => {
                 let g = test_bar_metrics(t)
-                let r = s.slots[ix].rect
+                let r = s.slots[ix].shown.rect
                 (r.x + g.zone_left() + 1.0, r.y + g.thumb_top() + 2.0)
             }
             _ => (0.0, 0.0),
@@ -968,13 +959,6 @@ priv fn test_splits_stream_fd(s: brex.splits.Splits, block: str, rex: brex.rex.C
     }
 }
 
-priv fn test_splits_has_fd(fds: Vec<i32>, fd: i32) -> bool {
-    for i in 0u64..fds.len() {
-        if fds[i] == fd { return true }
-    }
-    false
-}
-
 priv fn test_splits_send(peer: std.os.Fd, payload: str) needs { std.sys.Net } fails { Error } {
     std.sys.Net.send(peer, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, payload, .None)) catch { e => fail .Io(e) }
 }
@@ -1026,7 +1010,7 @@ priv fn test_splits_grid(s: brex.splits.Splits, block: str) -> (u64, u64) {
     match brex.splits.slot_index(s.slots, block) {
         .Some(ix) => match s.slots[ix].content {
             .Terminal(.Some(t)) => {
-                let grid = test_metrics(t).grid_for(s.slots[ix].rect.width, s.slots[ix].rect.height)
+                let grid = test_metrics(t).grid_for(s.slots[ix].shown.rect.width, s.slots[ix].shown.rect.height)
                 (grid.cols, grid.rows)
             }
             _ => (0u64, 0u64),
@@ -1637,9 +1621,9 @@ test "loop combines redraw, wait, unsent keys, and descriptors across terminals"
         defer rex.close()
         let fds = s.descriptors(rex)
         assert fds.len() == 3u64
-        assert test_splits_has_fd(fds, brex.rex.Control.descriptor(rex))
-        assert test_splits_has_fd(fds, test_splits_stream_fd(s, "a", rex))
-        assert test_splits_has_fd(fds, test_splits_stream_fd(s, "b", rex))
+        assert fds.contains(brex.rex.Control.descriptor(rex))
+        assert fds.contains(test_splits_stream_fd(s, "a", rex))
+        assert fds.contains(test_splits_stream_fd(s, "b", rex))
     }
 }
 
@@ -1825,9 +1809,9 @@ test "an ended terminal has no unsent keys, descriptors, or wait" {
         assert s.loop_wait(idle, 0u64) > 0u64
         let fds = s.descriptors(rex)
         assert fds.len() == 2u64
-        assert test_splits_has_fd(fds, brex.rex.Control.descriptor(rex))
-        assert test_splits_has_fd(fds, test_splits_stream_fd(s, "b", rex))
-        assert !test_splits_has_fd(fds, test_splits_stream_fd(s, "a", rex))
+        assert fds.contains(brex.rex.Control.descriptor(rex))
+        assert fds.contains(test_splits_stream_fd(s, "b", rex))
+        assert !fds.contains(test_splits_stream_fd(s, "a", rex))
     }
 }
 

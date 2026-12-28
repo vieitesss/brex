@@ -115,29 +115,26 @@ priv enum SessionOutcome {
     Closed,
 }
 
-/// Updates the session name and OS title, returning whether the tab bar changed.
-priv fn update_title_state(mut state: SessionState, mut win: ui.Window, program_title: Option<str>) -> bool
+/// Updates the session name and OS title.
+priv fn update_title(mut state: SessionState, mut win: ui.Window, mut splits: brex.splits.Splits)
     needs { ui.WindowHost } {
+    let program_title = brex.splits.Splits.program_title(splits)
     let name = session_name(state.label, state.view)
     let name_text_w = win.measure_text(name, brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
     let bar_changed = brex.tabbar.State.set_name(mut state.tabs_bar, name, name_text_w)
 
     let text = match title_text(state.label, state.view, program_title) {
         .Some(text) => text,
-        .None => return bar_changed,
+        .None => {
+            if bar_changed { brex.splits.Splits.request_redraw(mut splits) }
+            return
+        }
     }
     if text != state.shown {
         state.shown = text.clone()
         let _ = win.set_title(text)
     }
-    bar_changed
-}
-
-priv fn update_title_splits(mut state: SessionState, mut win: ui.Window, mut splits: brex.splits.Splits)
-    needs { ui.WindowHost } {
-    if update_title_state(mut state, mut win, brex.splits.Splits.program_title(splits)) {
-        brex.splits.Splits.request_redraw(mut splits)
-    }
+    if bar_changed { brex.splits.Splits.request_redraw(mut splits) }
 }
 
 priv enum Attempt {
@@ -234,13 +231,6 @@ priv fn sync_events(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
     read_view(mut rex, session)?
 }
 
-priv fn listed(blocks: Vec<str>, block: str) -> bool {
-    for item in blocks {
-        if item == block { return true }
-    }
-    false
-}
-
 priv fn forget_refused(mut live: Live, revision: u64) {
     live.refused = []
     live.followed = .Some(revision)
@@ -277,7 +267,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
         let only_one = shown_count == 1u64
         again = false
         for block in missing {
-            if listed(live.refused, block) { continue }
+            if live.refused.contains(block) { continue }
             match move open(live.state.path, live.state.session, block.clone(), mut rex, mut win) {
                 .Opened(t) => live.splits.add(mut win, move t, now),
                 .Retry(seen) => {
@@ -297,7 +287,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
         }
     }
 
-    update_title_splits(mut live.state, mut win, mut live.splits)
+    update_title(mut live.state, mut win, mut live.splits)
     if brex.tabbar.State.update(mut live.state.tabs_bar, live.state.view) {
         brex.splits.Splits.request_redraw(mut live.splits)
     }
@@ -361,7 +351,7 @@ priv fn read_output(mut win: ui.Window, mut rex: brex.rex.Control, mut splits: b
     fails { brex.rex.Error } {
     let output = brex.splits.Splits.read_output(mut splits, mut rex, mut win, FRAME_NS)?
     if output.drained { watches.rearm() }
-    update_title_splits(mut state, mut win, mut splits)
+    update_title(mut state, mut win, mut splits)
     output
 }
 
@@ -377,7 +367,7 @@ priv fn open_first_tab(mut rex: brex.rex.Control, session: str, view: brex.rex.S
 
 priv enum FirstStart {
     Opened(brex.terminal.Terminal),
-    OpenSize,
+    OpenWithoutTerminalSize,
     Gone,
 }
 
@@ -390,7 +380,7 @@ priv fn first_start(mut state: SessionState, mut win: ui.Window, mut rex: brex.r
     loop {
         if brex.layout.total_blocks(state.view) == 0u64 { return .Gone }
         let shown = brex.layout.shown(state.view, pane_rect((OPEN_W, OPEN_H)))
-        if shown.blocks.len() != 1u64 || !shown.blocks[0].terminal { return .OpenSize }
+        if shown.blocks.len() != 1u64 || !shown.blocks[0].terminal { return .OpenWithoutTerminalSize }
         let block = shown.blocks[0].block_id.clone()
         match move open(state.path, state.session, block, mut rex, mut win) {
             .Opened(t) => return .Opened(move t),
@@ -759,7 +749,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     }
     let first: FirstStart = if window_seen {
         state.view = open_first_tab(mut rex, state.session, state.view)?
-        FirstStart.OpenSize
+        FirstStart.OpenWithoutTerminalSize
     } else {
         first_start(mut state, mut win, mut rex, open_rex)?
     }
@@ -768,7 +758,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
             let (window, scene_size) = session_size(mut win, t, window_seen, mut input)
             (window, scene_size, Option.Some(move t))
         }
-        .OpenSize => {
+        .OpenWithoutTerminalSize => {
             let no_terminal: Option<brex.terminal.Terminal> = .None
             if window_seen {
                 let size = input.size()
@@ -892,7 +882,7 @@ priv fn wait_for_input(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Con
     open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
-    let wait = brex.window.wait_ms(live, drained, changed, now)
+    let wait = wait_ms(live, drained, changed, now)
     input.poll(win, wait)
     brex.splits.Splits.begin_events(mut live.splits)
     drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, std.sys.Clock.now(), open)?
@@ -1324,11 +1314,13 @@ priv fn send_keys_first(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Co
         .Done => {}
         .Close => return .Gone,
         .Refresh(seen, blocks) => {
-            let _ = blocks
             live.state.view = seen
             match follow_view(mut live, mut win, mut rex, mut input, open)? {
                 .Continue => {}
                 outcome => return outcome,
+            }
+            for block in blocks {
+                brex.splits.Splits.cancel_bar(mut live.splits, block)
             }
         }
     }
@@ -1735,7 +1727,7 @@ test "an empty session opens one tab and then its terminal" {
                 assert terminal.block() == "b1"
                 terminal.close()
             }
-            .OpenSize | .Gone => assert false,
+            .OpenWithoutTerminalSize | .Gone => assert false,
         }
         assert state.view.revision == 2u64
         expect_sent(server, "session.new_window", "{\"session_id\":\"s\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}")
@@ -1768,7 +1760,7 @@ test "a session with a tab opens no new tab" {
                 assert terminal.block() == "b1"
                 terminal.close()
             }
-            .OpenSize | .Gone => assert false,
+            .OpenWithoutTerminalSize | .Gone => assert false,
         }
         assert state.view.revision == 1u64
         assert c.next_id == 1u64
@@ -1793,7 +1785,7 @@ test "a refused first tab fails without looping" {
         let code = try {
             match brex.window.first_start(mut state, mut win, mut c, test_open)? {
                 .Opened(terminal) => { terminal.close(); "returned" }
-                .OpenSize | .Gone => "gone",
+                .OpenWithoutTerminalSize | .Gone => "gone",
             }
         } catch {
             brex.rex.Error.Refused { code, .. } => code,
@@ -1821,7 +1813,7 @@ test "a non-terminal tab opens at the opening size and titles itself with its ta
         defer win.close()
 
         match brex.window.first_start(mut state, mut win, mut c, test_open)? {
-            .OpenSize => {}
+            .OpenWithoutTerminalSize => {}
             .Opened(terminal) => { terminal.close(); assert false },
             .Gone => assert false,
         }
@@ -2231,7 +2223,7 @@ test "the session name follows the title, the program, and a switched session" {
         }
         let live = live_of(mut win, move state, move t, move brex.window.Watches { wakes: [] }, (300.0, 160.0))
         defer live.splits.close()
-        brex.window.update_title_splits(mut live.state, mut win, mut live.splits)
+        brex.window.update_title(mut live.state, mut win, mut live.splits)
         let dev_w = win.measure_text("dev", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
         assert brex.tabbar.State.name_width(live.state.tabs_bar) == dev_w
         assert brex.tabbar.State.name(live.state.tabs_bar) == "dev"
@@ -2240,7 +2232,7 @@ test "the session name follows the title, the program, and a switched session" {
 
         test_clear_splits_redraw(mut live, mut win, "b1")
         let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_set_program_title(mut t, "vim"))
-        brex.window.update_title_splits(mut live.state, mut win, mut live.splits)
+        brex.window.update_title(mut live.state, mut win, mut live.splits)
         assert live.state.shown == "vim — dev · tab 1/1 · block 1/1"
         assert brex.tabbar.State.name_width(live.state.tabs_bar) == dev_w
         assert brex.tabbar.State.name(live.state.tabs_bar) == "dev"
@@ -2271,7 +2263,7 @@ test "the session name follows the title, the program, and a switched session" {
             view: switched,
             shown: "",
         }
-        brex.window.update_title_splits(mut next, mut win, mut live.splits)
+        brex.window.update_title(mut next, mut win, mut live.splits)
         let notes_w = win.measure_text("notes", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
         assert brex.tabbar.State.name_width(next.tabs_bar) == notes_w
         assert brex.tabbar.State.name(next.tabs_bar) == "notes"
@@ -2293,7 +2285,7 @@ test "the session name follows the title, the program, and a switched session" {
             view: unnamed,
             shown: "",
         }
-        brex.window.update_title_splits(mut fallback, mut win, mut live.splits)
+        brex.window.update_title(mut fallback, mut win, mut live.splits)
         assert brex.tabbar.State.name_width(fallback.tabs_bar) == win.measure_text("scratch", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
         assert brex.tabbar.State.name(fallback.tabs_bar) == "scratch"
         assert brex.splits.Splits.needs_redraw(live.splits)
