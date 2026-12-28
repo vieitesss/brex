@@ -62,12 +62,6 @@ pub struct State {
 
 pub fn State.new() -> State { State {} }
 
-pub fn State.first(s: State) -> u64 { s.first }
-
-pub fn State.name_width(s: State) -> f32 { s.name_text_w }
-
-pub fn State.name(s: State) -> view str { s.name }
-
 /// One bar's layout: which tabs fit, their width, the name cell, and where `+` starts.
 @derive(Copy)
 pub struct Metrics {
@@ -152,9 +146,12 @@ priv fn State.hover(s: State) -> Target {
 
 /// Sets the session name and measured text width, saying whether drawing is needed.
 pub fn State.set_name(mut s: State, name: str, text_w: f32) -> bool {
-    if State.name(s) == name && State.name_width(s) == text_w { return false }
+    if s.name == name && s.name_text_w == text_w { return false }
+
+    let active_shown = active_fully_in_view(s, State.metrics(s))
     s.name = name.clone()
     s.name_text_w = text_w
+    if active_shown { let _ = State.reveal(mut s) }
     true
 }
 
@@ -222,9 +219,17 @@ pub fn State.wheel(mut s: State, wheel: brex.input.Wheel) -> bool {
     }
 }
 
+/// Whether the active tab is fully inside the laid out strip.
+priv fn active_fully_in_view(s: State, m: Metrics) -> bool {
+    match active_index(s.tabs) {
+        .Some(index) => index >= m.first && index < m.first + m.capacity,
+        .None => false,
+    }
+}
+
 /// Keeps the active tab fully in view and clamps the strip.
 priv fn State.reveal(mut s: State) -> bool {
-    let before = State.first(s)
+    let before = s.first
     let m = State.metrics(s)
     let want = match active_index(s.tabs) {
         .Some(index) => reveal_first(m, index),
@@ -508,20 +513,20 @@ test "update reveals on a changed active tab and otherwise clamps with the strip
     let view = view_of(.Some(4u64), labels)
     for name_text_w in [0.0f32, 30.0] {
         let bar = bar_for(view, 300.0, name_text_w)
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
 
         assert State.wheel(mut bar, brex.input.Wheel.Steps(-1i64))
-        assert State.first(bar) == 1u64
+        assert bar.first == 1u64
         assert !State.update(mut bar, view)
-        assert State.first(bar) == 1u64
+        assert bar.first == 1u64
 
         let relabeled = view_of(.Some(4u64), ["a", "b", "c", "d", "e", "f"])
         assert State.update(mut bar, relabeled)
-        assert State.first(bar) == 1u64
+        assert bar.first == 1u64
 
         let moved = view_of(.Some(5u64), labels)
         assert State.update(mut bar, moved)
-        assert State.first(bar) == 3u64
+        assert bar.first == 3u64
     }
 }
 
@@ -530,10 +535,10 @@ test "update clamps a shrinking strip with no active tab to the start" {
     for name_text_w in [0.0f32, 30.0] {
         let bar = bar_for(view_of(.None, labels), 300.0, name_text_w)
         assert State.wheel(mut bar, brex.input.Wheel.Steps(100i64))
-        assert State.first(bar) == 3u64
+        assert bar.first == 3u64
 
         assert State.update(mut bar, view_of(.None, ["0", "1"]))
-        assert State.first(bar) == 0u64
+        assert bar.first == 0u64
     }
 }
 
@@ -541,20 +546,49 @@ test "renaming to a shorter name while tabs grow keeps the strip at the end" {
     let labels = ["0", "1", "2", "3", "4", "5"]
     let bar = bar_for(view_of(.None, labels), 300.0, 64.0)
     assert State.wheel(mut bar, brex.input.Wheel.Steps(100i64))
-    assert State.first(bar) == 4u64
+    assert bar.first == 4u64
 
     assert State.set_name(mut bar, "short", 16.0)
     let grown = view_of(.None, ["0", "1", "2", "3", "4", "5", "6"])
     assert State.update(mut bar, grown)
-    assert State.first(bar) == 4u64
+    assert bar.first == 4u64
+}
+
+test "a longer session name brings an active tab that was in view back into view" {
+    let labels = ["0", "1", "2", "3", "4", "5"]
+    let bar = bar_for(view_of(.Some(5u64), labels), 300.0, 0.0)
+    assert bar.first == 3u64
+
+    assert State.set_name(mut bar, "long", 64.0)
+    assert bar.first == 4u64
+}
+
+test "a longer session name keeps the strip where the user scrolled it away from the active tab" {
+    let labels = ["0", "1", "2", "3", "4", "5"]
+    let bar = bar_for(view_of(.Some(5u64), labels), 300.0, 0.0)
+    assert State.wheel(mut bar, brex.input.Wheel.Steps(-3i64))
+    assert bar.first == 0u64
+
+    assert State.set_name(mut bar, "long", 64.0)
+    assert bar.first == 0u64
+}
+
+test "a longer session name keeps the strip when the active tab is only partly in view" {
+    let labels = ["0", "1", "2", "3", "4", "5"]
+    let bar = bar_for(view_of(.Some(5u64), labels), 300.0, 0.0)
+    assert State.wheel(mut bar, brex.input.Wheel.Steps(-1i64))
+    assert bar.first == 2u64
+
+    assert State.set_name(mut bar, "long", 64.0)
+    assert bar.first == 2u64
 }
 
 test "a rename to another name of the same width reaches the bar" {
     let bar = bar_for(view_of(.None, []), 300.0, 30.0)
-    assert State.name(bar) == "dev"
+    assert bar.name == "dev"
 
     assert State.set_name(mut bar, "cat", 30.0)
-    assert State.name(bar) == "cat"
+    assert bar.name == "cat"
 }
 
 test "switching the active tab keeps the strip scroll and pointer highlight" {
@@ -575,7 +609,7 @@ test "switching the active tab keeps the strip scroll and pointer highlight" {
         assert Target.tab(State.hover(bar)) == .Some(4u64)
 
         assert State.update(mut bar, swapped)
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
         assert Target.tab(State.hover(bar)) == .Some(4u64)
     }
 }
@@ -584,18 +618,18 @@ test "resize reveals the active tab even when the width stays the same" {
     let view = sample_view(.Some(4u64))
     for name_text_w in [0.0f32, 30.0] {
         let bar = bar_for(view, 500.0, name_text_w)
-        assert State.first(bar) == 0u64
+        assert bar.first == 0u64
 
         assert State.resize(mut bar, 300.0)
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
 
         assert State.wheel(mut bar, brex.input.Wheel.Steps(-2i64))
-        assert State.first(bar) == 0u64
+        assert bar.first == 0u64
         assert State.resize(mut bar, 300.0)
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
 
         assert State.resize(mut bar, 600.0)
-        assert State.first(bar) == 0u64
+        assert bar.first == 0u64
     }
 }
 
@@ -603,15 +637,15 @@ test "wheel steps scroll the strip and reset the precise remainder" {
     let view = sample_view(.Some(0u64))
     for name_text_w in [0.0f32, 30.0] {
         let bar = bar_for(view, 300.0, name_text_w)
-        assert State.first(bar) == 0u64
+        assert bar.first == 0u64
 
         assert State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
         assert State.wheel(mut bar, brex.input.Wheel.Steps(100i64))
-        assert State.first(bar) == 3u64
+        assert bar.first == 3u64
         assert !State.wheel(mut bar, brex.input.Wheel.Steps(1i64))
         assert State.wheel(mut bar, brex.input.Wheel.Steps(-10i64))
-        assert State.first(bar) == 0u64
+        assert bar.first == 0u64
         assert !State.wheel(mut bar, brex.input.Wheel.Steps(0i64))
     }
 }
@@ -621,23 +655,23 @@ test "precise wheel scrolling accumulates per tab width and drops the remainder 
     for name_text_w in [0.0f32, 30.0] {
         let bar = bar_for(view, 300.0, name_text_w)
         assert State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
 
         assert !State.wheel(mut bar, brex.input.Wheel.Points(-40.0))
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
         assert State.wheel(mut bar, brex.input.Wheel.Points(-40.0))
-        assert State.first(bar) == 1u64
+        assert bar.first == 1u64
         assert !State.wheel(mut bar, brex.input.Wheel.Points(36.0))
-        assert State.first(bar) == 1u64
+        assert bar.first == 1u64
         assert State.wheel(mut bar, brex.input.Wheel.Points(36.0))
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
 
         assert !State.wheel(mut bar, brex.input.Wheel.Points(-40.0))
-        assert State.first(bar) == 2u64
+        assert bar.first == 2u64
         assert State.wheel(mut bar, brex.input.Wheel.Steps(1i64))
-        assert State.first(bar) == 3u64
+        assert bar.first == 3u64
         assert !State.wheel(mut bar, brex.input.Wheel.Points(-40.0))
-        assert State.first(bar) == 3u64
+        assert bar.first == 3u64
     }
 }
 
