@@ -46,6 +46,9 @@ Your Rex shortcuts work in brex too. It adds these, which your Rex config can ch
 | `ctrl+shift+s` | open, create or switch session |
 | `ctrl+shift+t` | new tab |
 | `ctrl+shift+w` | close the terminal |
+| `ctrl+=` or `ctrl++` | increase the terminal text size |
+| `ctrl+-` | decrease the terminal text size |
+| `ctrl+0` | reset the terminal text size to its default |
 
 brex connects to `$REX_SERVER` when it is set to a Unix socket, and to your own Rex server otherwise.
 

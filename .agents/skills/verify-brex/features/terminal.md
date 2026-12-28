@@ -10,12 +10,15 @@ the scrollbar, selects text with the mouse, and copies and pastes.
 - `term-bar` scrolls by dragging the scrollbar.
 - `term-copy` copies the selected text.
 - `term-paste` pastes the clipboard.
+- `term-font` makes the terminal text bigger, smaller, or default again.
 
 ## How to get to it (user POV)
 
 - Open a session with `brex -s NAME`, or from the picker.
 - Turn the wheel over the text, or drag the bar at the right edge.
 - Drag over text and press ctrl+shift+c; press ctrl+shift+v to paste.
+- Press ctrl+= or ctrl++ to make the terminal text bigger, ctrl+- to make it smaller, and ctrl+0 to
+  reset it.
 
 ## Driving it with drive
 
@@ -29,6 +32,15 @@ Preconditions:
 - **Copy.** Run `$d pointer move 12 648`, `$d pointer down`, `$d pointer move 30 648`, `$d pointer move 50 648`, `$d pointer move 70 648`, `$d pointer up`, `$d shot selected`, `$d key -M ctrl -M shift -k c -m shift -m ctrl`, `$d clip`. It prints `SELECTME`.
 - **Drag the bar.** Run `$d pointer move 992 650`, `$d pointer down`, `$d pointer move 992 500`, `$d pointer move 992 60`, `$d pointer up`, `$d shot bar-top`. The first row is `1`.
 - **Paste.** Run `$d clip-set "echo pasted-text"`, `$d key -M ctrl -M shift -k v -m shift -m ctrl`, `$d key -k Return`, `$d capture alpha`. It ends with `pasted-text` and a prompt.
+- **Font bigger.** Run `$d key -M ctrl -k equal -m ctrl`, then `$d shot font-bigger`. The text is
+  larger and the grid has fewer rows and columns. Run `$d key -M ctrl -M shift -k equal -m shift -m ctrl`
+  for the ctrl++ binding; the text grows once more. Open a new tab with
+  `$d key -M ctrl -M shift -k t -m shift -m ctrl` and `$d shot font-new-tab`: the new terminal uses the
+  bigger size too.
+- **Font smaller.** Run `$d key -M ctrl -k minus -m ctrl`, then `$d shot font-smaller`. The text is
+  smaller and the grid has more rows and columns.
+- **Font reset.** Run `$d key -M ctrl -k 0 -m ctrl`, then `$d shot font-reset`. The text is back to
+  its default size.
 
 ## Gotchas
 
@@ -38,3 +50,5 @@ Preconditions:
 - The copy step needs `SELECTME` at y 648, the row above the prompt when the screen is full. Check
   `$d shot` if the clipboard is wrong.
 - The shell is the account's login shell with an empty config and the prompt `$ `.
+- The font keys change only terminal text; the tab bar, block labels and session picker keep their
+  size. The size is per app window and not saved, so a newly opened brex window starts at 13.
