@@ -23,6 +23,13 @@ priv const ACTIVE_TINT: f32 = 0.16
 priv const HOVER_TINT: f32 = 0.10
 priv const QUIET_MIX: f32 = 0.55
 priv const PLUS_LABEL: str = "+"
+/// Sideways points a press on a tab may wander and still be a click.
+priv const DRAG_SLOP: f32 = 5.0
+/// How near an end of the strip the pointer scrolls it while a tab is dragged.
+priv const EDGE_W: f32 = 24.0
+/// Time between the tabs the strip scrolls by under a dragged tab.
+priv const SCROLL_STEP_NS: u64 = 250_000_000
+priv const NS_PER_MS: u64 = 1_000_000
 
 /// What the pointer is over in the tab bar.
 @derive(Copy, Eq)
@@ -41,15 +48,39 @@ pub enum Clicked {
     Name,
 }
 
+/// Where a dragged tab was let go: before another tab, or at the end.
+pub struct Move {
+    pub window_id: str,
+    pub before: Option<str>,
+}
+
+/// A left press on a tab: where it was, and how far into the tab.
+priv struct Press {
+    window_id: str,
+    x: f32,
+    grab: f32,
+}
+
+/// What became of a press on a tab while the button stays down.
+priv enum Drag {
+    /// Not yet moved far enough to be more than a click.
+    Pressed(Press),
+    Moving { press: Press, scroll_at: Option<u64> },
+    /// Escape, or the tab going away, ended it; the button is still down.
+    Cancelled,
+}
+
 /// What one pointer event over the window did to the bar.
 pub enum PointerResult {
     Swallowed,
+    /// An event while a press on a tab is held, and where a release moved the tab to.
+    Dragged { redraw: bool, dropped: Option<Move> },
     Moved { redraw: bool },
     Pressed { redraw: bool, clicked: Option<Clicked> },
 }
 
-/// What the bar knows: its tabs, session name, width, scroll, pointer, and unused precise-scroll
-/// distance. The bar owns the rules for all of them.
+/// What the bar knows: its tabs, session name, width, scroll, pointer, unused precise-scroll
+/// distance, and the tab being held. The bar owns the rules for all of them.
 pub struct State {
     tabs: Vec<brex.layout.Tab> = [],
     name: str = "",
@@ -59,6 +90,7 @@ pub struct State {
     name_text_w: f32 = 0.0,
     carry: f32 = 0.0,
     height: f32 = HEIGHT,
+    drag: Option<Drag> = .None,
 }
 
 pub fn State.new() -> State { State {} }
@@ -115,6 +147,42 @@ priv fn layout(count: u64, window_w: f32, first: u64) -> Metrics {
     layout_named(count, window_w, first, 0.0, HEIGHT)
 }
 
+/// Where the dragged tab's left edge is in the strip, for a pointer `x` points into the strip that
+/// pressed `grab` points into the tab. The tab stays inside the strip.
+priv fn dragged_left(m: Metrics, x: f32, grab: f32) -> f32 {
+    let last = std.num.max(0.0, m.visible_w - m.tab_w)
+    std.num.min(std.num.max(0.0, x - std.num.min(grab, m.tab_w)), last)
+}
+
+/// The place the tab from place `home` lands at with its left edge at `left` in the strip: one
+/// further for every neighbour whose middle its leading edge has passed.
+priv fn landing(m: Metrics, home: u64, left: f32) -> u64 {
+    let offset = left + (m.first.to_f32() - home.to_f32()) * m.tab_w
+    // The leading edge is half a tab into the next one, then a whole tab further for each more.
+    let passed = (std.num.max(offset, 0.0 - offset) / m.tab_w + 0.5).to_u64()
+    if offset < 0.0 {
+        home - std.num.min(passed, home)
+    } else {
+        std.num.min(home + passed, m.count - 1u64)
+    }
+}
+
+/// The place the tab at `ix` takes when the one at `from` moves to `to`. With `from` and `to`
+/// swapped, it gives the tab shown at place `ix`.
+priv fn place_after_move(ix: u64, from: u64, to: u64) -> u64 {
+    if ix == from { return to }
+    if from < ix && ix <= to { return ix - 1u64 }
+    if to <= ix && ix < from { return ix + 1u64 }
+    ix
+}
+
+/// Which way the strip scrolls under a dragged tab, for a pointer `x` points into the strip.
+priv fn edge_scroll(m: Metrics, x: f32) -> i64 {
+    if x < EDGE_W && m.first > 0u64 { return -1i64 }
+    if x >= m.visible_w - EDGE_W && m.first < m.max_first { return 1i64 }
+    0i64
+}
+
 /// The target under a bar-local pointer point, using the same layout as drawing.
 pub fn hit(m: Metrics, x: f32, y: f32) -> Target {
     if !over(y, m.height) || x < 0.0 || x >= m.name_w + m.visible_w + m.plus_w { return .None }
@@ -168,6 +236,7 @@ pub fn State.update(mut s: State, view: brex.rex.SessionView) -> bool {
     let active_changed = old_active != new_active
 
     s.tabs = move next
+    if State.dragged_tab_gone(s) { s.drag = .Some(Drag.Cancelled) }
     let moved = if active_changed {
         State.reveal(mut s)
     } else {
@@ -185,9 +254,132 @@ pub fn State.resize(mut s: State, window_w: f32) -> bool {
     width_changed || moved
 }
 
+/// Whether a press on a tab is being held, dragged or not.
+pub fn State.holds_tab(s: State) -> bool { s.drag is .Some(_) }
+
+/// Whether a tab is being dragged.
+pub fn State.dragging(s: State) -> bool { s.drag is .Some(.Moving { .. }) }
+
+/// Puts a dragged tab back, keeping the rest of the press from anything else.
+pub fn State.cancel_drag(mut s: State) { s.drag = .Some(Drag.Cancelled) }
+
+/// Puts a dragged tab back and forgets the press, for when its release may never come.
+pub fn State.end_drag(mut s: State) -> bool {
+    let moving = State.dragging(s)
+    s.drag = .None
+    moving
+}
+
+/// Scrolls the strip under a tab held near one of its ends. Returns whether the bar needs drawing.
+pub fn State.tick(mut s: State, now: u64) -> bool {
+    let .Some(.Moving { press, scroll_at }) = s.drag.clone() else { return false }
+
+    let way = edge_scroll(State.metrics(s), State.strip_x(s))
+    let moved = false
+    let next: Option<u64> = if way == 0i64 {
+        .None
+    } else {
+        match scroll_at {
+            .Some(at) => if now < at {
+                .Some(at)
+            } else {
+                moved = State.scroll(mut s, way)
+                .Some(now + SCROLL_STEP_NS)
+            },
+            .None => .Some(now + SCROLL_STEP_NS),
+        }
+    }
+    s.drag = .Some(Drag.Moving { press: press.clone(), scroll_at: next })
+    moved
+}
+
+/// How long the loop may wait before the strip has to scroll again, when it is scrolling.
+pub fn State.wait_ms(s: State, now: u64) -> Option<u64> {
+    let .Some(.Moving { scroll_at, .. }) = s.drag else { return .None }
+    let .Some(at) = scroll_at else { return .None }
+    if at <= now { return .Some(0u64) }
+    .Some((at - now + NS_PER_MS - 1u64) / NS_PER_MS)
+}
+
+/// The pointer's distance into the strip.
+priv fn State.strip_x(s: State) -> f32 {
+    let x = match s.pointer {
+        .Some((x, _)) => x,
+        .None => 0.0,
+    }
+    x - State.metrics(s).name_w
+}
+
+priv fn State.index_of(s: State, window_id: str) -> Option<u64> {
+    for ix in 0..s.tabs.len() {
+        if s.tabs[ix].window_id == window_id { return .Some(ix) }
+    }
+    .None
+}
+
+priv fn State.dragged_tab_gone(s: State) -> bool {
+    match s.drag {
+        .Some(.Pressed(press)) => State.index_of(s, press.window_id) is .None,
+        .Some(.Moving { press, .. }) => State.index_of(s, press.window_id) is .None,
+        _ => false,
+    }
+}
+
+/// The dragged tab's place in Rex's order, the place it would land at, and its left edge.
+priv fn State.lifted(s: State) -> Option<(u64, u64, f32)> {
+    let .Some(.Moving { press, .. }) = s.drag else { return .None }
+    let .Some(home) = State.index_of(s, press.window_id) else { return .None }
+    let m = State.metrics(s)
+    let left = dragged_left(m, State.strip_x(s), press.grab)
+    .Some((home, landing(m, home, left), left))
+}
+
+/// Lets go of the dragged tab: shows it in its new place at once and says where that is.
+priv fn State.drop_tab(mut s: State) -> Option<Move> {
+    let .Some((home, to, _)) = State.lifted(s) else { return .None }
+    if to == home { return .None }
+
+    let order: Vec<brex.layout.Tab> = []
+    for place in 0..s.tabs.len() {
+        order.push(s.tabs[place_after_move(place, to, home)].clone())
+    }
+    s.tabs = move order
+
+    let before: Option<str> = if to + 1u64 < s.tabs.len() { .Some(s.tabs[to + 1u64].window_id.clone()) } else { .None }
+    .Some(Move { window_id: s.tabs[to].window_id.clone(), before })
+}
+
+/// Takes an event while a press on a tab is held. Only the left button moves or ends it.
+priv fn State.drag_pointer(mut s: State, kind: u32, button: ui.Button, x: f32, y: f32) -> PointerResult {
+    let left = button is .Left
+    if kind == ui.engine.EV_UP && left {
+        s.pointer = .Some((x, y))
+        let was_moving = State.dragging(s)
+        let dropped = State.drop_tab(mut s)
+        s.drag = .None
+        return .Dragged { redraw: was_moving, dropped }
+    }
+    if kind != ui.engine.EV_MOVE { return .Dragged { redraw: false, dropped: .None } }
+
+    let was = State.hover(s)
+    s.pointer = .Some((x, y))
+    if s.drag.clone() is .Some(.Pressed(press)) {
+        if std.num.max(x - press.x, press.x - x) > DRAG_SLOP {
+            s.drag = .Some(Drag.Moving { press: press.clone(), scroll_at: .None })
+        }
+    }
+    .Dragged { redraw: State.dragging(s) || was != State.hover(s), dropped: .None }
+}
+
 /// Handles one pointer event, updating the hover pointer and saying what a press hit. Non-left
 /// presses and releases over the bar are swallowed without moving the pointer.
 pub fn State.pointer_event(mut s: State, kind: u32, button: ui.Button, x: f32, y: f32) -> PointerResult {
+    let new_press = kind == ui.engine.EV_DOWN && button is .Left
+    if State.holds_tab(s) && !new_press {
+        return State.drag_pointer(mut s, kind, button, x, y)
+    }
+    if new_press { s.drag = .None }
+
     if over(y, s.height) && (kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP) && !(button is .Left) {
         return .Swallowed
     }
@@ -201,6 +393,7 @@ pub fn State.pointer_event(mut s: State, kind: u32, button: ui.Button, x: f32, y
             .Plus => .Some(Clicked.Plus),
             .Name => .Some(Clicked.Name),
             .Tab { index } => {
+                State.press_tab(mut s, index, x)
                 let tab = s.tabs[index]
                 if tab.active { .None } else { .Some(Clicked.Tab(tab.window_id.clone())) }
             }
@@ -209,6 +402,12 @@ pub fn State.pointer_event(mut s: State, kind: u32, button: ui.Button, x: f32, y
         return .Pressed { redraw, clicked }
     }
     .Moved { redraw }
+}
+
+priv fn State.press_tab(mut s: State, index: u64, x: f32) {
+    let m = State.metrics(s)
+    let grab = x - m.name_w - (index - m.first).to_f32() * m.tab_w
+    s.drag = .Some(Drag.Pressed(Press { window_id: s.tabs[index].window_id.clone(), x, grab }))
 }
 
 /// Takes one wheel event over the bar, scrolling whole tabs or accumulating precise points.
@@ -232,6 +431,9 @@ priv fn active_fully_in_view(s: State, m: Metrics) -> bool {
 
 /// Keeps the active tab fully in view and clamps the strip.
 priv fn State.reveal(mut s: State) -> bool {
+    // The user is aiming at what the strip shows now.
+    if State.dragging(s) { return State.clamp(mut s) }
+
     let before = s.first
     let m = State.metrics(s)
     let want = match active_index(s.tabs) {
@@ -328,7 +530,8 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v
     let active_hover_bg = ui.Color.over_srgb(active_bg, fg, HOVER_TINT)
     let quiet_fg = ui.Color.over_srgb(bar_bg, fg, QUIET_MIX)
     let m = State.metrics(state)
-    let hovered = State.hover(state)
+    let lifted = State.lifted(state)
+    let hovered = if lifted is .Some(_) { Target.None } else { State.hover(state) }
 
     let bar_style = v.style(ui.Style.plain().with_bg(bar_bg))
     let viewport_style = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
@@ -366,27 +569,58 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v
                 h: ui.Sizing.Fill,
             })
         }
-        v.row("brex_tab_viewport", ui.Box {
+        v.stack("brex_tab_viewport", ui.Box {
             style: viewport_style,
             w: ui.Sizing.Fixed { pt: m.visible_w },
             h: ui.Sizing.Fill,
         }, { mut v =>
             let inner = std.num.max(0.0, m.tab_w - TAB_PAD_X * 2.0)
-            for ix in m.first..state.tabs.len() {
-                let tab = state.tabs[ix]
-                let is_hovered = Target.tab(hovered) == .Some(ix)
-                let tab_style = if is_hovered {
-                    if tab.active { active_hover_tab } else { hover_tab }
-                } else if tab.active { active_tab } else { quiet_tab }
+            v.row("brex_tab_strip", ui.Box.fill(), { mut v =>
+                for place in m.first..state.tabs.len() {
+                    let ix = match lifted {
+                        .Some((home, to, _)) => place_after_move(place, to, home),
+                        .None => place,
+                    }
+                    let tab = state.tabs[ix]
+                    let is_hovered = Target.tab(hovered) == .Some(ix)
+                    let tab_style = if is_hovered {
+                        if tab.active { active_hover_tab } else { hover_tab }
+                    } else if tab.active { active_tab } else { quiet_tab }
+                    let text_style = if tab.active { active_text } else { quiet_text }
+                    let gap = match lifted {
+                        .Some((home, _, _)) => ix == home,
+                        .None => false,
+                    }
+                    v.row_ix(place, ui.Box {
+                        style: if gap { quiet_tab } else { tab_style },
+                        w: ui.Sizing.Fixed { pt: m.tab_w },
+                        h: ui.Sizing.Fill,
+                        align: ui.Align.Center,
+                    }, { mut v =>
+                        if !gap {
+                            let label = fit_label(mut v, tab.label, inner, font)
+                            v.text("brex_tab_label", label, text_style)
+                        }
+                    })
+                }
+            })
+            // Drawn after the strip so that it is on top.
+            if lifted is .Some((home, _, left)) {
+                let tab = state.tabs[home]
+                // Its fill has to hide the tabs under it.
+                let tab_style = if tab.active { active_hover_tab } else { hover_tab }
                 let text_style = if tab.active { active_text } else { quiet_text }
-                v.row_ix(ix, ui.Box {
-                    style: tab_style,
-                    w: ui.Sizing.Fixed { pt: m.tab_w },
-                    h: ui.Sizing.Fill,
-                    align: ui.Align.Center,
-                }, { mut v =>
-                    let label = fit_label(mut v, tab.label, inner, font)
-                    v.text("brex_tab_label", label, text_style)
+                v.row("brex_tab_over", ui.Box.fill(), { mut v =>
+                    v.spacer("brex_tab_before", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fill)
+                    v.row("brex_tab_dragged", ui.Box {
+                        style: tab_style,
+                        w: ui.Sizing.Fixed { pt: m.tab_w },
+                        h: ui.Sizing.Fill,
+                        align: ui.Align.Center,
+                    }, { mut v =>
+                        let label = fit_label(mut v, tab.label, inner, font)
+                        v.text("brex_tab_dragged_label", label, text_style)
+                    })
                 })
             }
         })
@@ -939,7 +1173,7 @@ test "tab labels draw their text and ink inside the bar" {
 
         let bar_id = ui.Id.root().child("brex_tabbar")
         let viewport_id = bar_id.child("brex_tab_viewport")
-        let label_id = viewport_id.index(0u64).child("brex_tab_label")
+        let label_id = viewport_id.child("brex_tab_strip").index(0u64).child("brex_tab_label")
         let plus_id = bar_id.child("brex_tab_plus").child("brex_tab_plus_label")
         let label_r = scene.rect_of(label_id)
         assert label_r is .Some
@@ -1192,5 +1426,279 @@ test "the new tab plus sits centered in its button" {
         let (left, right, top, bottom) = plus_clearances()
         assert left <= right + 1u32 && right <= left + 1u32
         assert top <= bottom + 2u32 && bottom <= top + 2u32
+    }
+}
+
+/// A bar 400 points wide with four tabs, `w0` to `w3`, each 92 wide with its middle at 46, 138,
+/// 230 or 322.
+priv fn four_tabs() -> State {
+    bar_for(view_of(.Some(0u64), ["0", "1", "2", "3"]), 400.0, 0.0)
+}
+
+/// A left button event at `x` on the bar, giving where it let go of a tab.
+priv fn left_at(mut s: State, kind: u32, x: f32) -> Option<Move> {
+    match State.pointer_event(mut s, kind, left_button(), x, HEIGHT / 2.0) {
+        .Dragged { dropped, .. } => dropped,
+        _ => .None,
+    }
+}
+
+/// Presses at `from`, moves to `to` and leaves the button down.
+priv fn drag_to(mut s: State, from: f32, to: f32) {
+    let _ = left_at(mut s, ui.engine.EV_DOWN, from)
+    let _ = left_at(mut s, ui.engine.EV_MOVE, to)
+}
+
+priv fn ids_of(s: State) -> str {
+    let out: str = ""
+    for tab in s.tabs { out.push("${tab.window_id} ") }
+    out
+}
+
+test "a press on a tab becomes a drag once the pointer goes more than 5 px sideways" {
+    let bar = four_tabs()
+    let _ = State.pointer_event(mut bar, ui.engine.EV_DOWN, left_button(), 138.0, 12.0)
+    for (x, y) in [(143.0f32, 12.0f32), (133.0, 12.0), (138.0, 300.0)] {
+        let _ = State.pointer_event(mut bar, ui.engine.EV_MOVE, left_button(), x, y)
+        assert !State.dragging(bar)
+    }
+    let _ = left_at(mut bar, ui.engine.EV_MOVE, 143.5)
+    assert State.dragging(bar)
+
+    let other = four_tabs()
+    drag_to(mut other, 138.0, 132.5)
+    assert State.dragging(other)
+}
+
+test "a dragged tab follows the pointer sideways and stays where the tabs are" {
+    let m = layout_named(4u64, 400.0, 0u64, 20.0, HEIGHT)
+    let w = m.tab_w
+    assert dragged_left(m, 100.0, 10.0) == 90.0
+    assert dragged_left(m, -50.0, 10.0) == 0.0
+    assert dragged_left(m, 900.0, 10.0) == m.visible_w - w
+    // Pressed further into a tab than the tabs now are wide.
+    assert dragged_left(m, 200.0, w + 50.0) == 200.0 - w
+}
+
+test "a dragged tab moves a place once its leading edge passes a neighbour's middle" {
+    let m = layout(4u64, 400.0, 0u64)
+    assert m.tab_w == 92.0
+    // To the right from the second place, then a tab's width more for the next.
+    assert landing(m, 1u64, 92.0 + 45.5) == 1u64
+    assert landing(m, 1u64, 92.0 + 46.5) == 2u64
+    assert landing(m, 0u64, 137.5) == 1u64
+    assert landing(m, 0u64, 138.5) == 2u64
+    // The same to the left.
+    assert landing(m, 1u64, 92.0 - 45.5) == 1u64
+    assert landing(m, 1u64, 92.0 - 46.5) == 0u64
+    assert landing(m, 3u64, 138.5) == 2u64
+    assert landing(m, 3u64, 137.5) == 1u64
+    // No further than the ends.
+    assert landing(m, 0u64, 900.0) == 3u64
+    assert landing(m, 3u64, -900.0) == 0u64
+
+    // A scrolled strip counts from the tab at its left end.
+    let scrolled = layout(6u64, 300.0, 2u64)
+    assert scrolled.tab_w == 72.0
+    assert landing(scrolled, 3u64, 72.0 + 35.5) == 3u64
+    assert landing(scrolled, 3u64, 72.0 + 36.5) == 4u64
+    assert landing(scrolled, 3u64, 72.0 - 35.5) == 3u64
+    assert landing(scrolled, 3u64, 72.0 - 36.5) == 2u64
+    assert landing(scrolled, 0u64, 0.0) == 2u64
+    assert landing(scrolled, 5u64, 0.0) == 2u64
+}
+
+/// Which of four tabs shows in each place while the one from `from` would land at `to`.
+priv fn shown(to: u64, from: u64) -> str {
+    let out: str = ""
+    for place in 0u64..4u64 { out.push("${place_after_move(place, to, from)}") }
+    out
+}
+
+test "the other tabs close up and leave a gap where the dragged one lands" {
+    assert shown(1u64, 1u64) == "0123"
+    assert shown(3u64, 0u64) == "1230"
+    assert shown(0u64, 3u64) == "3012"
+    assert shown(2u64, 1u64) == "0213"
+    assert place_after_move(0u64, 0u64, 3u64) == 3u64
+    assert place_after_move(3u64, 0u64, 3u64) == 2u64
+}
+
+test "letting go moves the tab left, right, to the start or to the end, and shows it at once" {
+    // Press, release, the tab, the tab it goes before, and the new order.
+    let cases: [(f32, f32, str, str, str); 4] = [
+        (230.0, 138.0, "w2", "w1", "w0 w2 w1 w3 "),
+        (138.0, 230.0, "w1", "w3", "w0 w2 w1 w3 "),
+        (322.0, -40.0, "w3", "w0", "w3 w0 w1 w2 "),
+        (46.0, 900.0, "w0", "", "w1 w2 w3 w0 "),
+    ]
+    for (from, to, id, before, order) in cases {
+        let bar = four_tabs()
+        drag_to(mut bar, from, to)
+        let .Some(moved) = left_at(mut bar, ui.engine.EV_UP, to) else { assert false; return }
+        assert moved.window_id == id
+        assert (moved.before ?? "") == before
+        assert ids_of(bar) == order
+        assert !State.holds_tab(bar)
+    }
+}
+
+test "letting go where the tab started, or after a click, moves nothing" {
+    let bar = four_tabs()
+    drag_to(mut bar, 138.0, 300.0)
+    let _ = left_at(mut bar, ui.engine.EV_MOVE, 150.0)
+    assert left_at(mut bar, ui.engine.EV_UP, 150.0) is .None
+    assert ids_of(bar) == "w0 w1 w2 w3 "
+
+    let _ = left_at(mut bar, ui.engine.EV_DOWN, 138.0)
+    assert left_at(mut bar, ui.engine.EV_UP, 138.0) is .None
+    assert !State.holds_tab(bar)
+}
+
+test "a refused move gives way to the order Rex has" {
+    let bar = four_tabs()
+    drag_to(mut bar, 46.0, 900.0)
+    let _ = left_at(mut bar, ui.engine.EV_UP, 900.0)
+
+    assert State.update(mut bar, view_of(.Some(0u64), ["0", "1", "2", "3"]))
+    assert ids_of(bar) == "w0 w1 w2 w3 "
+}
+
+test "the session name and the new tab button do not drag, and no tab goes past them" {
+    let bar = bar_for(view_of(.Some(0u64), ["0", "1", "2", "3"]), 400.0, 40.0)
+    let m = State.metrics(bar)
+    for x in [1.0f32, 400.0 - PLUS_WIDTH / 2.0] {
+        drag_to(mut bar, x, 200.0)
+        assert !State.holds_tab(bar)
+    }
+
+    drag_to(mut bar, m.name_w + 1.0, 399.0)
+    let .Some((_, to, left)) = State.lifted(bar) else { assert false; return }
+    assert to == 3u64 && left == m.visible_w - m.tab_w
+    let _ = left_at(mut bar, ui.engine.EV_MOVE, 0.0)
+    let .Some((_, back, start)) = State.lifted(bar) else { assert false; return }
+    assert back == 0u64 && start == 0.0
+}
+
+test "only the left button moves or ends a drag" {
+    let bar = four_tabs()
+    drag_to(mut bar, 46.0, 300.0)
+    let right = ui.engine.button_from_mods(1u32 << ui.engine.BUTTON_SHIFT)
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let _ = State.pointer_event(mut bar, kind, right, 100.0, 300.0)
+        assert State.dragging(bar)
+    }
+}
+
+test "a drag goes on through other clients' changes, unless its tab is closed" {
+    let bar = four_tabs()
+    drag_to(mut bar, 138.0, 220.0)
+
+    // A tab added, one renamed, and the dragged one moved to the front: 73.6 points wide each.
+    let changed = view_of_ids(.Some("w0"), ["w1", "w0", "w2", "w3", "w4"])
+    let _ = State.update(mut bar, changed)
+    assert State.dragging(bar)
+    let .Some((home, to, _)) = State.lifted(bar) else { assert false; return }
+    assert home == 0u64 && to == 2u64
+    let .Some(moved) = left_at(mut bar, ui.engine.EV_UP, 220.0) else { assert false; return }
+    assert moved.window_id == "w1" && (moved.before ?? "") == "w3"
+
+    drag_to(mut bar, 36.0, 200.0)
+    let _ = State.update(mut bar, view_of_ids(.Some("w1"), ["w1", "w2"]))
+    assert !State.dragging(bar)
+    assert left_at(mut bar, ui.engine.EV_UP, 200.0) is .None
+    assert ids_of(bar) == "w1 w2 "
+
+    // A press that has not moved yet goes with its tab too.
+    let _ = left_at(mut bar, ui.engine.EV_DOWN, 36.0)
+    let _ = State.update(mut bar, view_of_ids(.Some("w2"), ["w2"]))
+    let _ = left_at(mut bar, ui.engine.EV_MOVE, 100.0)
+    assert !State.dragging(bar)
+}
+
+test "the strip scrolls a tab at a time under a tab held near an end" {
+    let bar = bar_for(view_of(.Some(0u64), ["0", "1", "2", "3", "4", "5"]), 300.0, 0.0)
+    let visible = State.metrics(bar).visible_w
+    assert State.wait_ms(bar, 0u64) is .None
+
+    drag_to(mut bar, 36.0, visible - EDGE_W)
+    assert !State.tick(mut bar, 1_000u64)
+    assert State.wait_ms(bar, 1_000u64) == .Some(250u64)
+    assert !State.tick(mut bar, 1_000u64 + SCROLL_STEP_NS - 1u64)
+    assert State.wait_ms(bar, 1_000u64 + SCROLL_STEP_NS - 1u64) == .Some(1u64)
+    let at = 1_000u64
+    for first in [1u64, 2u64, 3u64] {
+        at += SCROLL_STEP_NS
+        assert State.tick(mut bar, at)
+        assert bar.first == first
+    }
+    // At the end there is nothing left to wait for.
+    assert !State.tick(mut bar, at + SCROLL_STEP_NS)
+    assert State.wait_ms(bar, at + SCROLL_STEP_NS) is .None
+
+    let _ = left_at(mut bar, ui.engine.EV_MOVE, -100.0)
+    assert !State.tick(mut bar, at)
+    assert State.tick(mut bar, at + SCROLL_STEP_NS)
+    assert bar.first == 2u64
+
+    // Away from the ends, and after letting go, nothing is scheduled.
+    let _ = left_at(mut bar, ui.engine.EV_MOVE, visible / 2.0)
+    assert !State.tick(mut bar, at + SCROLL_STEP_NS * 2u64)
+    assert State.wait_ms(bar, at) is .None
+    let _ = left_at(mut bar, ui.engine.EV_MOVE, -100.0)
+    let _ = State.tick(mut bar, at)
+    let _ = left_at(mut bar, ui.engine.EV_UP, -100.0)
+    assert State.wait_ms(bar, at) is .None
+}
+
+test "when to scroll depends on how near an end the pointer is and what is left to see" {
+    let m = layout(6u64, 300.0, 1u64)
+    assert edge_scroll(m, EDGE_W - 0.5) == -1i64
+    assert edge_scroll(m, EDGE_W) == 0i64
+    assert edge_scroll(m, m.visible_w - EDGE_W - 0.5) == 0i64
+    assert edge_scroll(m, m.visible_w - EDGE_W) == 1i64
+    assert edge_scroll(layout(6u64, 300.0, 0u64), 0.0) == 0i64
+    assert edge_scroll(layout(6u64, 300.0, 3u64), 299.0) == 0i64
+}
+
+test "the strip does not jump to the active tab under a drag" {
+    let labels = ["0", "1", "2", "3", "4", "5"]
+    let bar = bar_for(view_of(.Some(0u64), labels), 300.0, 0.0)
+    drag_to(mut bar, 36.0, 100.0)
+    let _ = State.update(mut bar, view_of(.Some(5u64), labels))
+    assert bar.first == 0u64
+    let _ = State.resize(mut bar, 301.0)
+    assert bar.first == 0u64
+}
+
+test "a dragged tab is drawn on top, with a gap where it will land" {
+    provide { ui.WindowHost } {
+        let bar = four_tabs()
+        drag_to(mut bar, 138.0, 250.0)
+        let fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        let bg = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+        let win = ui.Window.open(400.0, 100.0, "tabbar-drag", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<LabelMsg>(64u64, 400.0, 100.0)
+        defer scene.close()
+        let _ = scene.step_host_text_with(LabelApp {}, mut win, win.host_text(), {
+            |_app: LabelApp, mut v: ui.View<LabelMsg>| {
+                brex.tabbar.draw(bar.clone(), LABEL_SIZE, fg, bg, mut v)
+            }
+        })
+
+        let viewport = ui.Id.root().child("brex_tabbar").child("brex_tab_viewport")
+        let strip = viewport.child("brex_tab_strip")
+        // It lands third, so the third place is empty and the tab after `w1` moved up.
+        assert scene.rect_of(strip.index(2u64).child("brex_tab_label")) is .None
+        assert scene.rect_of(strip.index(1u64).child("brex_tab_label")) is .Some
+        let over = viewport.child("brex_tab_over").child("brex_tab_dragged")
+        let .Some(dragged) = scene.rect_of(over) else { assert false; return }
+        assert dragged.x == 204.0 && dragged.w == 92.0 && dragged.y == 0.0
+
+        // In drawing order: the strip, the dragged tab over it, then `+`.
+        let order: str = ""
+        for text in drawn_texts(bar) { order.push(text) }
+        assert order == "0231+"
     }
 }
