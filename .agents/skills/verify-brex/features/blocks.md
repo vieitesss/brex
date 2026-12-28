@@ -32,7 +32,8 @@ Preconditions:
 
 ## Gotchas
 
-- Split blocks are drawn in their own rectangles. A floating block and a zoomed block fill the
-  window while `$d view` still shows Rex's other blocks.
+- Split blocks are drawn in their own rectangles. A floating block is drawn in its layer's bounds
+  over the tiled blocks (the whole window when the layer has no bounds), and a zoomed block fills
+  the window while `$d view` still shows Rex's other blocks.
 - `--` is needed before `-`, or `wtype` reads it as an option.
 - Closing the only block of a tab closes the tab.

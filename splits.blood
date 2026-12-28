@@ -57,7 +57,7 @@ pub struct LoadRefusal {
 /// The terminals shown in the active tab.
 pub struct Splits {
     priv slots: Vec<Slot> = Vec.new_linear<Slot>(),
-    priv lines: Vec<brex.terminal.Rect> = [],
+    priv lines: Vec<brex.layout.ShownLine> = [],
     priv app_focused: bool = true,
     priv pending_keys: Vec<str> = [],
     priv pointer_block: Option<str> = .None,
@@ -258,7 +258,7 @@ priv fn Splits.with_terminal<R>(mut s: Splits, block: str, visit: (mut brex.term
     with_slot(mut s, ix, visit)
 }
 
-/// Runs `visit` on the terminal attached to one slot, if it has one.
+/// Removes one slot by swapping it with the last, returning it and that last index.
 priv fn detach_slot(mut s: Splits, ix: u64) -> Option<(Slot, u64)> {
     let last = s.slots.len_linear() - 1u64
     s.slots.swap(ix, last)
@@ -321,7 +321,8 @@ pub fn Splits.presented(mut s: Splits) {
     each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.presented(mut t))
 }
 
-/// Draws all shown blocks, each clipped to its own rectangle, with the separation lines between them.
+/// Draws all shown blocks, each clipped to its own rectangle, with each layer's separation lines
+/// under its own blocks and over the layers behind it.
 pub fn Splits.draw<Msg>(s: Splits, mut v: ui.View<Msg>) {
     let (fg, bg) = Splits.colors(s)
     let area_style = v.style(ui.Style { bg: .Some(bg), ..ui.Style.plain() })
@@ -331,25 +332,18 @@ pub fn Splits.draw<Msg>(s: Splits, mut v: ui.View<Msg>) {
     let faint = ui.Color.over_srgb(bg, fg, LINE_FAINT)
     let strong = ui.Color.over_srgb(bg, fg, LINE_FOCUS)
     let frame: Option<ui.Color> = if s.slots.len() > 1u64 { .Some(strong) } else { .None }
-    let focused_mark: Option<ui.Color> = match frame {
-        .Some(color) => .Some(color),
-        .None => .Some(faint),
-    }
 
     v.stack("brex_splits", ui.Box { style: area_style, ..ui.Box.fill() }, { mut v =>
-        draw_lines(s, faint, mut v)
         for n in 0u64..s.slots.len_linear() {
             let i = s.slots.len_linear() - 1u64 - n
             let slot = s.slots[i]
-            let mark: Option<ui.Color> = if slot.shown.focused {
-                if frame is .Some(_) || slot.shown.floating { focused_mark } else { .None }
-            } else if slot.shown.floating {
-                .Some(faint)
-            } else {
-                .None
-            }
+            let mark: Option<ui.Color> = if slot.shown.focused && frame is .Some(_) { frame }
+                else if slot.shown.floating { .Some(faint) }
+                else { .None }
+            draw_lines_at(s, i + 1u64, faint, mut v)
             draw_slot(slot, i, block_style, label_style, mark, mut v)
         }
+        draw_lines_at(s, 0u64, faint, mut v)
     })
 }
 
@@ -369,15 +363,21 @@ pub fn Splits.colors(s: Splits) -> (ui.Color, ui.Color) {
     (fg, bg)
 }
 
-priv fn draw_lines<Msg>(s: Splits, faint: ui.Color, mut v: ui.View<Msg>) {
-    for line in s.lines {
-        let _ = v.paint_rect(ui.PaintRect {
-            at: ui.Rect.new(line.x, line.y - brex.tabbar.HEIGHT, line.width, line.height),
-            fill: faint,
-            radius: 0.0,
-            pin_x: ui.Pin.Start,
-            pin_y: ui.Pin.Start,
-        })
+priv fn draw_lines_at<Msg>(s: Splits, under: u64, faint: ui.Color, mut v: ui.View<Msg>) {
+    for i in 0u64..s.lines.len() {
+        let line = s.lines[i]
+        if line.under == under {
+            v.stack_at("brex_line", i, ui.Box.fill(), { mut v =>
+                let rect = line.rect
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(rect.x, rect.y - brex.tabbar.HEIGHT, rect.width, rect.height),
+                    fill: faint,
+                    radius: 0.0,
+                    pin_x: ui.Pin.Start,
+                    pin_y: ui.Pin.Start,
+                })
+            })
+        }
     }
 }
 
@@ -760,7 +760,8 @@ priv fn same_rect(a: brex.terminal.Rect, b: brex.terminal.Rect) -> bool {
     a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
 }
 
-priv fn layout_differs(old: Vec<Slot>, next: Vec<Slot>, old_lines: Vec<brex.terminal.Rect>, new_lines: Vec<brex.terminal.Rect>) -> bool {
+priv fn layout_differs(old: Vec<Slot>, next: Vec<Slot>,
+    old_lines: Vec<brex.layout.ShownLine>, new_lines: Vec<brex.layout.ShownLine>) -> bool {
     if old.len_linear() != next.len_linear() { return true }
     if old_lines.len() != new_lines.len() { return true }
     for i in 0u64..old.len_linear() {
@@ -768,7 +769,7 @@ priv fn layout_differs(old: Vec<Slot>, next: Vec<Slot>, old_lines: Vec<brex.term
         if content_is_terminal(old[i].content) != content_is_terminal(next[i].content) { return true }
     }
     for i in 0u64..old_lines.len() {
-        if !same_rect(old_lines[i], new_lines[i]) { return true }
+        if old_lines[i] != new_lines[i] { return true }
     }
     false
 }
@@ -786,18 +787,14 @@ priv fn test_splits_block(id: str, label: str, terminal: bool, focused: bool, re
         terminal,
         focused,
         rect,
+        floating: false,
     }
 }
 
 priv fn test_splits_floating_block(id: str, label: str, terminal: bool, focused: bool, rect: brex.terminal.Rect) -> brex.layout.ShownBlock {
-    brex.layout.ShownBlock {
-        block_id: id.clone(),
-        label: label.clone(),
-        terminal,
-        focused,
-        rect,
-        floating: true,
-    }
+    let block = test_splits_block(id, label, terminal, focused, rect)
+    block.floating = true
+    block
 }
 
 priv fn test_splits_shown(move blocks: Vec<brex.layout.ShownBlock>) -> brex.layout.Shown {
@@ -2300,6 +2297,111 @@ test "floating blocks draw over the tiled block with their own line and focus fr
     }
 }
 
+test "a floating layer's split line is painted after the tiled block behind it" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", false)
+        let floating = brex.rex.Layer {
+            kind: "floating",
+            state: "normal",
+            bounds: [0.2, 0.25, 0.4, 0.5],
+            blocks: .Some([
+                brex.rex.Block { block_id: .Some("f1"), label: "f1", creator_name: "other.app" },
+                brex.rex.Block { block_id: .Some("f2"), label: "f2", creator_name: "other.app" },
+            ]),
+            layout: .Some(brex.rex.Layout {
+                rect: [0.0, 0.0, 1.0, 1.0],
+                split: .Some(brex.rex.Split {
+                    split_id: "s",
+                    direction: "vertical",
+                    ratio: 0.5,
+                    before: brex.rex.Layout { rect: [0.0, 0.0, 1.0, 0.5], block_id: .Some("f1") },
+                    after: brex.rex.Layout { rect: [0.0, 0.5, 1.0, 0.5], block_id: .Some("f2") },
+                }),
+            }),
+        }
+        let view = test_splits_view("f1", [tiled, floating])
+        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 0u64
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let tiled_at = test_splits_solid_at(fb, 0.0, 24.0, 300.0, 136.0)
+        let line_at = test_splits_solid_at(fb, 60.0, 92.0, 120.0, 1.0)
+        let f1_at = test_splits_solid_at(fb, 60.0, 58.0, 120.0, 34.0)
+        let f2_at = test_splits_solid_at(fb, 60.0, 93.0, 120.0, 33.0)
+        assert tiled_at < line_at
+        assert line_at < f1_at && line_at < f2_at
+    }
+}
+
+test "a back floating layer's split line stays under a front floating block" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", false)
+        let back = brex.rex.Layer {
+            kind: "floating",
+            state: "normal",
+            bounds: [0.0, 0.0, 1.0, 1.0],
+            blocks: .Some([
+                brex.rex.Block { block_id: .Some("f1"), label: "f1", creator_name: "other.app" },
+                brex.rex.Block { block_id: .Some("f2"), label: "f2", creator_name: "other.app" },
+            ]),
+            layout: .Some(brex.rex.Layout {
+                rect: [0.0, 0.0, 1.0, 1.0],
+                split: .Some(brex.rex.Split {
+                    split_id: "s",
+                    direction: "vertical",
+                    ratio: 0.5,
+                    before: brex.rex.Layout { rect: [0.0, 0.0, 1.0, 0.5], block_id: .Some("f1") },
+                    after: brex.rex.Layout { rect: [0.0, 0.5, 1.0, 0.5], block_id: .Some("f2") },
+                }),
+            }),
+        }
+        let front = test_splits_layer("floating", [0.25, 0.25, 0.5, 0.5], "g", false)
+        let view = test_splits_view("g", [tiled, back, front])
+        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 0u64
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let line_at = test_splits_solid_at(fb, 0.0, 92.0, 300.0, 1.0)
+        let front_at = test_splits_solid_at(fb, 75.0, 58.0, 150.0, 68.0)
+        assert line_at < front_at
+    }
+}
+
+test "a lone focused floating block keeps its faint frame" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let floating = test_splits_layer("floating", [0.2, 0.2, 0.5, 0.5], "f", false)
+        let view = test_splits_view("f", [floating])
+        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 0u64
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        let faint = ui.Color.over_srgb(bg, fg, 0.20)
+        assert test_splits_border_at(fb, 60.0, 51.0, 150.0, 68.0, faint) is .Some(_)
+    }
+}
+
 test "pointer events on overlapping floating layers reach the front block" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
@@ -2504,6 +2606,26 @@ priv fn test_splits_border_at(fb: ui.engine.FrameBuffers, x: f32, y: f32, w: f32
     .None
 }
 
+priv fn test_splits_solid_at(fb: ui.engine.FrameBuffers, x: f32, y: f32, w: f32, h: f32) -> u64 {
+    let found: Option<u64> = .None
+    for i in 0u64..fb.quads.len() {
+        let q = fb.quads[i]
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        let bw = std.simd.f16x4.to_array(q.border)[0u64].to_f32()
+        let f: [f16; 4] = std.simd.f16x4.to_array(q.fill)
+        if bw == 0.0
+            && (r[0u64] - x).abs() < 0.01 && (r[1u64] - y).abs() < 0.01
+            && (r[2u64] - w).abs() < 0.01 && (r[3u64] - h).abs() < 0.01
+            && f[3u64].to_f32() > 0.5 {
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(i) => i,
+        .None => { assert false; 0u64 }
+    }
+}
+
 priv fn test_splits_bar_at(fb: ui.engine.FrameBuffers, x: f32) -> Option<u64> {
     for i in 0u64..fb.quads.len() {
         let q = fb.quads[i]
@@ -2530,7 +2652,10 @@ test "separator lines stay faint and only the focused block has a strong frame" 
         let rect_c = test_splits_rect(0.0, 116.0, 300.0, 44.0)
         let line_a = test_splits_rect(0.0, 69.0, 300.0, 1.0)
         let line_b = test_splits_rect(0.0, 115.0, 300.0, 1.0)
-        let lines: Vec<brex.terminal.Rect> = [line_a, line_b]
+        let lines: Vec<brex.layout.ShownLine> = [
+            brex.layout.ShownLine { rect: line_a, under: 3u64 },
+            brex.layout.ShownLine { rect: line_b, under: 3u64 },
+        ]
 
         let shown_a = brex.layout.Shown {
             blocks: [
@@ -2654,7 +2779,7 @@ test "layout changes and explicit requests ask for a redraw, and unchanged ones 
 
         let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
         let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
-        let line = test_splits_rect(150.0, 24.0, 1.0, 136.0)
+        let line = brex.layout.ShownLine { rect: test_splits_rect(150.0, 24.0, 1.0, 136.0), under: 2u64 }
 
         let initial = brex.layout.Shown {
             blocks: [
@@ -2705,7 +2830,7 @@ test "layout changes and explicit requests ask for a redraw, and unchanged ones 
                 test_splits_block("a", "renamed", false, false, rect_a),
                 test_splits_block("b", "b", false, true, rect_b),
             ],
-            lines: [test_splits_rect(149.0, 24.0, 1.0, 136.0)],
+            lines: [brex.layout.ShownLine { rect: test_splits_rect(149.0, 24.0, 1.0, 136.0), under: 2u64 }],
         }
         assert s.update(mut win, moved_line, 0u64).len() == 0u64
         assert s.needs_redraw()
@@ -2717,7 +2842,7 @@ test "layout changes and explicit requests ask for a redraw, and unchanged ones 
                 test_splits_block("a", "renamed", false, false, rect_a),
                 test_splits_block("b", "b", false, true, test_splits_rect(152.0, 24.0, 148.0, 136.0)),
             ],
-            lines: [test_splits_rect(149.0, 24.0, 1.0, 136.0)],
+            lines: [brex.layout.ShownLine { rect: test_splits_rect(149.0, 24.0, 1.0, 136.0), under: 2u64 }],
         }
         assert s.update(mut win, moved_block, 0u64).len() == 0u64
         assert s.needs_redraw()

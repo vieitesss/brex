@@ -385,6 +385,49 @@ test "an open picker follows Rex's list changes and keeps its text and highlight
     }
 }
 
+test "an open picker reloads a renamed session and keeps its text and highlight" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let renamed = "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"t\",\"event\":{\"type\":\"session_label_changed\",\"payload\":{\"label\":\"work2\"}}}}}"
+        let (c, server) = test_replies([renamed])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        c.pull(mut poll)?
+        let listed = "{\"sessions\":[{\"session_id\":\"s\",\"label\":\"dev\"},{\"session_id\":\"t\",\"label\":\"work2\"},{\"session_id\":\"u\",\"label\":\"notes\"}]}"
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, ok(1, listed), .None))?
+
+        let state = brex.picker.State.new()
+        let initial = sp_sessions([["s", "dev"], ["t", "work"], ["u", "notes"]])
+        let _ = brex.picker.State.set_sessions(mut state, move initial)
+        let _ = brex.picker.State.set_text(mut state, "o")
+        let _ = brex.picker.State.move_by(mut state, 1)
+        let picker = brex.session_picker.OpenPicker.from_state(.None, move state)
+        picker.drawn()
+
+        assert picker.follow_list(mut c, 160.0)?
+        assert picker.needs_draw()
+        let followed = picker.state()
+        assert followed.text == "o"
+        let rows = brex.picker.rows(followed)
+        assert rows.len() == 3u64
+        match rows[0] {
+            brex.picker.Row.Session { session_id, label } => {
+                assert session_id == "t"
+                assert label == "work2"
+            }
+            _ => assert false,
+        }
+        match brex.picker.State.selected(followed) {
+            .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "u",
+            _ => assert false,
+        }
+        expect_sent(server, "session.list", "{}")
+        assert c.next_id == 2u64
+    }
+}
+
 test "an open picker reloads again for list changes that arrive during the list reply" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
         let first = "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"x\",\"label\":\"ex\"}}}}"
@@ -458,6 +501,49 @@ test "choosing a session in the picker attaches the new one before detaching the
         let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
         assert outcome is .Close
         assert c.next_id == 1u64
+    }
+}
+
+test "a picker that adopts another screen forgets the session it was over" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"view\":${sp_target()}}"),
+            ok(2, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), .Some("s"), "")
+        let kept = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), .Some("s"), "")
+        picker.adopt(move kept)
+        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
+        match outcome {
+            .Opened { session_id, .. } => assert session_id == "t",
+            _ => assert false,
+        }
+        expect_sent(server, "session.attach", "{\"session_id\":\"t\"}")
+        assert c.next_id == 2u64
+    }
+
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let view = "{\"revision\":2,\"session_id\":\"s\",\"label\":\"dev\",\"active_window_id\":\"w1\",\"windows\":[]}"
+        let (c, server) = test_replies([ok(1, "{\"view\":${view}}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("s"), .Some("s"), "")
+        let kept = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("s"), .Some("s"), "")
+        picker.adopt(move kept)
+        let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
+        match outcome {
+            .Opened { session_id, label, .. } => {
+                assert session_id == "s"
+                assert label == "dev"
+            }
+            _ => assert false,
+        }
+        expect_sent(server, "session.attach", "{\"session_id\":\"s\"}")
+        assert c.next_id == 2u64
     }
 }
 

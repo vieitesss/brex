@@ -219,13 +219,20 @@ pub struct ShownBlock {
     pub terminal: bool,
     pub focused: bool,
     pub rect: brex.terminal.Rect,
-    pub floating: bool = false,
+    pub floating: bool,
+}
+
+/// A one-point separation line, painted under the first `under` blocks in `Shown.blocks`.
+@derive(Copy, Eq)
+pub struct ShownLine {
+    pub rect: brex.terminal.Rect,
+    pub under: u64,
 }
 
 /// The active tab's blocks from front to back, and the one-point lines that separate neighbours.
 pub struct Shown {
     pub blocks: Vec<ShownBlock>,
-    pub lines: Vec<brex.terminal.Rect>,
+    pub lines: Vec<ShownLine>,
 }
 
 /// The blocks the active tab shows and the lines between them, in app window points.
@@ -236,38 +243,31 @@ pub fn shown(view: brex.rex.SessionView, area: brex.terminal.Rect) -> Shown {
     let frame = whole_frame(area)
     let tiled_zoom = window.tiled_zoomed_block_id.clone()
     let zoom = window.zoomed_block_id.clone()
-    let floating_zoom = is_floating_zoom(zoom, tiled_zoom)
-    let skip: Option<str> = if floating_zoom { zoom.clone() } else { .None }
+    let skip: Option<str> = if zoom is .Some(_) && zoom != tiled_zoom { zoom.clone() } else { .None }
 
-    if floating_zoom {
-        match zoom.clone() {
-            .Some(id) => out.blocks.push(placed_block(id, block_in_window(window, id), focus, frame, true)),
-            .None => {}
-        }
+    if skip is .Some(id) {
+        out.blocks.push(placed_block(id, block_in_window(window, id), focus, frame, true))
     }
 
     if window.layers is .Some(layers) {
         for n in 0u64..layers.len() {
             let li = layers.len() - 1u64 - n
             let layer = layers[li].clone()
+            let line_start = out.lines.len()
+
             if layer.kind == TILED {
                 place_tiled(layer, focus, tiled_zoom, skip, frame, mut out)
             } else if layer.state != MINIMIZED {
                 place_floating(layer, focus, skip, area, mut out)
             }
+
+            let under = out.blocks.len()
+            for i in line_start..out.lines.len() {
+                out.lines[i].under = under
+            }
         }
     }
     out
-}
-
-priv fn is_floating_zoom(zoom: Option<str>, tiled: Option<str>) -> bool {
-    match zoom {
-        .Some(id) => match tiled {
-            .Some(tiled_id) => tiled_id != id,
-            .None => true,
-        },
-        .None => false,
-    }
 }
 
 priv fn place_tiled(layer: brex.rex.Layer, focus: Option<str>, tiled_zoom: Option<str>,
@@ -278,10 +278,12 @@ priv fn place_tiled(layer: brex.rex.Layer, focus: Option<str>, tiled_zoom: Optio
         }
         return
     }
+
     if layer.layout is .Some(tree) {
         walk(tree, layer, focus, frame, skip, false, mut out)
         return
     }
+
     if has_blocks(layer) && focus is .Some(id) && block_of(layer, id) is .Some(_) {
         out.blocks.push(placed(id, layer, focus, frame, false))
     }
@@ -295,11 +297,12 @@ priv fn place_floating(layer: brex.rex.Layer, focus: Option<str>, skip: Option<s
         return
     }
     if !has_blocks(layer) { return }
+
     let chosen: Option<str> = match focus {
         .Some(id) => if block_of(layer, id) is .Some(_) { .Some(id.clone()) } else { first_block_id(layer) },
         .None => first_block_id(layer),
     }
-    if chosen is .Some(id) && !is_skipped(skip, id) {
+    if chosen is .Some(id) && skip != .Some(id.clone()) {
         out.blocks.push(placed(id, layer, focus, frame, true))
     }
 }
@@ -408,13 +411,6 @@ priv fn bounds_frame(area: brex.terminal.Rect, bounds: Vec<f32>) -> Frame {
     }
 }
 
-priv fn is_skipped(skip: Option<str>, id: str) -> bool {
-    match skip {
-        .Some(target) => target == id,
-        .None => false,
-    }
-}
-
 priv struct Border {
     ratio: f32,
     before_block_id: str,
@@ -502,7 +498,7 @@ priv fn walk(node: brex.rex.Layout, layer: brex.rex.Layer, focus: Option<str>,
         place_split(split, layer, focus, frame, skip, floating, mut out)
         return
     }
-    if node.block_id is .Some(id) && !is_skipped(skip, id) {
+    if node.block_id is .Some(id) && skip != .Some(id.clone()) {
         out.blocks.push(placed(id, layer, focus, frame, floating))
     }
 }
@@ -539,7 +535,7 @@ priv fn place_split(split: brex.rex.Split, layer: brex.rex.Layer, focus: Option<
     }
 
     walk(split.before, layer, focus, before, skip, floating, mut out)
-    out.lines.push(rect_of(line))
+    out.lines.push(ShownLine { rect: rect_of(line), under: 0u64 })
     walk(split.after, layer, focus, after, skip, floating, mut out)
 }
 
@@ -753,8 +749,8 @@ test "the real view places one block left and two stacked on the right" {
     assert same_rect(shown.blocks[2].rect, 501.0, 363.0, 500.0, 338.0)
 
     assert shown.lines.len() == 2u64
-    assert same_rect(shown.lines[0], 500.0, 24.0, 1.0, 677.0)
-    assert same_rect(shown.lines[1], 501.0, 362.0, 500.0, 1.0)
+    assert same_rect(shown.lines[0].rect, 500.0, 24.0, 1.0, 677.0)
+    assert same_rect(shown.lines[1].rect, 501.0, 362.0, 500.0, 1.0)
 }
 
 priv fn leaf(id: str) -> brex.rex.Layout {
@@ -791,37 +787,11 @@ priv fn tiled_with(layout: Option<brex.rex.Layout>, blocks: Vec<brex.rex.Block>)
 }
 
 priv fn view_of_layer(layer: brex.rex.Layer, focus: str, zoom: Option<str>) -> brex.rex.SessionView {
-    let focused: Option<str> = if focus == "" { .None } else { .Some(focus.clone()) }
-    brex.rex.SessionView {
-        revision: 1u64,
-        session_id: .Some("s"),
-        label: "dev",
-        active_window_id: .Some("w1"),
-        windows: .Some([brex.rex.Window {
-            window_id: "w1",
-            label: "work",
-            focused_block_id: focused,
-            tiled_zoomed_block_id: zoom.clone(),
-            layers: .Some([layer.clone()]),
-        }]),
-    }
+    view_with_zoom([layer.clone()], focus, zoom, .None)
 }
 
 priv fn view_of_layers(layers: Vec<brex.rex.Layer>, focus: str) -> brex.rex.SessionView {
-    let focused: Option<str> = if focus == "" { .None } else { .Some(focus.clone()) }
-    brex.rex.SessionView {
-        revision: 1u64,
-        session_id: .Some("s"),
-        label: "dev",
-        active_window_id: .Some("w1"),
-        windows: .Some([brex.rex.Window {
-            window_id: "w1",
-            label: "work",
-            focused_block_id: focused,
-            tiled_zoomed_block_id: .None,
-            layers: .Some(layers.clone()),
-        }]),
-    }
+    view_with_zoom(layers, focus, .None, .None)
 }
 
 // Every rectangle and line stays inside the area and together they cover it exactly.
@@ -837,11 +807,12 @@ priv fn assert_partition(shown: Shown, area: brex.terminal.Rect) {
         covered += block.rect.width * block.rect.height
     }
     for line in shown.lines {
-        assert line.width >= 0.0 && line.height >= 0.0
-        assert line.x >= area.x && line.y >= area.y
-        assert line.x + line.width <= right
-        assert line.y + line.height <= bottom
-        covered += line.width * line.height
+        let rect = line.rect
+        assert rect.width >= 0.0 && rect.height >= 0.0
+        assert rect.x >= area.x && rect.y >= area.y
+        assert rect.x + rect.width <= right
+        assert rect.y + rect.height <= bottom
+        covered += rect.width * rect.height
     }
     assert covered == area.width * area.height
 }
@@ -860,8 +831,8 @@ test "a nested split at an odd size keeps whole points with no gaps or overlaps"
     assert same_rect(shown.blocks[1].rect, 514.0, 29.0, 500.0, 169.0)
     assert same_rect(shown.blocks[2].rect, 514.0, 199.0, 500.0, 507.0)
     assert shown.lines.len() == 2u64
-    assert same_rect(shown.lines[0], 513.0, 29.0, 1.0, 677.0)
-    assert same_rect(shown.lines[1], 514.0, 198.0, 500.0, 1.0)
+    assert same_rect(shown.lines[0].rect, 513.0, 29.0, 1.0, 677.0)
+    assert same_rect(shown.lines[1].rect, 514.0, 198.0, 500.0, 1.0)
     assert_partition(shown, board)
 }
 
@@ -879,8 +850,8 @@ test "three blocks in a row share whole points and separator lines" {
     assert same_rect(shown.blocks[1].rect, 334.0, 24.0, 333.0, 677.0)
     assert same_rect(shown.blocks[2].rect, 668.0, 24.0, 333.0, 677.0)
     assert shown.lines.len() == 2u64
-    assert same_rect(shown.lines[0], 333.0, 24.0, 1.0, 677.0)
-    assert same_rect(shown.lines[1], 667.0, 24.0, 1.0, 677.0)
+    assert same_rect(shown.lines[0].rect, 333.0, 24.0, 1.0, 677.0)
+    assert same_rect(shown.lines[1].rect, 667.0, 24.0, 1.0, 677.0)
     assert_partition(shown, board)
 }
 
@@ -961,7 +932,7 @@ test "a floating layer without bounds fills the area in front of the tiled block
     assert shown.blocks[2].block_id == "b" && !shown.blocks[2].floating
     assert same_rect(shown.blocks[2].rect, 458.0, 24.0, 449.0, 500.0)
     assert shown.lines.len() == 1u64
-    assert same_rect(shown.lines[0], 457.0, 24.0, 1.0, 500.0)
+    assert same_rect(shown.lines[0].rect, 457.0, 24.0, 1.0, 500.0)
 }
 
 test "a floating focused block fills the area when the tab has no tiled layer" {
@@ -994,7 +965,7 @@ test "a tiled focused block keeps its splits behind a floating layer" {
     assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 800.0, 600.0)
     assert same_rect(shown.blocks[2].rect, 401.0, 24.0, 399.0, 600.0)
     assert shown.lines.len() == 1u64
-    assert same_rect(shown.lines[0], 400.0, 24.0, 1.0, 600.0)
+    assert same_rect(shown.lines[0].rect, 400.0, 24.0, 1.0, 600.0)
 }
 
 test "a floating layer sits inside its bounds over the tiled blocks" {
@@ -1119,7 +1090,7 @@ test "a floating layer's split layout is laid out inside its bounds" {
     assert shown.blocks[2].block_id == "a" && !shown.blocks[2].floating
     assert same_rect(shown.blocks[2].rect, 0.0, 24.0, 800.0, 600.0)
     assert shown.lines.len() == 1u64
-    assert same_rect(shown.lines[0], 400.0, 324.0, 400.0, 1.0)
+    assert same_rect(shown.lines[0].rect, 400.0, 324.0, 400.0, 1.0)
 }
 
 test "resize moves the nearest horizontal border one step each way" {
