@@ -40,7 +40,7 @@ Preconditions:
 
 ## Gotchas
 
-- A drag starts after 5 points sideways, and the tab moves a place once it has been dragged a whole tab's width.
+- A drag starts after 5 points sideways, and the tab moves a place once its leading edge passes a neighbour's middle: half a tab's width, then a whole width for each further place.
 - With one tab the bar still shows, and the tab fills it. Tabs share the width evenly, so x depends on
   how many there are: with three, the first ends near x 322.
 - Ending the last tab's program (or closing it) destroys the session in Rex when no detached block remains, and the window moves to another session instead of the picker. It opens the latest session shown earlier in this window that Rex still has, else the session after the ended one in Rex's order wrapping around, else a new session named by Rex. A session that ended leaves the window's visit order even if Rex still has a detached block. The picker returns only when brex created that session within two seconds, the picker was already open, or creating a session was refused.

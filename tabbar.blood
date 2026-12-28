@@ -29,8 +29,6 @@ priv const DRAG_SLOP: f32 = 5.0
 priv const EDGE_W: f32 = 24.0
 /// Time between the tabs the strip scrolls by under a dragged tab.
 priv const SCROLL_STEP_NS: u64 = 250_000_000
-/// Lets a dragged tab clamped to an end of the strip reach it despite rounding.
-priv const SNAP: f32 = 0.5
 priv const NS_PER_MS: u64 = 1_000_000
 
 /// What the pointer is over in the tab bar.
@@ -157,10 +155,11 @@ priv fn dragged_left(m: Metrics, x: f32, grab: f32) -> f32 {
 }
 
 /// The place the tab from place `home` lands at with its left edge at `left` in the strip: one
-/// further for every neighbour whose middle its own middle has passed.
+/// further for every neighbour whose middle its leading edge has passed.
 priv fn landing(m: Metrics, home: u64, left: f32) -> u64 {
     let offset = left + (m.first.to_f32() - home.to_f32()) * m.tab_w
-    let passed = ((std.num.max(offset, 0.0 - offset) + SNAP) / m.tab_w).to_u64()
+    // The leading edge is half a tab into the next one, then a whole tab further for each more.
+    let passed = (std.num.max(offset, 0.0 - offset) / m.tab_w + 0.5).to_u64()
     if offset < 0.0 {
         home - std.num.min(passed, home)
     } else {
@@ -1481,20 +1480,30 @@ test "a dragged tab follows the pointer sideways and stays where the tabs are" {
     assert dragged_left(m, 200.0, w + 50.0) == 200.0 - w
 }
 
-test "a dragged tab lands one further each time its middle passes a neighbour's" {
+test "a dragged tab moves a place once its leading edge passes a neighbour's middle" {
     let m = layout(4u64, 400.0, 0u64)
     assert m.tab_w == 92.0
-    assert landing(m, 1u64, 92.0) == 1u64
-    assert landing(m, 1u64, 92.0 + 91.0) == 1u64
-    assert landing(m, 1u64, 92.0 + 92.0) == 2u64
-    assert landing(m, 1u64, 92.0 - 91.0) == 1u64
-    assert landing(m, 1u64, 0.0) == 0u64
-    assert landing(m, 0u64, 276.0) == 3u64
-    assert landing(m, 3u64, 0.0) == 0u64
+    // To the right from the second place, then a tab's width more for the next.
+    assert landing(m, 1u64, 92.0 + 45.5) == 1u64
+    assert landing(m, 1u64, 92.0 + 46.5) == 2u64
+    assert landing(m, 0u64, 137.5) == 1u64
+    assert landing(m, 0u64, 138.5) == 2u64
+    // The same to the left.
+    assert landing(m, 1u64, 92.0 - 45.5) == 1u64
+    assert landing(m, 1u64, 92.0 - 46.5) == 0u64
+    assert landing(m, 3u64, 138.5) == 2u64
+    assert landing(m, 3u64, 137.5) == 1u64
+    // No further than the ends.
+    assert landing(m, 0u64, 900.0) == 3u64
+    assert landing(m, 3u64, -900.0) == 0u64
 
     // A scrolled strip counts from the tab at its left end.
     let scrolled = layout(6u64, 300.0, 2u64)
-    assert landing(scrolled, 2u64, 0.0) == 2u64
+    assert scrolled.tab_w == 72.0
+    assert landing(scrolled, 3u64, 72.0 + 35.5) == 3u64
+    assert landing(scrolled, 3u64, 72.0 + 36.5) == 4u64
+    assert landing(scrolled, 3u64, 72.0 - 35.5) == 3u64
+    assert landing(scrolled, 3u64, 72.0 - 36.5) == 2u64
     assert landing(scrolled, 0u64, 0.0) == 2u64
     assert landing(scrolled, 5u64, 0.0) == 2u64
 }
@@ -1583,15 +1592,15 @@ test "only the left button moves or ends a drag" {
 
 test "a drag goes on through other clients' changes, unless its tab is closed" {
     let bar = four_tabs()
-    drag_to(mut bar, 138.0, 230.0)
+    drag_to(mut bar, 138.0, 220.0)
 
-    // A tab added, one renamed, and the dragged one moved to the front: 72 points wide each.
+    // A tab added, one renamed, and the dragged one moved to the front: 73.6 points wide each.
     let changed = view_of_ids(.Some("w0"), ["w1", "w0", "w2", "w3", "w4"])
     let _ = State.update(mut bar, changed)
     assert State.dragging(bar)
     let .Some((home, to, _)) = State.lifted(bar) else { assert false; return }
     assert home == 0u64 && to == 2u64
-    let .Some(moved) = left_at(mut bar, ui.engine.EV_UP, 230.0) else { assert false; return }
+    let .Some(moved) = left_at(mut bar, ui.engine.EV_UP, 220.0) else { assert false; return }
     assert moved.window_id == "w1" && (moved.before ?? "") == "w3"
 
     drag_to(mut bar, 36.0, 200.0)
