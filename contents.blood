@@ -23,6 +23,8 @@ pub struct Contents {
     priv splits: brex.splits.Splits = brex.splits.Splits.new(),
     priv tabs_dirty: bool = false,
     priv pointer: (f32, f32),
+    /// Escape ended a drag, so its repeats and release are not the terminal's either.
+    priv escape_taken: bool = false,
 }
 
 /// What the loop must do with an event `Contents.take` saw.
@@ -36,6 +38,8 @@ pub enum Heard {
     Pick,
     /// A press on a block without the focus: focus it, then `feed` it the press.
     FocusBlock(str),
+    /// A tab was dragged to another place: tell Rex.
+    MoveTab(brex.tabbar.Move),
 }
 
 /// Who a pointer event belongs to.
@@ -46,6 +50,8 @@ priv enum Owner {
     Scrollbar,
     /// A block: its scrollbar takes what is on it or dragged from it, its text the rest.
     Block,
+    /// The tab bar, a dragged tab having just been let go in another place.
+    Dropped(brex.tabbar.Move),
 }
 
 pub fn Contents.new() -> Contents {
@@ -137,11 +143,16 @@ pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Even
     now: u64) -> Heard needs { ui.WindowHost } {
     if event.raw.kind == ui.engine.EV_BLUR {
         brex.splits.Splits.set_focus(mut c.splits, mut win, false, now)
+        end_drag(mut c)
     }
     if event.raw.kind == ui.engine.EV_FOCUS {
         brex.splits.Splits.set_focus(mut c.splits, mut win, true, now)
     }
-    if covered { return .Pass }
+    if covered {
+        end_drag(mut c)
+        return .Pass
+    }
+    if take_escape(mut c, event.raw) { return .Done }
 
     match event.decoded {
         .Position { x, y } => {
@@ -154,6 +165,39 @@ pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Even
         }
         _ => .Pass,
     }
+}
+
+/// Lets time pass: ticks the blocks, and scrolls the tab strip under a dragged tab held near one
+/// of its ends.
+pub fn Contents.tick(mut c: Contents, mut win: ui.Window, now: u64) needs { ui.WindowHost } {
+    brex.splits.Splits.tick(mut c.splits, mut win, now)
+    if brex.tabbar.State.tick(mut c.tabs_bar, now) { c.tabs_dirty = true }
+}
+
+priv fn end_drag(mut c: Contents) {
+    if brex.tabbar.State.end_drag(mut c.tabs_bar) { c.tabs_dirty = true }
+}
+
+/// Whether this key event is the Escape that puts a dragged tab back, or the rest of that press.
+priv fn take_escape(mut c: Contents, event: ui.engine.HostEvent) -> bool {
+    let key = event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_KEY_UP
+    if !key || event.a != ui.engine.HOST_KEY_ESCAPE { return false }
+
+    if brex.tabbar.State.dragging(c.tabs_bar) {
+        brex.tabbar.State.cancel_drag(mut c.tabs_bar)
+        c.tabs_dirty = true
+        c.escape_taken = true
+        return true
+    }
+    if !c.escape_taken { return false }
+
+    if event.kind == ui.engine.EV_KEY_UP {
+        c.escape_taken = false
+        return true
+    }
+    // A new press, rather than a repeat, means the release went unseen.
+    if (event.mods & ui.engine.MOD_REPEAT) == 0u32 { c.escape_taken = false }
+    c.escape_taken
 }
 
 /// Gives a key, or a press replayed once its block has the focus, to the blocks at the pointer.
@@ -177,14 +221,18 @@ pub fn Contents.streams(c: Contents, rex: brex.rex.Control, seen: Option<u64>) -
     .Some((version, brex.splits.Splits.descriptors(c.splits, rex)))
 }
 
-/// How long the loop may wait on the blocks: none while the picker holds unsent keys, else the
-/// shortest wait any terminal asks for.
+/// How long the loop may wait: none while the picker holds unsent keys, else the shortest wait
+/// any terminal or a scrolling tab strip asks for.
 pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.LoopWait, now: u64,
     idle_ms: u64) -> u64 {
     if picker_open {
         if brex.splits.Splits.has_unsent_keys(c.splits) { 0u64 } else { idle_ms }
     } else {
-        brex.splits.Splits.loop_wait(c.splits, wait, now)
+        let blocks = brex.splits.Splits.loop_wait(c.splits, wait, now)
+        match brex.tabbar.State.wait_ms(c.tabs_bar, now) {
+            .Some(bar) => std.num.min(blocks, bar),
+            .None => blocks,
+        }
     }
 }
 
@@ -202,10 +250,13 @@ priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window
 priv fn owner(mut c: Contents, kind: u32, button: ui.Button) -> Owner {
     let (x, y) = c.pointer
     match brex.tabbar.State.pointer_event(mut c.tabs_bar, kind, button, x, y) {
-        .Swallowed => {
-            // The release of a press a block took is that block's, wherever it happens.
-            let held = kind == ui.engine.EV_UP && brex.splits.Splits.holds_pointer(c.splits, button)
-            if held { .Block } else { .Bar(.None) }
+        .Swallowed => bar_unless_held(c, kind, button),
+        .Dragged { redraw, dropped } => {
+            if redraw { c.tabs_dirty = true }
+            match dropped {
+                .Some(moved) => .Dropped(moved),
+                .None => bar_unless_held(c, kind, button),
+            }
         }
         .Pressed { redraw, clicked } => {
             if redraw { c.tabs_dirty = true }
@@ -223,6 +274,13 @@ priv fn owner(mut c: Contents, kind: u32, button: ui.Button) -> Owner {
     }
 }
 
+/// The bar's, except the release of a press a block took: that is the block's, wherever it
+/// happens.
+priv fn bar_unless_held(c: Contents, kind: u32, button: ui.Button) -> Owner {
+    let held = kind == ui.engine.EV_UP && brex.splits.Splits.holds_pointer(c.splits, button)
+    if held { .Block } else { .Bar(.None) }
+}
+
 priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.HostEvent, now: u64)
     -> Heard needs { ui.WindowHost } {
     let button = ui.engine.button_from_mods(event.mods)
@@ -233,6 +291,7 @@ priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.Hos
             .Some(brex.tabbar.Clicked.Name) => .Pick,
             .None => .Done,
         },
+        .Dropped(moved) => .MoveTab(moved),
         .Scrollbar => {
             brex.splits.Splits.move_scrollbar(mut c.splits, c.pointer)
             .Done
@@ -251,10 +310,11 @@ priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.Hos
     }
 }
 
-/// Scrolls the tab strip when the pointer is over the bar, and the block under it otherwise.
+/// Scrolls the tab strip when the pointer is over the bar or holds a tab, and the block under it otherwise.
 priv fn handle_wheel(mut c: Contents, mut win: ui.Window, event: ui.engine.HostEvent,
     wheel: brex.input.Wheel, now: u64) needs { ui.WindowHost } {
-    if !brex.tabbar.over(c.pointer.1, c.tabs_bar.height) {
+    let on_bar = brex.tabbar.over(c.pointer.1, c.tabs_bar.height)
+    if !on_bar && !brex.tabbar.State.holds_tab(c.tabs_bar) {
         Contents.feed(mut c, mut win, event, now)
         return
     }
@@ -551,6 +611,142 @@ test "a right or middle release over the tab bar reaches the program that took t
                 test_splits_unsent(s, "b")
             }) == sent
         }
+    }
+}
+
+/// Contents with a terminal that reads all the mouse under a bar 400 points wide with four tabs,
+/// each 92 wide, and more tabs when `ids` has them.
+priv fn contents_with_tabs(mut win: ui.Window, ids: [str])
+    -> brex.contents.Contents needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let t = test_terminal("b", (8, 20))?
+    test_feed(mut t, "\u{1b}[?1003h\u{1b}[?1006h")
+    let contents = contents_showing(mut win, move t, (400.0, 160.0))
+    // The block is in the first tab, so that the terminal stays shown.
+    let view = view_of(2u64, "b", brex.layout.TERMINAL, ["b"])
+    let windows = view.windows ?? []
+    let others = tabs_view(2u64, "w0", ids).windows ?? []
+    windows[0u64].window_id = "w0"
+    for n in 1u64..others.len() { windows.push(others[n].clone()) }
+    view.windows = .Some(move windows)
+    view.active_window_id = .Some("w0")
+    let _ = brex.contents.Contents.follow(mut contents, view, mut win, (400.0, 160.0), 0u64)
+    brex.contents.Contents.resize(mut contents, view, mut win, (400.0, 160.0), false, 0u64)
+    contents
+}
+
+priv fn take_host(mut c: brex.contents.Contents, mut win: ui.Window, event: ui.engine.HostEvent)
+    -> brex.contents.Heard needs { ui.WindowHost } {
+    brex.contents.Contents.take(mut c, mut win, brex.input.decode(event), false, 0u64)
+}
+
+priv fn terminal_got(mut c: brex.contents.Contents) -> str {
+    brex.contents.Contents.with_splits(mut c, |mut s: brex.splits.Splits| test_splits_unsent(s, "b"))
+}
+
+priv fn escape_event(kind: u32, mods: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods, a: ui.engine.HOST_KEY_ESCAPE, b: 0, t_ns: 0u64 }
+}
+
+test "a dragged tab is let go for Rex to move, and no terminal sees the drag" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "contents-tab-drag", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let contents = contents_with_tabs(mut win, ["w0", "w1", "w2", "w3"])?
+        defer contents.close()
+
+        let down = pointer_event(ui.engine.EV_DOWN, 46.0, 12.0)
+        assert take_host(mut contents, mut win, down) is .Done
+        // Down into the terminal, out of the window on every side, and let go there.
+        for (x, y) in [(50.0f32, 100.0f32), (100.0, 60.0), (900.0, 500.0), (-20.0, -20.0), (230.0, 100.0)] {
+            assert take_host(mut contents, mut win, pointer_event(ui.engine.EV_MOVE, x, y)) is .Done
+        }
+        let release = pointer_event(ui.engine.EV_UP, 230.0, 100.0)
+        let .MoveTab(moved) = take_host(mut contents, mut win, release) else { assert false; return }
+        assert moved.window_id == "w0" && (moved.before ?? "") == "w3"
+        assert terminal_got(mut contents) == ""
+
+        // With the button up, the terminal has the pointer again.
+        let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_MOVE, 50.0, 60.0))
+        assert terminal_got(mut contents).starts_with("\u{1b}[<35;")
+    }
+}
+
+test "Escape puts a dragged tab back, and neither it nor the rest of the press reaches a terminal" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "contents-tab-escape", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let contents = contents_with_tabs(mut win, ["w0", "w1", "w2", "w3"])?
+        defer contents.close()
+        let escape = escape_event(ui.engine.EV_KEY, 0u32)
+        let release = pointer_event(ui.engine.EV_UP, 50.0, 60.0)
+
+        let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_DOWN, 46.0, 12.0))
+        // A press that is not yet a drag leaves Escape alone.
+        assert take_host(mut contents, mut win, escape) is .Pass
+        let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_MOVE, 150.0, 60.0))
+
+        for event in [escape, escape_event(ui.engine.EV_KEY, ui.engine.MOD_REPEAT), escape_event(ui.engine.EV_KEY_UP, 0u32),
+            pointer_event(ui.engine.EV_MOVE, 50.0, 60.0), release] {
+            assert take_host(mut contents, mut win, event) is .Done
+        }
+        assert terminal_got(mut contents) == ""
+        assert take_host(mut contents, mut win, escape) is .Pass
+
+        // Escape whose release went unseen does not keep the next one from the terminal.
+        let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_DOWN, 46.0, 12.0))
+        let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_MOVE, 230.0, 12.0))
+        let _ = take_host(mut contents, mut win, escape)
+        assert take_host(mut contents, mut win, escape) is .Pass
+        assert take_host(mut contents, mut win, escape_event(ui.engine.EV_KEY_UP, 0u32)) is .Pass
+    }
+}
+
+test "losing focus, or something covering the blocks, puts a dragged tab back" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "contents-tab-blur", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let contents = contents_with_tabs(mut win, ["w0", "w1", "w2", "w3"])?
+        defer contents.close()
+        let blur = ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let release = pointer_event(ui.engine.EV_UP, 230.0, 12.0)
+
+        for covered in [false, true] {
+            let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_DOWN, 46.0, 12.0))
+            let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_MOVE, 230.0, 12.0))
+            let lost = if covered { release } else { blur }
+            let _ = brex.contents.Contents.take(mut contents, mut win, brex.input.decode(lost), covered, 0u64)
+            assert take_host(mut contents, mut win, release) is .Done
+        }
+    }
+}
+
+test "a held tab keeps the wheel on the bar, and the loop wakes to scroll under it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "contents-tab-scroll", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let contents = contents_with_tabs(mut win, ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"])?
+        defer contents.close()
+        let calm = brex.terminal.LoopWait { drained: true, changed: false }
+        let idle = brex.contents.Contents.wait_ms(contents, false, calm, 250_000_000u64, 1_000u64)
+
+        let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_DOWN, 36.0, 12.0))
+        let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_MOVE, 390.0, 100.0))
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        brex.contents.Contents.tick(mut contents, mut win, 0u64)
+        assert brex.contents.Contents.wait_ms(contents, false, calm, 0u64, 1_000u64) == 250u64
+        brex.contents.Contents.tick(mut contents, mut win, 250_000_000u64)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+
+        assert take_host(mut contents, mut win, scroll_event(0, -640)) is .Done
+        assert brex.contents.Contents.needs_draw(contents)
+        assert terminal_got(mut contents) == ""
+
+        let _ = take_host(mut contents, mut win, pointer_event(ui.engine.EV_UP, 390.0, 100.0))
+        assert brex.contents.Contents.wait_ms(contents, false, calm, 250_000_000u64, 1_000u64) == idle
     }
 }
 
