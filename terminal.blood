@@ -108,6 +108,13 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
         apply_style_faces(mut pane, faces)
 
         rex.own(session, block, true)?
+        let _ = try {
+            rex.set_theme(session, block, rex_theme(pane.snap_theme, pane.theme_kind()))?
+            true
+        } catch {
+            brex.rex.Error.Refused { .. } => false,
+            e => fail e,
+        }
 
         let history: Option<brex.rex.History> = .None
         let (loaded, loaded_title) = load(mut pane, win, mut rex, mut stream, session, block, mut history)?
@@ -485,6 +492,43 @@ priv fn act(mut t: Terminal, win: ui.Window, now: u64, mut actions: Vec<ui.termi
             }
         }
     }
+}
+
+priv fn rex_theme(theme: ui.terminal.Theme, kind: ui.terminal.ThemeKind) -> brex.rex.TerminalTheme {
+    let palette: Vec<str> = []
+    for ix in 0..theme.ansi.len() {
+        palette.push("${ix}=${srgb_hex(theme.ansi[ix])}")
+    }
+    let scheme = match kind {
+        .Dark => "dark",
+        .Light => "light",
+    }
+    return brex.rex.TerminalTheme {
+        foreground: srgb_hex(theme.fg),
+        background: srgb_hex(theme.bg),
+        cursor: srgb_hex(theme.cursor),
+        scheme,
+        palette,
+    }
+}
+
+priv fn srgb_hex(c: ui.terminal.Srgb) -> str {
+    let b = std.bytes.Bytes.with_capacity(7u64)
+    b.push_byte('#')
+    push_hex_byte(mut b, c.r)
+    push_hex_byte(mut b, c.g)
+    push_hex_byte(mut b, c.b)
+    return b.to_str() catch { std.Malformed { .. } => "#000000" }
+}
+
+priv fn push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
+    push_hex_nibble(mut b, (v >> 4u8) & 0x0Fu8)
+    push_hex_nibble(mut b, v & 0x0Fu8)
+}
+
+priv fn push_hex_nibble(mut b: std.bytes.Bytes, v: u8) {
+    let ch: u8 = if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+    b.push_byte(ch)
 }
 
 /// The title a program set in the block when opening it. A refusal or an empty title means no
@@ -1575,6 +1619,114 @@ priv fn optional_test_terminal(block: str) -> Option<brex.terminal.Terminal> nee
     }
     let size = pane.term.size()
     return .Some(brex.terminal.test_make_terminal("s", block, move stream, move pane, move scroll, size))
+}
+
+priv fn header_value(head: str, name: str) -> str {
+    let marker = "${name}: "
+    let start = head.find(marker) catch { std.NotFound { .. } => return "" }
+    let rest = head[start + marker.len() .. head.len()]
+    let end = rest.find("\r\n") catch { std.NotFound { .. } => rest.len() }
+    return rest[0..end].clone()
+}
+
+/// Accepts one data connection and feeds it the welcome and first resize Rex sends.
+priv fn serve_stream(listener: std.os.Fd) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+
+    let request = std.bytes.Bytes.new()
+    while std.bytes.find(request, 0, request.len(), "\r\n\r\n") == request.len() {
+        let got = std.sys.Net.recv(conn, mut request)?
+        if got == 0u64 { return }
+    }
+    let head = std.bytes.to_str(request) ?? ""
+    let accept = http.websocket_accept_key(header_value(head, "Sec-WebSocket-Key"))
+    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    std.sys.Net.send(conn, response)?
+
+    let welcome: [u8; 32] = [0u8; 32]
+    welcome[0] = 0x81u8
+    std.sys.Net.send(conn, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, welcome, .None))?
+    let resize = "\u{1b}_rex1;0;{\"type\":\"resize\",\"cols\":80,\"rows\":24}\u{1b}\\"
+    std.sys.Net.send(conn, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, resize, .None))?
+
+    let sink = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv(conn, mut sink) catch { std.sys.IoError { .. } => return }
+        if got == 0u64 { return }
+        sink.clear()
+    }
+}
+
+/// Answers the requests `Terminal.open` sends, refusing the theme with `code`.
+/// Returns the requests it saw as "method payload".
+priv fn serve_open(server: std.os.Fd, code: str) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    loop {
+        let sent = match next_frame(server) {
+            .Some(sent) => sent,
+            .None => break,
+        }
+        seen.push("${sent.method} ${std.json.encode(sent.payload)}")
+        let id = seen.len()
+        let reply = if sent.method == "com.superlogical.terminal.title" {
+            ok(id, "{\"title\":\"\"}")
+        } else if sent.method == "data.connect" {
+            ok(id, "{\"ticket\":\"dGVzdA\"}")
+        } else if sent.method == "session.own_block" {
+            ok(id, "{}")
+        } else if sent.method == "com.superlogical.terminal.set_theme" {
+            failed(id, code, "theme refused")
+        } else if sent.method == "com.superlogical.terminal.format" {
+            ok(id, "{\"content\":\"\"}")
+        } else {
+            failed(id, "unexpected", sent.method)
+        }
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, reply, .None))?
+        if sent.method == "com.superlogical.terminal.format" { break }
+    }
+    seen
+}
+
+test "a terminal opens and sends the palette when Rex refuses the theme" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("t")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "s")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+
+        let win = ui.Window.open(300.0, 160.0, "open-theme", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert win.is_open()
+        defer win.close()
+        let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+
+        scope {
+            let stream_task: std.tasks.Task<(), std.sys.IoError> = fork { serve_stream(listener)? }
+            let control_task: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { serve_open(server, "unknown_method")? }
+            let opened: Result<Option<brex.terminal.Terminal>, brex.rex.Error> = try brex.terminal.Terminal.open(
+                path, mut win, mut c, "s", "b", faces, brex.terminal.FONT_SIZE)
+            c.close()
+            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move control_task) {
+                .Ok(seen) => seen,
+                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+            }
+            let opened_ok = match opened {
+                .Ok(.Some(t)) => { brex.terminal.Terminal.close(move t); true },
+                .Ok(.None) => false,
+                .Err(_) => false,
+            }
+            match std.tasks.Task.join<(), std.sys.IoError>(move stream_task) {
+                .Ok(_) => {},
+                .Err(_) => assert false,
+            }
+
+            assert opened_ok
+            assert seen.contains("com.superlogical.terminal.set_theme {\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{\"foreground\":\"#e0e4eb\",\"background\":\"#0f1116\",\"cursor\":\"#f0525f\",\"scheme\":\"dark\",\"palette\":[\"0=#2c2d34\",\"1=#f46e73\",\"2=#7dcfa1\",\"3=#edc478\",\"4=#84b0f0\",\"5=#d394d6\",\"6=#85cfda\",\"7=#c6c7cb\",\"8=#80838c\",\"9=#fc9192\",\"10=#97e5b8\",\"11=#fada99\",\"12=#a2c6fb\",\"13=#e4afe6\",\"14=#a5e4ee\",\"15=#f1f2f4\"]}}")
+        }
+    }
 }
 
 test "the terminal fits in the window below the tab bar" {
