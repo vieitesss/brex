@@ -45,5 +45,13 @@ Preconditions:
 - Escape closes the picker when a session is behind it, but closes the whole window when none is.
 - Enter opens the first match. To create `be` while `beta` exists, move down to the create row first.
 - A name that matches a session exactly, including case, has no create row.
-- A killed session can leave the list before the next key arrives, so the refusal message is hard to
-  reach live. Report it as not reached.
+
+## Can't reach
+
+- A refusal of a chosen session can't be forced live: a killed session leaves the list before the
+  next key arrives, and the private server accepts a chosen session before it can refuse. The
+  fake-server tests in `window.blood` ("a refused choice in the app-window picker drops the rest of
+  the batch" and "a refused choice in the overlay keeps the old session and shows the refusal")
+  prove it. Report it as not reached.
+- Keys sent to a stopped brex are lost. Check `$d title` first.
+- Run `$d rex` in the foreground.

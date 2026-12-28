@@ -8,13 +8,15 @@ which one it is in the title.
 
 - `block-split` adds a block and focuses it.
 - `block-focus` moves to the neighbor in a direction.
+- `block-resize` moves the split border next to the focused block one step.
 - `block-zoom` turns zoom on and off in Rex.
 - `block-close` closes the focused block.
 
 ## How to get to it (user POV)
 
 - Press ctrl+shift+w to close the current block.
-- Use the keys the user bound in their Rex config for splitting, moving and zooming.
+- Use the keys the user bound in their Rex config for splitting, moving, resizing and
+  zooming.
 
 ## Driving it with drive
 
@@ -29,11 +31,15 @@ Preconditions:
 - **Click to focus.** Run `$d click 750 200`, then `$d title` and `$d view alpha`. The title says `block 2/3`, and Rex's `focused` changes to that block.
 - **Zoom.** Run `$d key -M ctrl -k space -m ctrl m`, then `$d view alpha` and `$d shot zoom`. `zoomed` equals `focused`, and the shot shows that block filling the window. Repeat the key: `zoomed` is `null` and the other blocks are back.
 - **Close one.** Run `$d key -M ctrl -M shift -k w -m shift -m ctrl`, then `$d title` and `$d shot close`. The title says `/2`, and the shot shows the remaining two blocks.
+- **Split left and up.** On a fresh window: `$d close`; `$d open -s beta`; run `$d key -M ctrl -k space -m ctrl s`. `$d title` says `block 1/2` and the new block is on the left. Then `$d close`; `$d open -s gamma`; run `$d key -M ctrl -k space -m ctrl u`; `$d title` says `block 1/2` with the new block above. `$d view` and `$d shot` show two blocks.
+- **Resize.** Make a horizontal split with `$d key -M ctrl -k space -m ctrl v`, then run the resize binding `$d key -M ctrl -k space -m ctrl -M shift -k l -m shift` (right). Each press moves the nearest border on that axis by 5% of the ratio: `shift+l` and `shift+j` add 0.05, `shift+h` and `shift+k` subtract 0.05. The ratio stays in [0.05, 0.95]: a press at a limit sends nothing, and a ratio another client set outside them moves one step toward the middle, never against the key. Read it with `$d rex api call -s alpha session.view | jq '.windows[0].layers[] | {kind, ratio: .layout.split.ratio}'` and check the shot. With the focused block in a floating layer, the press moves that layer's own border inside its bounds; the tiled border stays put.
+- **Floating block.** Run `$d rex api call -s alpha session.new_layer '{"bounds":[0.2,0.2,0.6,0.6],"focus":true,"layout":{"block":{"flavor":"com.superlogical.terminal.shell"}}}'`. `bounds` is `[x, y, width, height]` as shares of the window. The new block is focused and drawn over the tiled blocks: `$d title` counts it, `$d view alpha` shows the floating layer, and `$d shot` shows it over the window. Split it with the split keys (`ctrl+space` then `v` right, `s` left, `-` down or `u` up), then resize its border with the resize keys as above. `$d click 100 200` focuses the tiled block outside it again.
 
 ## Gotchas
 
 - Split blocks are drawn in their own rectangles. A floating block is drawn in its layer's bounds
   over the tiled blocks (the whole window when the layer has no bounds), and a zoomed block fills
   the window while `$d view` still shows Rex's other blocks.
+- A resize on an axis with no border, or while the tab is zoomed, sends nothing.
 - `--` is needed before `-`, or `wtype` reads it as an option.
 - Closing the only block of a tab closes the tab.
