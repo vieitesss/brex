@@ -149,6 +149,35 @@ pub fn title(program_title: Option<str>, session: str, focused: Focus) -> str {
     "${name} — ${session} · tab ${focused.tab_index}/${focused.tab_count} · block ${focused.block_index}/${focused.block_count}"
 }
 
+/// The direction a resize or split key points.
+@derive(Copy, Eq)
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The axis a direction lies on and whether the key moves toward the end (+1) or start (-1).
+pub fn Direction.axis_and_sign(d: Direction) -> (str, f32) {
+    return match d {
+        .Left => ("horizontal", -1.0),
+        .Right => ("horizontal", 1.0),
+        .Up => ("vertical", -1.0),
+        .Down => ("vertical", 1.0),
+    }
+}
+
+/// The direction name Rex's focus call takes.
+pub fn Direction.name(d: Direction) -> str {
+    return match d {
+        .Left => "left",
+        .Right => "right",
+        .Up => "up",
+        .Down => "down",
+    }
+}
+
 /// The split a resize press moves and the request that carries it out.
 pub struct Resize {
     pub direction: str,
@@ -158,7 +187,7 @@ pub struct Resize {
 }
 
 /// The resize a press makes in the active tab, if the focused block has a border on that axis.
-pub fn resize(view: brex.rex.SessionView, direction: str) -> Option<Resize> {
+pub fn resize(view: brex.rex.SessionView, direction: Direction) -> Option<Resize> {
     let (window, _, _) = active_window(view)?
     if window.zoomed_block_id is .Some(_) || window.tiled_zoomed_block_id is .Some(_) {
         return .None
@@ -404,14 +433,9 @@ priv fn resize_ratio(ratio: f32, delta: f32) -> Option<f32> {
     return .Some(moved)
 }
 
-priv fn resize_layout(tree: brex.rex.Layout, block_id: str, direction: str) -> Option<Resize> {
-    let (axis, delta) = match direction {
-        "left" => ("horizontal", -RESIZE_STEP),
-        "right" => ("horizontal", RESIZE_STEP),
-        "up" => ("vertical", -RESIZE_STEP),
-        "down" => ("vertical", RESIZE_STEP),
-        _ => return .None,
-    }
+priv fn resize_layout(tree: brex.rex.Layout, block_id: str, direction: Direction) -> Option<Resize> {
+    let (axis, sign) = direction.axis_and_sign()
+    let delta = sign * RESIZE_STEP
 
     let border = border_on_side(tree, block_id, axis, true)
         ?? border_on_side(tree, block_id, axis, false)
@@ -1100,13 +1124,13 @@ test "a floating layer's split layout is laid out inside its bounds" {
 
 test "resize moves the nearest horizontal border one step each way" {
     let tree = split_node("horizontal", 0.5, leaf("a"), leaf("b"))
-    let .Some(right) = resize_layout(tree, "a", "right") else { assert false; return }
+    let .Some(right) = resize_layout(tree, "a", Direction.Right) else { assert false; return }
     assert right.direction == "horizontal"
     assert right.before_block_id == "a"
     assert right.after_block_id == "b"
     assert ratio_is(right.ratio, 0.55)
 
-    let .Some(left) = resize_layout(tree, "b", "left") else { assert false; return }
+    let .Some(left) = resize_layout(tree, "b", Direction.Left) else { assert false; return }
     assert left.direction == "horizontal"
     assert left.before_block_id == "a"
     assert left.after_block_id == "b"
@@ -1115,29 +1139,29 @@ test "resize moves the nearest horizontal border one step each way" {
 
 test "resize moves the nearest vertical border and ignores the other axis" {
     let tree = split_node("vertical", 0.5, leaf("a"), leaf("b"))
-    let down = resize_layout(tree, "a", "down") ?? fail_test_resize()
+    let down = resize_layout(tree, "a", Direction.Down) ?? fail_test_resize()
     assert down.direction == "vertical"
     assert down.before_block_id == "a"
     assert down.after_block_id == "b"
     assert ratio_is(down.ratio, 0.55)
 
-    let up = resize_layout(tree, "b", "up") ?? fail_test_resize()
+    let up = resize_layout(tree, "b", Direction.Up) ?? fail_test_resize()
     assert up.direction == "vertical"
     assert ratio_is(up.ratio, 0.45)
 
-    assert resize_layout(tree, "a", "left") is .None
-    assert resize_layout(tree, "a", "right") is .None
+    assert resize_layout(tree, "a", Direction.Left) is .None
+    assert resize_layout(tree, "a", Direction.Right) is .None
 
     let mixed = split_node("horizontal", 0.5,
         leaf("a"),
         split_node("vertical", 0.5, leaf("b"), leaf("c")))
-    let vertical = resize_layout(mixed, "c", "up") ?? fail_test_resize()
+    let vertical = resize_layout(mixed, "c", Direction.Up) ?? fail_test_resize()
     assert vertical.direction == "vertical"
     assert vertical.before_block_id == "b"
     assert vertical.after_block_id == "c"
     assert ratio_is(vertical.ratio, 0.45)
 
-    let horizontal = resize_layout(mixed, "c", "left") ?? fail_test_resize()
+    let horizontal = resize_layout(mixed, "c", Direction.Left) ?? fail_test_resize()
     assert horizontal.direction == "horizontal"
     assert horizontal.before_block_id == "a"
     assert horizontal.after_block_id == "b"
@@ -1148,12 +1172,12 @@ test "resize prefers the border after the focused block when it has one" {
     let tree = split_node("horizontal", 0.6,
         split_node("horizontal", 0.4, leaf("a"), leaf("b")),
         leaf("c"))
-    let after = resize_layout(tree, "b", "right") ?? fail_test_resize()
+    let after = resize_layout(tree, "b", Direction.Right) ?? fail_test_resize()
     assert after.before_block_id == "a"
     assert after.after_block_id == "c"
     assert ratio_is(after.ratio, 0.65)
 
-    let nearest = resize_layout(tree, "a", "right") ?? fail_test_resize()
+    let nearest = resize_layout(tree, "a", Direction.Right) ?? fail_test_resize()
     assert nearest.before_block_id == "a"
     assert nearest.after_block_id == "b"
     assert ratio_is(nearest.ratio, 0.45)
@@ -1161,37 +1185,37 @@ test "resize prefers the border after the focused block when it has one" {
 
 test "resize keeps the ratio between 0.05 and 0.95 and skips a press that cannot move" {
     let high = split_node("horizontal", 0.95, leaf("a"), leaf("b"))
-    assert resize_layout(high, "a", "right") is .None
-    let high_left = resize_layout(high, "a", "left") ?? fail_test_resize()
+    assert resize_layout(high, "a", Direction.Right) is .None
+    let high_left = resize_layout(high, "a", Direction.Left) ?? fail_test_resize()
     assert ratio_is(high_left.ratio, 0.9)
 
     let low = split_node("vertical", 0.05, leaf("a"), leaf("b"))
-    assert resize_layout(low, "a", "up") is .None
-    let low_down = resize_layout(low, "a", "down") ?? fail_test_resize()
+    assert resize_layout(low, "a", Direction.Up) is .None
+    let low_down = resize_layout(low, "a", Direction.Down) ?? fail_test_resize()
     assert ratio_is(low_down.ratio, 0.1)
 
     let near_high = split_node("horizontal", 0.93, leaf("a"), leaf("b"))
-    let clamped_high = resize_layout(near_high, "a", "right") ?? fail_test_resize()
+    let clamped_high = resize_layout(near_high, "a", Direction.Right) ?? fail_test_resize()
     assert ratio_is(clamped_high.ratio, 0.95)
 
     let near_low = split_node("vertical", 0.07, leaf("a"), leaf("b"))
-    let clamped_low = resize_layout(near_low, "a", "up") ?? fail_test_resize()
+    let clamped_low = resize_layout(near_low, "a", Direction.Up) ?? fail_test_resize()
     assert ratio_is(clamped_low.ratio, 0.05)
 }
 
 test "resize never moves a border against a key toward a limit already passed" {
     let high = split_node("horizontal", 0.97, leaf("a"), leaf("b"))
-    assert resize_layout(high, "a", "right") is .None
-    let high_back = resize_layout(high, "a", "left") ?? fail_test_resize()
+    assert resize_layout(high, "a", Direction.Right) is .None
+    let high_back = resize_layout(high, "a", Direction.Left) ?? fail_test_resize()
     assert ratio_is(high_back.ratio, 0.92)
 
     let low = split_node("horizontal", 0.02, leaf("a"), leaf("b"))
-    assert resize_layout(low, "a", "left") is .None
-    let low_back = resize_layout(low, "a", "right") ?? fail_test_resize()
+    assert resize_layout(low, "a", Direction.Left) is .None
+    let low_back = resize_layout(low, "a", Direction.Right) ?? fail_test_resize()
     assert ratio_is(low_back.ratio, 0.07)
 
     let far_high = split_node("horizontal", 0.999, leaf("a"), leaf("b"))
-    let far_back = resize_layout(far_high, "a", "left") ?? fail_test_resize()
+    let far_back = resize_layout(far_high, "a", Direction.Left) ?? fail_test_resize()
     assert ratio_is(far_back.ratio, 0.949)
 }
 
@@ -1203,13 +1227,13 @@ test "resize uses the focused block's own floating layer layout" {
         .Some(split_node("vertical", 0.5, leaf("c"), leaf("d"))),
         [block("c", TERMINAL), block("d", TERMINAL)])
     let view = view_of_layers([tiled, floating], "c")
-    let target = resize(view, "down") ?? fail_test_resize()
+    let target = resize(view, Direction.Down) ?? fail_test_resize()
     assert target.direction == "vertical"
     assert target.before_block_id == "c"
     assert target.after_block_id == "d"
     assert ratio_is(target.ratio, 0.55)
 
-    assert resize(view, "right") is .None
+    assert resize(view, Direction.Right) is .None
 }
 
 test "resize does nothing when the tab is zoomed" {
@@ -1217,15 +1241,15 @@ test "resize does nothing when the tab is zoomed" {
         .Some(split_node("horizontal", 0.5, leaf("a"), leaf("b"))),
         [block("a", TERMINAL), block("b", TERMINAL)])
     let tiled_zoomed = view_with_zoom([tiled.clone()], "a", .Some("a"), .None)
-    assert resize(tiled_zoomed, "right") is .None
+    assert resize(tiled_zoomed, Direction.Right) is .None
 
     let floating_zoomed = view_with_zoom([tiled.clone()], "a", .None, .Some("a"))
-    assert resize(floating_zoomed, "right") is .None
+    assert resize(floating_zoomed, Direction.Right) is .None
 
     let both_zoomed = view_with_zoom([tiled.clone()], "a", .Some("a"), .Some("a"))
-    assert resize(both_zoomed, "right") is .None
+    assert resize(both_zoomed, Direction.Right) is .None
 
-    let open = resize(view_of_layer(tiled, "a", .None), "right") ?? fail_test_resize()
+    let open = resize(view_of_layer(tiled, "a", .None), Direction.Right) ?? fail_test_resize()
     assert open.before_block_id == "a"
 }
 
@@ -1251,7 +1275,7 @@ test "resize finds the focused block in the active tab" {
         windows: .Some([first, second]),
     }
 
-    let target = resize(view, "down") ?? fail_test_resize()
+    let target = resize(view, Direction.Down) ?? fail_test_resize()
     assert target.direction == "vertical"
     assert target.before_block_id == "c"
     assert target.after_block_id == "d"
@@ -1261,13 +1285,13 @@ test "resize does nothing without a focused block, a matching layout, or an axis
     let tiled = tiled_with(
         .Some(split_node("horizontal", 0.5, leaf("a"), leaf("b"))),
         [block("a", TERMINAL), block("b", TERMINAL)])
-    assert resize(view_of_layer(tiled, "", .None), "right") is .None
-    assert resize(view_of_layer(tiled, "c", .None), "right") is .None
-    assert resize(view_of_layer(tiled_with(.None, [block("a", TERMINAL)]), "a", .None), "right") is .None
+    assert resize(view_of_layer(tiled, "", .None), Direction.Right) is .None
+    assert resize(view_of_layer(tiled, "c", .None), Direction.Right) is .None
+    assert resize(view_of_layer(tiled_with(.None, [block("a", TERMINAL)]), "a", .None), Direction.Right) is .None
     let no_window = brex.rex.SessionView { active_window_id: .None, windows: .Some([]) }
-    assert resize(no_window, "right") is .None
+    assert resize(no_window, Direction.Right) is .None
 
-    let open = resize(view_of_layer(tiled, "a", .None), "right") ?? fail_test_resize()
+    let open = resize(view_of_layer(tiled, "a", .None), Direction.Right) ?? fail_test_resize()
     assert open.before_block_id == "a"
 }
 
