@@ -20,13 +20,19 @@ Each `RUN=NAME` is a separate instance, so independent checks can run in paralle
 
 ## Launch
 
-    $d up            # builds this checkout, starts sway, mouse and server, then runs doctor
-    $d new alpha     # creates a session and waits for its prompt
-    $d open -s alpha # opens the window
+    $d up               # builds this checkout, starts sway, mouse and server, then runs doctor
+    $d up --user-fonts  # the same, with the user's fontconfig settings in the private home
+    $d new alpha        # creates a session and waits for its prompt
+    $d open -s alpha    # opens the window
 
 Ready means `up` exits 0 and `open` prints a title such as
 `Window 17ffe115 — alpha · tab 1/1 · block 1/1`. There are no sessions until you create one.
 One window per instance: `$d close` before the next `open`.
+
+`up` prints the font `monospace` resolved to and records it in the evidence's `revision.txt`.
+Without `--user-fonts` the private home has no fontconfig, so `monospace` resolves to the system
+default; with it, `up` copies the user's font settings, following symlinks, and stops if there
+are none.
 
 After editing a `.blood` file, run `$d down` and `$d up` again: the instance keeps its old build.
 
@@ -43,6 +49,7 @@ the window is open if you opened one (it fails if brex has since quit, even on p
 Read the matching file in [features/](features/README.md) and follow it. The basics:
 
     $d key "echo hi" -k Return                          # type into the window
+    $d key "printf '\ue0b0\n'" -k Return                # print an icon with its printf escape
     $d key -M ctrl -M shift -k t -m shift -m ctrl       # ctrl+shift+t
     $d key -M ctrl -k space -m ctrl v                   # ctrl+space, then v
     $d click 984 12                                     # the + button
@@ -50,6 +57,9 @@ Read the matching file in [features/](features/README.md) and follow it. The bas
     $d view alpha                                       # the same facts, from Rex
     $d capture alpha                                    # the terminal's text, from Rex
     $d shot NAME                                        # screenshot; read the PNG
+
+`$d key` cannot type an icon character such as U+E0B0 directly: zsh's line editor shows it as
+`<b0>`. Print it with `printf` and its `\u` escape instead, as above.
 
 `$d click` and `$d pointer move` use the output's current size, so resizing the hidden output
 with `swaymsg output ...` needs no scaling. `$d title`, `$d app-id` and `$d doctor` also find
