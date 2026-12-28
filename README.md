@@ -61,6 +61,12 @@ mise run install                      # build this checkout and install it in ~/
 
 The commit hook checks the working tree, not only what is staged.
 
+brex uses a [fork of Blood](https://github.com/vieitesss/blood) (`linux-text-fixes`) for two Linux text
+fixes: fallback to other installed fonts for missing characters, and drawing at every size with bitmap
+fonts. To move to a new Blood release, rebase the two commits onto the new tag, push, change the pinned
+commit in `package.blood`, then run `blood pkg lock`. brex returns to the official packages once Blood
+has both fixes.
+
 To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.1.0`.
 
 ## License
