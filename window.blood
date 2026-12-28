@@ -1071,36 +1071,26 @@ priv enum BarPointer {
     Click(Taken),
 }
 
-/// Gives one pointer event over the tab bar to the bar, then routes it to the block when a drag
-/// started there.
+/// Gives one pointer event over the tab bar to the bar; everything else goes to the blocks.
 fn tabbar_pointer(mut splits: brex.splits.Splits, mut bar: brex.tabbar.State,
-    kind: u32, button: ui.Button, pointer: (f32, f32)) -> BarPointer
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    kind: u32, button: ui.Button, pointer: (f32, f32)) -> BarPointer {
     let (px, py) = pointer
     match brex.tabbar.State.pointer_event(mut bar, kind, button, px, py) {
-        .Swallowed => return .Handled,
+        .Swallowed => .Handled,
         .Moved { redraw } => {
             if redraw { brex.splits.Splits.request_redraw(mut splits) }
+            .Pass
         }
         .Pressed { redraw, clicked } => {
             if redraw { brex.splits.Splits.request_redraw(mut splits) }
-            if brex.splits.Splits.pointer_to_bar(mut splits, kind, px, py) { return .Handled }
             match clicked {
-                .Some(brex.tabbar.Clicked.Tab(window_id)) => return .Click(Taken.SelectTab(window_id)),
-                .Some(brex.tabbar.Clicked.Plus) => return .Click(Taken.NewTab),
-                .Some(brex.tabbar.Clicked.Name) => return .Click(Taken.Pick),
-                .None => {}
+                .Some(brex.tabbar.Clicked.Tab(window_id)) => .Click(Taken.SelectTab(window_id)),
+                .Some(brex.tabbar.Clicked.Plus) => .Click(Taken.NewTab),
+                .Some(brex.tabbar.Clicked.Name) => .Click(Taken.Pick),
+                .None => .Handled,
             }
-            return .Handled
         }
     }
-    if brex.tabbar.over(py) {
-        if brex.splits.Splits.pointer_to_bar(mut splits, kind, px, py) { return .Handled }
-        if !brex.splits.Splits.holds_text_pointer(splits) { return .Handled }
-        return .Pass
-    }
-    if brex.splits.Splits.pointer_to_bar(mut splits, kind, px, py) { return .Handled }
-    return .Pass
 }
 
 /// The pane sends no messages: we hand it every event ourselves.
@@ -3032,7 +3022,7 @@ priv fn take_in(mut t: brex.terminal.Terminal, mut bar: brex.tabbar.State,
         }],
         lines: [],
     }
-    let holding_pointer = brex.terminal.Terminal.holds_text_pointer(t) || test_bar_dragging(t)
+    let holding_pointer = test_holds_text_pointer(t) || test_bar_captured(t)
     let splits = brex.splits.Splits.new()
     let _ = brex.splits.Splits.update(mut splits, mut win, placed, 0u64)
     brex.splits.Splits.add(mut splits, mut win, move t, 0u64)
@@ -3176,7 +3166,7 @@ test "a press on the tab bar does nothing and never reaches the pane" {
 
         test_clear_redraw(mut t)
         let _ = take_pointer(mut t, (300.0, 160.0), events)
-        assert !t.holds_text_pointer()
+        assert !test_holds_text_pointer(t)
         assert !test_has_selection(t)
         assert !t.needs_redraw()
         assert !test_used(t)
@@ -3252,10 +3242,10 @@ test "a drag leaving the terminal rectangle still reaches it until release" {
         let bar = empty_bar(window.0, 30.0)
 
         let _ = take_in(mut t, mut bar, window, rect, [pointer_event(ui.engine.EV_DOWN, start_x, start_y)])
-        assert t.holds_text_pointer()
+        assert test_holds_text_pointer(t)
 
         let _ = take_in(mut t, mut bar, window, rect, [pointer_event(ui.engine.EV_MOVE, outside_x, outside_y)])
-        assert t.holds_text_pointer()
+        assert test_holds_text_pointer(t)
         match test_selection_points(t) {
             .Some(((anchor_row, anchor_col), (focus_row, focus_col))) => {
                 assert anchor_row == row && anchor_col == col
@@ -3265,7 +3255,7 @@ test "a drag leaving the terminal rectangle still reaches it until release" {
         }
 
         let _ = take_in(mut t, mut bar, window, rect, [pointer_event(ui.engine.EV_MOVE, 5.0, bar_y)])
-        assert t.holds_text_pointer()
+        assert test_holds_text_pointer(t)
         match test_selection_points(t) {
             .Some((_, (focus_row, focus_col))) => {
                 assert focus_row == 0u64
@@ -3275,8 +3265,29 @@ test "a drag leaving the terminal rectangle still reaches it until release" {
         }
 
         let _ = take_in(mut t, mut bar, window, rect, [pointer_event(ui.engine.EV_UP, outside_x, outside_y)])
-        assert !t.holds_text_pointer()
+        assert !test_holds_text_pointer(t)
         assert test_has_selection(t)
+    }
+}
+
+test "a press in a program that reads the mouse keeps its release over the tab bar" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let t = test_terminal("b", (8, 20))?
+        defer t.close()
+        test_feed(mut t, "\u{1b}[?1002h\u{1b}[?1006h")
+
+        let start: (f32, f32) = (30.0, 60.0)
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        let events: Vec<ui.engine.HostEvent> = [
+            pointer_event(ui.engine.EV_DOWN, start.0, start.1),
+            pointer_event(ui.engine.EV_MOVE, 75.0, bar_y),
+            pointer_event(ui.engine.EV_UP, 75.0, bar_y),
+        ]
+        let _ = take_pointer(mut t, (300.0, 160.0), events)
+
+        let text = test_unsent_text(t)
+        assert text.contains("\u{1b}[<0;")
+        assert text.ends_with("m")
     }
 }
 
@@ -3448,7 +3459,7 @@ test "right and middle clicks over the tab bar never reach the terminal" {
                 let _ = take_pointer_bar(mut t, mut bar, window, [down, up])
                 assert !test_used(t)
                 assert !t.needs_redraw()
-                assert !t.holds_text_pointer()
+                assert !test_holds_text_pointer(t)
                 assert !test_has_selection(t)
             }
         }
@@ -3502,7 +3513,7 @@ test "a pane drag passes over the session name and keeps going" {
         }
 
         let _ = take_pointer_bar(mut t, mut bar, window, [pointer_event(ui.engine.EV_UP, 5.0, bar_y)])
-        assert !t.holds_text_pointer()
+        assert !test_holds_text_pointer(t)
         assert test_has_selection(t)
     }
 }
@@ -3591,7 +3602,7 @@ test "a pane drag keeps going across the tab bar until release" {
         }
 
         let _ = take_pointer(mut t, window, [pointer_event(ui.engine.EV_UP, end_x, bar_y)])
-        assert !t.holds_text_pointer()
+        assert !test_holds_text_pointer(t)
         assert test_has_selection(t)
     }
 }
