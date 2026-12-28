@@ -39,5 +39,6 @@ Preconditions:
 
 - With one tab the bar still shows, and the tab fills it. Tabs share the width evenly, so x depends on
   how many there are: with three, the first ends near x 322.
-- Ending the last tab's program returns to the session picker. The empty session stays in `$d rex ls`.
+- Ending the last tab's program (or closing it) destroys the session in Rex when no detached block remains, and the window moves to another session instead of the picker. It opens the latest session shown earlier in this window that Rex still has, else the session after the ended one in Rex's order wrapping around, else a new session named by Rex. A session that ended leaves the window's visit order even if Rex still has a detached block. The picker returns only when brex created that session within two seconds, the picker was already open, or creating a session was refused.
+- Keys, text, and paste typed as brex opens the next session by itself are thrown away until the new session is on screen plus 300 ms. A key held through the change does not repeat into the new session, and releasing it leaves no modifier stuck. Resize, focus, closing the window, and the pointer still work during that time. User switches and the picker are unchanged.
 - Focus is shared by every client of the session. Another client, `$d rex` included, can move it.

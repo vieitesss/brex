@@ -110,6 +110,7 @@ priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Contro
         enter_full_picker(mut shell.picker, mut win, mut rex, .None, brex.session_picker.LeftSession.Keep, shell.input.size().1)?
     }
     shell.visible = true
+    let visits: Vec<str> = []
 
     loop {
         match move next {
@@ -117,13 +118,34 @@ priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Contro
             .Picker => {
                 next = run_picker(mut win, mut rex, mut poll, mut shell.picker, mut shell.input, mut scene, mut watches)?
             }
-            .Session { session_id, session_label, view, window_seen, from, pending } => {
+            .Session { session_id, session_label, view, window_seen, from, pending, created_at, after_end } => {
+                visits = record_visit(visits, session_id)
                 remember(places.last_file, session_id)
-                next = run_session_next(session_id, session_label, places.socket, mut win, mut rex, view,
-                    mut shortcuts, mut poll, window_seen, from, mut shell, mut scene, move pending)?
+                let left = session_id.clone()
+                let step = run_session_next(session_id, session_label, places.socket, mut win, mut rex, view,
+                    mut shortcuts, mut poll, window_seen, from, visits, after_end, created_at,
+                    mut shell, mut scene, move pending)?
+                if step.ended { visits = remove_visit(visits, left) }
+                next = step.next
             }
         }
     }
+}
+
+/// Adds a shown session at the end of the visit order, keeping each session once.
+priv fn record_visit(visits: Vec<str>, session_id: str) -> Vec<str> {
+    let kept = remove_visit(visits, session_id)
+    kept.push(session_id.clone())
+    kept
+}
+
+/// Removes a session from the visit order, even if Rex still has it with a detached block.
+priv fn remove_visit(visits: Vec<str>, session_id: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for visit in visits {
+        if visit != session_id { kept.push(visit.clone()) }
+    }
+    kept
 }
 
 /// Saves the last session. A failure only costs the next start its session, so it is reported
@@ -143,13 +165,13 @@ priv fn first_shown(places: Places, mut rex: brex.rex.Control, wanted: Wanted, w
         .Named { session, window } => {
             let id = session_named(mut rex, session)?
             let view = view_for_window(mut rex, id, window)?
-            WindowNext.Session { session_id: id, session_label: session.clone(), view, window_seen, from: .Named, pending: [] }
+            WindowNext.Session { session_id: id, session_label: session.clone(), view, window_seen, from: .Named, pending: [], created_at: .None, after_end: false }
         }
         .Last => {
             let last = last_session(places.last_file, mut rex)? ?? return WindowNext.Picker
             match brex.session_picker.open_session(last.session_id, last.label, .None, mut rex)? {
                 .Opened { session_id, label, view } =>
-                    WindowNext.Session { session_id, session_label: label, view, window_seen, from: .Picker, pending: [] },
+                    WindowNext.Session { session_id, session_label: label, view, window_seen, from: .Picker, pending: [], created_at: .None, after_end: false },
                 .Refused { .. } => WindowNext.Picker, // it ended between the list and the attach
             }
         }
@@ -286,6 +308,155 @@ test "the picker shows when there is no last session, or it is gone" {
         brex.last.save(SAVED, "s1")?
         assert brex.window.shown_name(brex.window.first_shown(test_places(), mut c, .Last, false)?) == "[picker]"
     }
+}
+
+test "the next session is remembered and keeps the window size, while keys typed meanwhile do not reach the old one" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let view1 = "{\"revision\":1,\"session_id\":\"s1\",\"label\":\"one\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"w1\",\"label\":\"\",\"layers\":[{\"layer_id\":\"l1\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let view2 = "{\"revision\":1,\"session_id\":\"s2\",\"label\":\"two\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"w2\",\"label\":\"\",\"layers\":[{\"layer_id\":\"l2\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let view3 = "{\"revision\":1,\"session_id\":\"s3\",\"label\":\"quiet-meadow\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"w3\",\"label\":\"\",\"layers\":[{\"layer_id\":\"l3\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let two = "{\"sessions\":[{\"session_id\":\"s1\",\"label\":\"s1\"},{\"session_id\":\"s2\",\"label\":\"s2\"}]}"
+        let one = "{\"sessions\":[{\"session_id\":\"s2\",\"label\":\"s2\"}]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"bindings\":[],\"actions\":[],\"config\":{\"hash\":\"h\"}}"),
+            ok(2, two),
+            ok(3, "{\"view\":$view1}"),
+            ok(4, "{\"blocks\":[]}"),
+            ok(5, two),
+            ok(6, "{}"),
+            ok(7, "{\"view\":$view2}"),
+            ok(8, "{\"blocks\":[]}"),
+            ok(9, one),
+            ok(10, "{}"),
+            ok(11, "{\"session_id\":\"s3\"}"),
+            ok(12, "{\"view\":$view3}"),
+            ok(13, "{\"blocks\":[]}"),
+            ok(14, "{}"),
+            ok(15, "{\"sessions\":[]}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.open(300.0, 160.0, "loop", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
+        defer scene.close()
+        let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), faces, visible: true }
+        let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
+        brex.last.save(SAVED, "old")?
+
+        let letter: u8 = 'x'
+        assert win.post_event(ui.engine.EV_TEXT, 0u32, 0, letter.to_i32())
+        assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let opening = brex.window.Wanted.Named { session: "s1", window: .None }
+        brex.window.window_loop(places, mut win, mut c, mut scene, mut shell, mut opening)?
+
+        assert brex.last.read(SAVED) == .Some("s3")
+        assert shell.input.size() == (300.0, 160.0)
+        let .Some(initial) = next_frame(server) else { assert false; return }
+        assert initial.method == "client.keymap"
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"s1\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s1\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s1\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"s2\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s2\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s2\"}")
+        expect_sent(server, "session.create", "{\"label\":\"\",\"initial_windows\":[{\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}]}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"s3\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s3\"}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s3\"}")
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        assert c.next_id == 16u64
+        assert brex.session_picker.OpenPicker.state(shell.picker).text == "x"
+    }
+}
+
+test "three ended sessions move through visits in order even when Rex still lists the earlier ones" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let view_a = "{\"revision\":1,\"session_id\":\"a\",\"label\":\"one\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wa\",\"label\":\"\",\"layers\":[{\"layer_id\":\"la\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let view_b = "{\"revision\":1,\"session_id\":\"b\",\"label\":\"two\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wb\",\"label\":\"\",\"layers\":[{\"layer_id\":\"lb\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let view_c = "{\"revision\":1,\"session_id\":\"c\",\"label\":\"three\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wc\",\"label\":\"\",\"layers\":[{\"layer_id\":\"lc\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let view_d = "{\"revision\":1,\"session_id\":\"d\",\"label\":\"four\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wd\",\"label\":\"\",\"layers\":[{\"layer_id\":\"ld\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
+        let all = "{\"sessions\":[{\"session_id\":\"a\",\"label\":\"one\"},{\"session_id\":\"b\",\"label\":\"two\"},{\"session_id\":\"c\",\"label\":\"three\"}]}"
+        let only_c = "{\"sessions\":[{\"session_id\":\"c\",\"label\":\"three\"}]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"bindings\":[],\"actions\":[],\"config\":{\"hash\":\"h\"}}"),
+            ok(2, all),
+            ok(3, "{\"view\":$view_a}"),
+            ok(4, "{\"blocks\":[]}"),
+            ok(5, all),
+            ok(6, "{}"),
+            ok(7, "{\"view\":$view_b}"),
+            ok(8, "{\"blocks\":[]}"),
+            ok(9, all),
+            ok(10, "{}"),
+            ok(11, "{\"view\":$view_c}"),
+            ok(12, "{\"blocks\":[]}"),
+            ok(13, only_c),
+            ok(14, "{}"),
+            ok(15, "{\"session_id\":\"d\"}"),
+            ok(16, "{\"view\":$view_d}"),
+            ok(17, "{\"blocks\":[]}"),
+            ok(18, "{}"),
+            ok(19, "{\"sessions\":[]}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.open(300.0, 160.0, "loop order", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
+        defer scene.close()
+        let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), faces, visible: true }
+        let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
+        assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let opening = brex.window.Wanted.Named { session: "one", window: .None }
+        brex.window.window_loop(places, mut win, mut c, mut scene, mut shell, mut opening)?
+
+        let .Some(initial) = next_frame(server) else { assert false; return }
+        assert initial.method == "client.keymap"
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"a\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"a\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"a\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"b\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"b\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"b\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"c\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"c\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"c\"}")
+        expect_sent(server, "session.create", "{\"label\":\"\",\"initial_windows\":[{\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}]}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"d\"}")
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"d\"}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"d\"}")
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        assert brex.last.read(SAVED) == .Some("d")
+    }
+}
+
+test "visit order keeps each session once, latest last, and drops one that ended" {
+    let visits: Vec<str> = []
+    visits = brex.window.record_visit(visits, "a")
+    visits = brex.window.record_visit(visits, "b")
+    visits = brex.window.record_visit(visits, "c")
+    assert std.text.join(visits, ",") == "a,b,c"
+
+    visits = brex.window.record_visit(visits, "a")
+    assert std.text.join(visits, ",") == "b,c,a"
+
+    visits = brex.window.remove_visit(visits, "c")
+    assert std.text.join(visits, ",") == "b,a"
+
+    visits = brex.window.record_visit(visits, "d")
+    assert std.text.join(visits, ",") == "b,a,d"
 }
 
 test "a named session that doesn't exist is an error" {

@@ -3,6 +3,10 @@ namespace brex.window
 
 priv const FRAME_NS: u64 = 8_000_000
 priv const MAX_WAIT_MS: u64 = 1_000
+priv const CREATED_EMPTY_NS: u64 = 2_000_000_000
+/// A key typed as one session ends can reach the next before the user notices. Wait about the
+/// time a person needs to notice after the new session is shown before accepting keys.
+priv const AUTO_OPEN_QUIET_NS: u64 = 300_000_000
 priv const OPEN_W: f32 = 800.0
 priv const OPEN_H: f32 = 600.0
 priv const FONT_STEP_PT: f32 = 1.0
@@ -90,6 +94,7 @@ priv struct SessionState {
     view: brex.rex.SessionView,
     shown: str,
     tabs_bar: brex.tabbar.State = brex.tabbar.State.new(),
+    after_end: bool = false, // opened by brex after another session ended
 }
 
 /// The session a switch will open, and the actions queued behind it.
@@ -115,6 +120,7 @@ priv enum SessionOutcome {
     Continue,
     Switch(SwitchTarget),
     Gone,
+    Emptied,
     Closed,
 }
 
@@ -258,7 +264,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
 
     let again = true
     while again {
-        if brex.layout.total_blocks(live.state.view) == 0u64 { return .Gone }
+        if brex.layout.total_blocks(live.state.view) == 0u64 { return .Emptied }
 
         let now = std.sys.Clock.now()
         let (shown_count, missing) = relayout(mut live, mut win, input.size(), now)
@@ -434,16 +440,26 @@ priv enum WindowNext {
         window_seen: bool,
         from: SessionFrom,
         pending: Vec<brex.rex.ClientAction>,
+        created_at: Option<u64>,
+        after_end: bool, // brex opened this session by itself after one ended
     },
     Quit,
+}
+
+/// What one session run leaves for the app window: what to show next, and whether the shown
+/// session ended.
+priv struct AfterSession {
+    next: WindowNext,
+    ended: bool,
 }
 
 /// Runs one session and returns what the window shows next.
 priv fn run_session_next(session: str, session_label: str, path: str, mut win: ui.Window,
     mut rex: brex.rex.Control, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
     mut poll: brex.rex.ControlPoll, window_seen: bool, from: SessionFrom,
+    visits: Vec<str>, after_end: bool, created_at: Option<u64>,
     mut shell: Shell, mut scene: ui.Scene<Nothing>,
-    move pending: Vec<brex.rex.ClientAction>) -> WindowNext
+    move pending: Vec<brex.rex.ClientAction>) -> AfterSession
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
     let state = SessionState {
@@ -452,6 +468,7 @@ priv fn run_session_next(session: str, session_label: str, path: str, mut win: u
         label: session_label.clone(),
         view: view.clone(),
         shown: "",
+        after_end,
     }
     let overlay: Option<brex.session_picker.OpenPicker> = .None
     let outcome = try {
@@ -465,17 +482,52 @@ priv fn run_session_next(session: str, session_label: str, path: str, mut win: u
             enter_full_picker(mut shell.picker, mut win, mut rex, .Some(session.clone()), brex.session_picker.LeftSession.Detach, shell.input.size().1)?
             shell.picker.refuse("open", code, message, shell.input.size().1)
             shell.picker.resize(mut scene, shell.input.size())
-            return WindowNext.Picker
+            return AfterSession { next: WindowNext.Picker, ended: false }
         }
         e => fail e,
     }
-    next_from_outcome(mut win, mut rex, mut shell.picker, mut scene, session, mut overlay, shell.input.size(), outcome)?
+    let ended = outcome is .Gone || outcome is .Emptied
+    let next = next_from_outcome(mut win, mut rex, mut shell.picker, mut scene, session, visits, created_at,
+        mut overlay, shell.input.size(), outcome)?
+    AfterSession { next, ended }
+}
+
+/// Sessions to try in order after one ends: the latest visited one Rex still has, else the one
+/// after the removed session in Rex's order wrapping around, then the rest cyclically. The
+/// removed session is never included.
+priv fn next_sessions(sessions: Vec<brex.rex.Session>, visits: Vec<str>, removed: str)
+    -> Vec<brex.rex.Session> {
+    let start = 0u64
+    let found = false
+    let visit_count = visits.len()
+    for offset in 0..visit_count {
+        let wanted = visits[visit_count - 1u64 - offset]
+        if wanted != removed {
+            for n in 0..sessions.len() {
+                if sessions[n].session_id == wanted { start = n; found = true; break }
+            }
+        }
+        if found { break }
+    }
+    if !found {
+        for n in 0..sessions.len() {
+            if sessions[n].session_id == removed { start = (n + 1u64) % sessions.len(); break }
+        }
+    }
+
+    let ordered: Vec<brex.rex.Session> = []
+    for offset in 0..sessions.len() {
+        let session = sessions[(start + offset) % sessions.len()]
+        if session.session_id != removed { ordered.push(session.clone()) }
+    }
+    ordered
 }
 
 priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
     mut picker: brex.session_picker.OpenPicker, mut scene: ui.Scene<Nothing>, session_id: str,
+    visits: Vec<str>, created_at: Option<u64>,
     mut overlay: Option<brex.session_picker.OpenPicker>, size: (f32, f32), move outcome: SessionOutcome) -> WindowNext
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     match outcome {
         .Continue => {
@@ -489,18 +541,150 @@ priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
             window_seen: true,
             from: .Picker,
             pending: target.pending,
+            created_at: .None,
+            after_end: false,
         },
-        .Gone => {
-            let held = std.mem.replace(mut overlay, .None)
-            match held {
-                .Some(kept) => picker.adopt(move kept)
-                .None => picker.reset(size.1)
-            }
-            picker.resize(mut scene, size)
+        .Closed => WindowNext.Quit,
+        .Gone => leave_session(mut win, mut rex, mut picker, mut scene, session_id, visits, created_at,
+            mut overlay, size, false)?,
+        .Emptied => leave_session(mut win, mut rex, mut picker, mut scene, session_id, visits, created_at,
+            mut overlay, size, true)?,
+    }
+}
+
+priv enum AfterEnd {
+    Opened {
+        session_id: str,
+        label: str,
+        view: brex.rex.SessionView,
+        created_at: Option<u64>,
+    },
+    Refused { action: str, code: str, message: str },
+}
+
+/// Removes the session when it has no block left, then opens another session, or returns to the
+/// picker when one is open, when a session brex made just ended, or when creating is refused.
+priv fn leave_session(mut win: ui.Window, mut rex: brex.rex.Control,
+    mut picker: brex.session_picker.OpenPicker, mut scene: ui.Scene<Nothing>, session_id: str,
+    visits: Vec<str>, created_at: Option<u64>,
+    mut overlay: Option<brex.session_picker.OpenPicker>, size: (f32, f32), emptied: bool) -> WindowNext
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let destroy = if emptied {
+        match list_blocks_or_lost(mut rex, session_id)? {
+            .Some(blocks) => blocks.is_empty(),
+            .None => false,
+        }
+    } else {
+        false
+    }
+    let now = std.sys.Clock.now()
+    let quick = emptied && created_at is .Some(at) && now >= at && now - at < CREATED_EMPTY_NS
+    let stay_picker = overlay is .Some(_) || quick
+
+    let sessions: Vec<brex.rex.Session> = if stay_picker {
+        []
+    } else {
+        rex.sessions()?
+    }
+    if destroy { destroy_forgetting_lost(mut rex, session_id)? }
+
+    if stay_picker {
+        let held = std.mem.replace(mut overlay, .None)
+        match held {
+            .Some(kept) => picker.adopt(move kept)
+            .None => picker.reset(size.1)
+        }
+        picker.resize(mut scene, size)
+        enter_full_picker(mut picker, mut win, mut rex, .Some(session_id.clone()), brex.session_picker.LeftSession.Detach, size.1)?
+        return WindowNext.Picker
+    }
+
+    let still_exists = !destroy && sessions.any { s => s.session_id == session_id }
+    let from: Option<str> = if still_exists { .Some(session_id.clone()) } else { .None }
+    match open_after_end(mut rex, move sessions, visits, session_id, from)? {
+        AfterEnd.Opened { session_id: next_id, label, view, created_at: next_at } => WindowNext.Session {
+            session_id: next_id,
+            session_label: label,
+            view,
+            window_seen: true,
+            from: .Picker,
+            pending: [],
+            created_at: next_at,
+            after_end: true,
+        },
+        AfterEnd.Refused { action, code, message } => {
+            picker.reset(size.1)
             enter_full_picker(mut picker, mut win, mut rex, .Some(session_id.clone()), brex.session_picker.LeftSession.Detach, size.1)?
+            picker.refuse(action, code, message, size.1)
+            picker.resize(mut scene, size)
             WindowNext.Picker
         }
-        .Closed => WindowNext.Quit,
+    }
+}
+
+priv fn list_blocks_or_lost(mut rex: brex.rex.Control, session_id: str) -> Option<Vec<brex.rex.ListedBlock>>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    try {
+        .Some(rex.list_blocks(session_id)?)
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            if code == "session_not_found" || code == "conflict" {
+                .None
+            } else {
+                fail brex.rex.Error.Refused { code, message }
+            }
+        }
+        e => fail e,
+    }
+}
+
+priv fn destroy_forgetting_lost(mut rex: brex.rex.Control, session_id: str) -> ()
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    try {
+        rex.destroy_session(session_id)?
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            if code != "session_not_found" && code != "conflict" {
+                fail brex.rex.Error.Refused { code, message }
+            }
+        }
+        e => fail e,
+    }
+}
+
+/// Opens the first session that accepts in Rex's order, or asks Rex to name a new one when none
+/// opens.
+priv fn open_after_end(mut rex: brex.rex.Control, move sessions: Vec<brex.rex.Session>,
+    visits: Vec<str>, removed: str, from: Option<str>) -> AfterEnd
+    needs { std.sys.Clock, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    for candidate in move next_sessions(sessions, visits, removed) {
+        let candidate_id = candidate.session_id.clone()
+        let candidate_label = candidate.label.clone()
+        match brex.session_picker.open_session(candidate_id, candidate_label, from, mut rex)? {
+            brex.session_picker.ChoiceOutcome.Opened { session_id, label, view } =>
+                return AfterEnd.Opened { session_id, label, view, created_at: .None },
+            brex.session_picker.ChoiceOutcome.Refused { .. } => {}
+        }
+    }
+
+    let created = try {
+        rex.create_session("", brex.actions.shell_layout(.None))?
+    } catch {
+        brex.rex.Error.Refused { code, message } =>
+            return AfterEnd.Refused { action: "create", code, message },
+        e => fail e,
+    }
+    let created_at = std.sys.Clock.now()
+    match brex.session_picker.open_session(created, "", from, mut rex)? {
+        brex.session_picker.ChoiceOutcome.Opened { session_id, view, .. } => AfterEnd.Opened {
+            session_id,
+            label: view.label.clone(),
+            view,
+            created_at: .Some(created_at),
+        },
+        brex.session_picker.ChoiceOutcome.Refused { code, message, .. } =>
+            AfterEnd.Refused { action: "open", code, message },
     }
 }
 
@@ -653,6 +837,7 @@ priv fn run_queued(mut live: Live, mut win: ui.Window, mut input: Input,
                 return .Switch(target)
             }
             .Gone => return .Gone,
+            .Emptied => return .Emptied,
             .Closed => return .Closed,
         }
         at += 1u64
@@ -731,6 +916,8 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
                         window_seen: true,
                         from: .Picker,
                         pending: [],
+                        created_at: .None,
+                        after_end: false,
                     }
                 }
             }
@@ -788,6 +975,7 @@ priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.
     // and do it before anything reads the window size.
     input.reset_session()
     if window_seen { input.mark_reported() }
+    let after_end = state.after_end
 
     let first: FirstStart = if window_seen {
         state.view = open_first_tab(mut rex, state.session, state.view)?
@@ -848,6 +1036,7 @@ priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.
     }
     brex.splits.Splits.request_redraw(mut live.splits)
     win.set_visible(true)
+    if after_end { input.quiet_for_new_session(std.sys.Clock.now()) }
     let drawn_at: u64 = 0
     let queued = pending
     let outcome = loop {
@@ -1032,7 +1221,7 @@ fn tabbar_pointer(mut splits: brex.splits.Splits, mut bar: brex.tabbar.State,
 }
 
 /// The pane sends no messages: we hand it every event ourselves.
-@derive(Copy) priv enum Nothing { Never }
+@derive(Copy) pub enum Nothing { Never }
 
 @derive(Copy)
 priv struct Screen {
@@ -1062,11 +1251,65 @@ fn draw(mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut splits: brex.split
     brex.splits.Splits.presented(mut splits)
 }
 
+/// Identifies a key held across a session change, whether it arrived as a key or as text.
+@derive(Eq, Copy)
+priv enum KeyId {
+    Key(i32),
+    Text(i32),
+}
+
+priv fn key_id(event: ui.engine.HostEvent) -> Option<KeyId> {
+    match event.kind {
+        ui.engine.EV_KEY => .Some(KeyId.Key(event.a)),
+        ui.engine.EV_TEXT | ui.engine.EV_COMMIT => .Some(KeyId.Text(event.b)),
+        _ => .None,
+    }
+}
+
+priv fn key_id_code(id: KeyId) -> i32 {
+    match id {
+        .Key(code) => code,
+        .Text(code) => code,
+    }
+}
+
+priv fn keys_have_code(keys: Vec<KeyId>, code: i32) -> bool {
+    for key in keys {
+        if key_id_code(key) == code { return true }
+    }
+    false
+}
+
+priv fn keys_with(keys: Vec<KeyId>, id: KeyId) -> Vec<KeyId> {
+    let next = keys.clone()
+    if !next.contains(id) { next.push(id) }
+    next
+}
+
+priv fn keys_without(keys: Vec<KeyId>, id: KeyId) -> Vec<KeyId> {
+    let kept: Vec<KeyId> = []
+    for key in keys {
+        if key != id { kept.push(key) }
+    }
+    kept
+}
+
+priv fn keys_without_code(keys: Vec<KeyId>, code: i32) -> Vec<KeyId> {
+    let kept: Vec<KeyId> = []
+    for key in keys {
+        if key_id_code(key) != code { kept.push(key) }
+    }
+    kept
+}
+
 /// What we must remember between events to understand the next one.
 pub struct Input {
     reports: brex.input.Input, // the app window's events, size, and whether it reported it
     pointer: (f32, f32),
     font_size: f32 = brex.terminal.FONT_SIZE, // the app window's terminal text size in points
+    quiet_until: Option<u64> = .None, // keys are dropped until this time after an automatic open
+    held_keys: Vec<KeyId> = [], // keys whose repeats must stay out of this session
+    down_keys: Vec<KeyId> = [], // keys pressed after the quiet window, whose repeats may pass
 }
 
 fn Input.new(window: (f32, f32)) -> Input {
@@ -1080,6 +1323,13 @@ fn Input.new(window: (f32, f32)) -> Input {
 fn Input.reset_session(mut i: Input) {
     brex.input.Input.skip_rest(mut i.reports)
     i.pointer = (0.0, 0.0)
+    i.quiet_until = .None
+    i.held_keys = []
+    i.down_keys = []
+}
+
+fn Input.quiet_for_new_session(mut i: Input, now: u64) {
+    i.quiet_until = .Some(now + AUTO_OPEN_QUIET_NS)
 }
 
 /// Polls up to `wait` ms for host events into the reports buffer, resetting the batch.
@@ -1165,6 +1415,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
                 }
             }
         }
+        if quiet_swallows(mut i, event.raw, now) { continue }
         match shortcuts.feed(brex.keys.event_to_bindings(event.raw)) {
             .Wait | .Swallow => {}
             .Forward { events } => {
@@ -1179,6 +1430,59 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
     }
     brex.splits.Splits.tick(mut live.splits, mut win, now)
     return Taken.Done
+}
+
+/// Drops keys, text, and paste while a newly auto-opened session settles. Repeats of a key held
+/// through the change stay out until it is released and pressed again; modifier changes pass so
+/// their release clears state rather than leaving a modifier stuck.
+priv fn quiet_swallows(mut i: Input, event: ui.engine.HostEvent, now: u64) -> bool {
+    let quiet = match i.quiet_until {
+        .Some(until) => now < until,
+        .None => false,
+    }
+    if event.kind == ui.engine.EV_BLUR {
+        i.held_keys = []
+        i.down_keys = []
+        return false
+    }
+    if event.kind == ui.engine.EV_MODS { return false }
+
+    if event.kind == ui.engine.EV_KEY_UP {
+        let code = event.a
+        let was_down = keys_have_code(i.down_keys, code)
+        i.held_keys = keys_without_code(i.held_keys, code)
+        i.down_keys = keys_without_code(i.down_keys, code)
+        return quiet || !was_down
+    }
+    if event.kind == ui.engine.EV_PREEDIT { return quiet }
+
+    if event.kind != ui.engine.EV_KEY && event.kind != ui.engine.EV_TEXT && event.kind != ui.engine.EV_COMMIT {
+        return false
+    }
+    let id = key_id(event)
+    let repeat = (event.mods & ui.engine.MOD_REPEAT) != 0u32
+
+    if quiet {
+        if id is .Some(identity) { i.held_keys = keys_with(i.held_keys, identity) }
+        return true
+    }
+
+    if repeat {
+        if id is .Some(identity) {
+            if i.held_keys.contains(identity) { return true }
+            if !i.down_keys.contains(identity) {
+                i.held_keys = keys_with(i.held_keys, identity)
+                return true
+            }
+        }
+        return false
+    }
+
+    if id is .Some(identity) {
+        i.held_keys = keys_without(i.held_keys, identity)
+        i.down_keys = keys_with(i.down_keys, identity)
+    }
+    false
 }
 
 /// Feeds keys released by an abandoned half-typed sequence back to the terminal.
@@ -1906,7 +2210,7 @@ test "closing the last tab opens nothing and ends the session" {
         defer scene.close()
         let ended = brex.window.apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, effect, 0u64,
             test_open)?
-        assert ended is .Gone
+        assert ended is .Emptied
         expect_sent(server, "session.close_window", "{\"session_id\":\"s\",\"undoable\":true}")
         expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
         assert c.next_id == 3u64
@@ -2377,6 +2681,7 @@ priv struct TerminalSessionOptions {
     gone_after: str = "",
     allow_resizes: u64 = 1_000_000u64,
     sessions: str = "",
+    after_end: bool = false,
 }
 
 /// Runs one session with one terminal over a real stream and a test control server.
@@ -2385,7 +2690,7 @@ priv fn run_terminal_session(move options: TerminalSessionOptions)
     needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
     fails { brex.rex.Error, std.sys.IoError } {
     let TerminalSessionOptions { view, window, target, events, bindings, headless, gone_after,
-        allow_resizes, sessions } = move options
+        allow_resizes, sessions, after_end } = move options
     let dir = std.r#test.TempDir.with_prefix("session")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let path = std.r#test.TempDir.join(dir, "stream")?
@@ -2418,6 +2723,7 @@ priv fn run_terminal_session(move options: TerminalSessionOptions)
         label: "dev",
         view,
         shown: "",
+        after_end,
     }
     let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
     let input = brex.window.Input.new(window)
@@ -5432,10 +5738,275 @@ test "clicking a missing tab refreshes the view and continues without errors" {
     }
 }
 
-test "Gone returns to the picker with empty text, while Closed quits" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+priv fn session_ids(move sessions: Vec<brex.rex.Session>) -> str {
+    let parts: Vec<str> = []
+    for session in move sessions { parts.push(session.session_id.clone()) }
+    std.text.join(parts, ",")
+}
+
+test "the next sessions are the latest visited one Rex has, then the rest after it, skipping the removed" {
+    let sessions: Vec<brex.rex.Session> = [
+        brex.rex.Session { session_id: "s1", label: "dev" },
+        brex.rex.Session { session_id: "s2", label: "notes" },
+        brex.rex.Session { session_id: "s3", label: "work" },
+    ]
+
+    assert session_ids(brex.window.next_sessions(sessions, ["s3"], "s1")) == "s3,s2"
+    assert session_ids(brex.window.next_sessions(sessions, [], "s2")) == "s3,s1"
+    assert session_ids(brex.window.next_sessions(sessions, [], "s3")) == "s1,s2"
+    assert session_ids(brex.window.next_sessions(sessions, ["s2"], "s2")) == "s3,s1"
+    assert session_ids(brex.window.next_sessions(sessions, ["s9"], "s2")) == "s3,s1"
+    assert session_ids(brex.window.next_sessions(sessions, [], "s9")) == "s1,s2,s3"
+
+    assert session_ids(brex.window.next_sessions(sessions, ["s1", "s2", "s3"], "s3")) == "s2,s1"
+    assert session_ids(brex.window.next_sessions(sessions, ["s1", "s2"], "s2")) == "s1,s3"
+    assert session_ids(brex.window.next_sessions(sessions, ["s3", "s1", "s2"], "s2")) == "s1,s3"
+
+    let only_removed: Vec<brex.rex.Session> = [brex.rex.Session { session_id: "s1", label: "dev" }]
+    assert session_ids(brex.window.next_sessions(only_removed, [], "s1")) == ""
+    let empty: Vec<brex.rex.Session> = []
+    assert session_ids(brex.window.next_sessions(empty, ["s1"], "s1")) == ""
+}
+
+test "three visited sessions ended one after another open the latest earlier one" {
+    let sessions: Vec<brex.rex.Session> = [
+        brex.rex.Session { session_id: "a", label: "one" },
+        brex.rex.Session { session_id: "b", label: "two" },
+        brex.rex.Session { session_id: "c", label: "three" },
+    ]
+    assert session_ids(brex.window.next_sessions(sessions, ["a", "b", "c"], "c")) == "b,a"
+    assert session_ids(brex.window.next_sessions(sessions, ["a", "b"], "b")) == "a,c"
+    assert session_ids(brex.window.next_sessions(sessions, ["a"], "a")) == "b,c"
+}
+
+test "a detached block keeps an ended session out of the visit order" {
+    let sessions: Vec<brex.rex.Session> = [
+        brex.rex.Session { session_id: "a", label: "one" },
+        brex.rex.Session { session_id: "b", label: "two" },
+        brex.rex.Session { session_id: "c", label: "three" },
+    ]
+    assert session_ids(brex.window.next_sessions(sessions, ["a", "b", "c"], "c")) == "b,a"
+    assert session_ids(brex.window.next_sessions(sessions, ["a", "b"], "b")) == "a,c"
+}
+
+test "a visited session Rex no longer has is skipped for one still there" {
+    let sessions: Vec<brex.rex.Session> = [
+        brex.rex.Session { session_id: "a", label: "one" },
+        brex.rex.Session { session_id: "b", label: "two" },
+        brex.rex.Session { session_id: "d", label: "four" },
+    ]
+    assert session_ids(brex.window.next_sessions(sessions, ["a", "b", "c", "d"], "d")) == "b,a"
+}
+
+test "an emptied session is destroyed and the previous one opens" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let sessions = "{\"sessions\":[{\"session_id\":\"s\",\"label\":\"dev\"},{\"session_id\":\"p\",\"label\":\"prev\"}]}"
+        let view = "{\"revision\":1,\"session_id\":\"p\",\"label\":\"prev\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"blocks\":[]}"),
+            ok(2, sessions),
+            ok(3, "{}"),
+            ok(4, "{\"view\":$view}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+
+        let screen = brex.session_picker.OpenPicker.new()
+        let overlay: Option<brex.session_picker.OpenPicker> = .None
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", ["p"], .None,
+            mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Emptied)?
+        match next {
+            brex.window.WindowNext.Session { session_id, created_at, after_end, .. } => {
+                assert session_id == "p"
+                assert created_at is .None
+                assert after_end
+            }
+            _ => assert false,
+        }
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"p\"}")
+        assert c.next_id == 5u64
+    }
+}
+
+test "an emptied session with a detached block stays in Rex and moves on" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let sessions = "{\"sessions\":[{\"session_id\":\"s\",\"label\":\"dev\"},{\"session_id\":\"p\",\"label\":\"next\"}]}"
+        let blocks = "{\"blocks\":[{\"block_id\":\"b2\",\"label\":\"logs\",\"placement\":\"detached\"}]}"
+        let view = "{\"revision\":1,\"session_id\":\"p\",\"label\":\"next\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, blocks),
+            ok(2, sessions),
+            ok(3, "{\"view\":$view}"),
+            ok(4, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+
+        let screen = brex.session_picker.OpenPicker.new()
+        let overlay: Option<brex.session_picker.OpenPicker> = .None
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", [], .None,
+            mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Emptied)?
+        match next {
+            brex.window.WindowNext.Session { session_id, .. } => assert session_id == "p",
+            _ => assert false,
+        }
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"p\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"s\"}")
+        assert c.next_id == 5u64
+    }
+}
+
+test "an emptied session opens the one after it, wrapping around" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let sessions = "{\"sessions\":[{\"session_id\":\"a\",\"label\":\"one\"},{\"session_id\":\"b\",\"label\":\"two\"},{\"session_id\":\"s\",\"label\":\"dev\"}]}"
+        let view = "{\"revision\":1,\"session_id\":\"a\",\"label\":\"one\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"blocks\":[]}"),
+            ok(2, sessions),
+            ok(3, "{}"),
+            ok(4, "{\"view\":$view}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+
+        let screen = brex.session_picker.OpenPicker.new()
+        let overlay: Option<brex.session_picker.OpenPicker> = .None
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", ["gone"], .None,
+            mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Emptied)?
+        match next {
+            brex.window.WindowNext.Session { session_id, .. } => assert session_id == "a",
+            _ => assert false,
+        }
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"a\"}")
+        assert c.next_id == 5u64
+    }
+}
+
+test "a lost session goes straight to the next one" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let sessions = "{\"sessions\":[{\"session_id\":\"p\",\"label\":\"prev\"}]}"
+        let view = "{\"revision\":1,\"session_id\":\"p\",\"label\":\"prev\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, sessions),
+            ok(2, "{\"view\":$view}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+
+        let screen = brex.session_picker.OpenPicker.new()
+        let overlay: Option<brex.session_picker.OpenPicker> = .None
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "lost", ["p"], .None,
+            mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Gone)?
+        match next {
+            brex.window.WindowNext.Session { session_id, .. } => assert session_id == "p",
+            _ => assert false,
+        }
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"p\"}")
+        assert c.next_id == 3u64
+    }
+}
+
+test "a refused next session tries the one after it" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let sessions = "{\"sessions\":[{\"session_id\":\"s\",\"label\":\"dev\"},{\"session_id\":\"p1\",\"label\":\"one\"},{\"session_id\":\"p2\",\"label\":\"two\"}]}"
+        let view = "{\"revision\":1,\"session_id\":\"p2\",\"label\":\"two\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"blocks\":[]}"),
+            ok(2, sessions),
+            ok(3, "{}"),
+            failed(4, "not_found", "gone"),
+            ok(5, "{\"view\":$view}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+
+        let screen = brex.session_picker.OpenPicker.new()
+        let overlay: Option<brex.session_picker.OpenPicker> = .None
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", ["p1"], .None,
+            mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Emptied)?
+        match next {
+            brex.window.WindowNext.Session { session_id, .. } => assert session_id == "p2",
+            _ => assert false,
+        }
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"p1\"}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"p2\"}")
+        assert c.next_id == 6u64
+    }
+}
+
+test "a refused create shows the picker with the message" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"blocks\":[]}"),
+            ok(2, "{\"sessions\":[]}"),
+            ok(3, "{}"),
+            failed(4, "conflict", "too many"),
+            ok(5, "{\"sessions\":[]}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+
+        let screen = brex.session_picker.OpenPicker.new()
+        let overlay: Option<brex.session_picker.OpenPicker> = .None
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", [], .None,
+            mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Emptied)?
+        assert next is .Picker
+        let shown = brex.session_picker.OpenPicker.state(screen)
+        assert shown.text == ""
+        assert shown.message == "conflict: too many"
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.create", "{\"label\":\"\",\"initial_windows\":[{\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}]}")
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        assert c.next_id == 6u64
+    }
+}
+
+test "a created session that empties within two seconds returns to the picker with empty text, while Closed quits" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let sessions = "{\"sessions\":[{\"session_id\":\"s1\",\"label\":\"dev\"},{\"session_id\":\"s2\",\"label\":\"notes\"}]}"
-        let (c, server) = test_replies([ok(1, sessions)])?
+        let (c, server) = test_replies([
+            ok(1, "{\"blocks\":[]}"),
+            ok(2, "{}"),
+            ok(3, sessions),
+        ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let win = ui.Window.headless(.Dark)
@@ -5455,12 +6026,15 @@ test "Gone returns to the picker with empty text, while Closed quits" {
         let overlay: Option<brex.session_picker.OpenPicker> = .None
         let size: (f32, f32) = (300.0, 160.0)
 
-        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", mut overlay, size,
-            brex.window.SessionOutcome.Gone)?
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", [], .Some(0u64), mut overlay, size,
+            brex.window.SessionOutcome.Emptied)?
         match next {
             brex.window.WindowNext.Picker => {}
             _ => assert false,
         }
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
         let gone = brex.session_picker.OpenPicker.state(screen)
         assert gone.text == ""
         assert gone.message == ""
@@ -5472,18 +6046,24 @@ test "Gone returns to the picker with empty text, while Closed quits" {
             .None => assert false,
         }
 
-        let next_closed = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", mut overlay, size,
+        let next_closed = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", [], .Some(0u64), mut overlay, size,
             brex.window.SessionOutcome.Closed)?
         match next_closed {
             brex.window.WindowNext.Quit => {}
             _ => assert false,
         }
+        assert c.next_id == 4u64
     }
 }
 
-test "a session opened by name leads to the picker on Gone and quits on Closed" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
-        let (c, server) = test_replies([ok(1, "{\"sessions\":[]}")])?
+test "a lost session with none left opens a new unnamed session, while Closed quits" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let view = "{\"revision\":1,\"session_id\":\"new\",\"label\":\"quiet-meadow\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([
+            ok(1, "{\"sessions\":[]}"),
+            ok(2, "{\"session_id\":\"new\"}"),
+            ok(3, "{\"view\":$view}"),
+        ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let win = ui.Window.headless(.Dark)
@@ -5497,17 +6077,22 @@ test "a session opened by name leads to the picker on Gone and quits on Closed" 
         let screen = brex.session_picker.OpenPicker.from_state(.None, move state)
         let overlay: Option<brex.session_picker.OpenPicker> = .None
         let size: (f32, f32) = (300.0, 160.0)
-        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "typed", mut overlay, size,
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "typed", [], .None, mut overlay, size,
             brex.window.SessionOutcome.Gone)?
         match next {
-            brex.window.WindowNext.Picker => {}
+            brex.window.WindowNext.Session { session_id, session_label, created_at, .. } => {
+                assert session_id == "new"
+                assert session_label == "quiet-meadow"
+                assert created_at == .Some(0u64)
+            }
             _ => assert false,
         }
-        let gone = brex.session_picker.OpenPicker.state(screen)
-        assert gone.text == ""
-        assert gone.message == ""
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.create", "{\"label\":\"\",\"initial_windows\":[{\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}]}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"new\"}")
+        assert c.next_id == 4u64
 
-        let closed = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "typed", mut overlay, size,
+        let closed = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "typed", [], .None, mut overlay, size,
             brex.window.SessionOutcome.Closed)?
         match closed {
             brex.window.WindowNext.Quit => {}
@@ -5517,9 +6102,13 @@ test "a session opened by name leads to the picker on Gone and quits on Closed" 
 }
 
 test "a resize seen by a session is the size of the picker that comes after it" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let sessions = "{\"sessions\":[{\"session_id\":\"s1\",\"label\":\"one\"},{\"session_id\":\"s2\",\"label\":\"two\"},{\"session_id\":\"s3\",\"label\":\"three\"},{\"session_id\":\"s4\",\"label\":\"four\"}]}"
-        let (c, server) = test_replies([ok(1, sessions)])?
+        let (c, server) = test_replies([
+            ok(1, "{\"blocks\":[]}"),
+            ok(2, "{}"),
+            ok(3, sessions),
+        ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let win = ui.Window.headless(.Dark)
@@ -5548,8 +6137,8 @@ test "a resize seen by a session is the size of the picker that comes after it" 
         let screen = brex.session_picker.OpenPicker.from_state(.None, move state)
         let overlay: Option<brex.session_picker.OpenPicker> = .None
 
-        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "old", mut overlay, input.size(),
-            brex.window.SessionOutcome.Gone)?
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "old", [], .Some(0u64), mut overlay, input.size(),
+            brex.window.SessionOutcome.Emptied)?
         assert next is .Picker
         assert scene.slab.v.vw == 420.0
         assert scene.slab.v.vh == 112.0
@@ -6561,9 +7150,11 @@ test "a refused select between queued actions lets the later actions run in the 
 }
 
 test "a session ending under the open picker keeps its text and highlight" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([
-            ok(1, "{\"sessions\":[{\"session_id\":\"t\",\"label\":\"work\"},{\"session_id\":\"u\",\"label\":\"notes\"}]}"),
+            ok(1, "{\"blocks\":[]}"),
+            ok(2, "{}"),
+            ok(3, "{\"sessions\":[{\"session_id\":\"t\",\"label\":\"work\"},{\"session_id\":\"u\",\"label\":\"notes\"}]}"),
         ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
@@ -6587,8 +7178,8 @@ test "a session ending under the open picker keeps its text and highlight" {
         let screen = brex.session_picker.OpenPicker.new()
         let kept: Option<brex.session_picker.OpenPicker> = .Some(move overlay)
 
-        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", mut kept,
-            (320.0, 180.0), brex.window.SessionOutcome.Gone)?
+        let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", [], .None, mut kept,
+            (320.0, 180.0), brex.window.SessionOutcome.Emptied)?
         assert next is .Picker
         let adopted = brex.session_picker.OpenPicker.state(screen)
         assert adopted.text == "o"
@@ -6596,8 +7187,10 @@ test "a session ending under the open picker keeps its text and highlight" {
             .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "u",
             _ => assert false,
         }
+        expect_sent(server, "session.list_blocks", "{\"session_id\":\"s\"}")
+        expect_sent(server, "session.destroy", "{\"session_id\":\"s\"}")
         expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
-        assert c.next_id == 2u64
+        assert c.next_id == 4u64
     }
 }
 
@@ -6852,7 +7445,7 @@ test "a whole pass reports a session gone" {
         let outcome = brex.window.session_pass(mut live, mut win, mut c, mut poll, mut shortcuts,
 
             mut scene, mut input, mut drawn_at, [], gone_open)?
-        assert outcome is .Gone
+        assert outcome is .Emptied
         assert c.next_id == 1u64
     }
 }
@@ -7522,5 +8115,257 @@ test "a blur with the picker open reaches Rex and lets the loop wait again" {
         assert live.overlay is .Some(_)
         assert !brex.splits.Splits.has_unsent_keys(live.splits)
         assert brex.window.wait_ms(live, true, false, 0) == brex.window.MAX_WAIT_MS
+    }
+}
+test "keys before the quiet limit after an automatic open are dropped and keys after it pass" {
+    provide { ui.WindowHost, std.sys.Clock.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let t = test_terminal("b", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+
+        input.quiet_for_new_session(std.sys.Clock.now())
+        input.script([text_host('a')])
+        let before = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert before is .Done
+        assert test_splits_unsent(live.splits, "b") == ""
+
+        std.sys.Clock.Test.advance(std.time.nanos(299_999_999u64))
+        input.script([text_host('b')])
+        let at_edge = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert at_edge is .Done
+        assert test_splits_unsent(live.splits, "b") == ""
+
+        std.sys.Clock.Test.advance(std.time.nanos(1u64))
+        input.script([text_host('c')])
+        let after = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert after is .Done
+        assert test_splits_unsent(live.splits, "b") == "c"
+    }
+}
+
+test "a held key does not repeat after the quiet limit and a released modifier leaves no state" {
+    provide { ui.WindowHost, std.sys.Clock.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let t = test_terminal("b", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        let _ = test_splits_with_terminal(mut live.splits, "b", |mut t: brex.terminal.Terminal| test_feed(mut t, "\u{1b}[?1002h\u{1b}[?1006h"))
+        let (px, py) = test_splits_cell_point(live.splits, "b", 1u64, 1u64)
+
+        let ctrl_down = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: raw_ctrl(), a: 0, b: 0, t_ns: 0u64 }
+        let ctrl_up = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let letter: u8 = 'a'
+        let held_repeat = ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT,
+            mods: ui.engine.MOD_REPEAT,
+            a: 0,
+            b: letter.to_i32(),
+            t_ns: 0u64,
+        }
+
+        input.quiet_for_new_session(std.sys.Clock.now())
+        input.script([ctrl_down, ctrl_up, held_repeat, pointer_event(ui.engine.EV_DOWN, px, py)])
+        let during = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert during is .Done
+        assert test_splits_unsent(live.splits, "b") == "\u{1b}[<0;2;2M"
+
+        std.sys.Clock.Test.advance(std.time.nanos(brex.window.AUTO_OPEN_QUIET_NS))
+        input.script([held_repeat])
+        let held = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert held is .Done
+        assert test_splits_unsent(live.splits, "b") == "\u{1b}[<0;2;2M"
+
+        input.script([text_host('a')])
+        let pressed = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert pressed is .Done
+        assert test_splits_unsent(live.splits, "b") == "\u{1b}[<0;2;2Ma"
+    }
+}
+
+test "a resize during the quiet time still lays out the window" {
+    provide { ui.WindowHost, std.sys.Clock.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 120.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(420.0, 200.0)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let t = test_terminal("b", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 120.0))
+        defer live.splits.close()
+
+        input.quiet_for_new_session(std.sys.Clock.now())
+        input.script([text_host('x'), resize_event(420.0, 200.0)])
+        let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert taken is .Done
+        assert scene.slab.v.vw == 420.0
+        assert scene.slab.v.vh == 200.0
+        assert test_splits_unsent(live.splits, "b") == ""
+    }
+}
+
+test "closing the window during the quiet time closes at once" {
+    provide { ui.WindowHost, std.sys.Clock.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let t = test_terminal("b", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        let quit = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+
+        input.quiet_for_new_session(std.sys.Clock.now())
+        input.script([text_host('x'), quit])
+        let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert taken is .Closed
+        assert test_splits_unsent(live.splits, "b") == ""
+    }
+}
+
+test "a user switch starts with no quiet time and loses no keys" {
+    provide { ui.WindowHost, std.sys.Clock.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let t = test_terminal("b", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+
+        input.quiet_for_new_session(std.sys.Clock.now())
+        input.reset_session()
+        input.script([text_host('a'), text_host('b')])
+        let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert taken is .Done
+        assert test_splits_unsent(live.splits, "b") == "ab"
+    }
+}
+
+test "an automatic session open drops keys until the quiet time ends, but a user switch does not" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let switch_args: Option<std.json.Value> = std.json.decode<Option<std.json.Value>>("{\"session_id\":\"t\"}") catch { std.json.Bad { .. } => return }
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+-"], action: "session.select", args: switch_args },
+        ]
+        let quit = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '-'), quit]
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let options = TerminalSessionOptions { view, window: (300.0, 160.0), target, events, bindings, after_end: true }
+        let (outcome, _) = run_terminal_session(options)?
+        assert outcome is .Closed
+    }
+}
+
+test "a user switch does not name the next session as after an end" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+        let picker = brex.session_picker.OpenPicker.new()
+        let overlay: Option<brex.session_picker.OpenPicker> = .None
+        let target = brex.window.SwitchTarget {
+            session_id: "t",
+            label: "two",
+            view: view_of(2u64, "b", brex.layout.TERMINAL, ["b"]),
+            pending: [],
+        }
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let next = brex.window.next_from_outcome(mut win, mut c, mut picker, mut scene, "s", ["s"], .None,
+            mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Switch(move target))?
+        match next {
+            brex.window.WindowNext.Session { session_id, after_end, .. } => {
+                assert session_id == "t"
+                assert !after_end
+            }
+            _ => assert false,
+        }
+        assert brex.window.next_from_outcome(mut win, mut c, mut picker, mut scene, "s", ["s"], .None,
+            mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Closed)? is .Quit
+    }
+}
+
+test "a focus change during the quiet time still reaches the terminal" {
+    provide { ui.WindowHost, std.sys.Clock.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let t = test_terminal("b", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        let _ = test_splits_with_terminal(mut live.splits, "b", |mut t: brex.terminal.Terminal| test_feed(mut t, "\u{1b}[?1004h"))
+        brex.splits.Splits.set_focus(mut live.splits, mut win, false, 0u64)
+        let _ = test_splits_with_terminal(mut live.splits, "b", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.take_unsent(mut t))
+        let focus = ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+
+        input.quiet_for_new_session(std.sys.Clock.now())
+        input.script([focus])
+        let taken = brex.window.Input.take(mut input, mut shortcuts, mut win, mut scene, mut live, std.sys.Clock.now())
+        assert taken is .Done
+        assert test_splits_unsent(live.splits, "b") == "\u{1b}[I"
     }
 }

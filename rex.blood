@@ -25,6 +25,9 @@ pub const VERSION: str = "0.1.0"
 @derive(std.Json) priv struct CreateWindow { layout: std.json.Value }
 @derive(std.Json) priv struct CreateArgs { label: str, initial_windows: Vec<CreateWindow> }
 @derive(std.Json) priv struct Created { session_id: str = "" }
+@derive(std.Json) priv struct DestroyArgs { session_id: str }
+@derive(std.Json) priv struct BlockList { blocks: Option<Vec<ListedBlock>> }
+@derive(std.Json) pub struct ListedBlock { pub block_id: Option<str> = .None, pub placement: str = "" }
 @derive(std.Json) priv struct ViewArgs { session_id: str }
 @derive(std.Json) priv struct FocusWindowArgs { session_id: str, window_id: Option<str> }
 @derive(std.Json) priv struct FocusBlockArgs { session_id: str, block_id: str }
@@ -269,6 +272,20 @@ pub fn Control.create_session(mut c: Control, label: str, move layout: std.json.
     let windows: Vec<CreateWindow> = [CreateWindow { layout }]
     let args = CreateArgs { label: label.clone(), initial_windows: move windows }
     c.call<CreateArgs, Created>("session.create", args)?.session_id
+}
+
+/// Lists every block in `session_id`, detached blocks included.
+pub fn Control.list_blocks(mut c: Control, session_id: str) -> Vec<ListedBlock>
+    needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = ViewArgs { session_id: session_id.clone() }
+    c.call<ViewArgs, BlockList>("session.list_blocks", args)?.blocks ?? []
+}
+
+/// Destroys `session_id` and closes every block in it.
+pub fn Control.destroy_session(mut c: Control, session_id: str) -> ()
+    needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = DestroyArgs { session_id: session_id.clone() }
+    let _ = c.call<DestroyArgs, Nothing>("session.destroy", args)?
 }
 
 /// Detaches this connection from `session_id`; succeeds when it is not attached.
@@ -1626,6 +1643,30 @@ test "session create, detach, and attach all send their exact requests" {
         assert sent_at(server, "session.attach_all", "{\"event_scope\":\"session\"}")
         assert sessions.len() == 2u64
         assert sessions[0].session_id == "a" && sessions[1].session_id == "b"
+    }
+}
+
+test "session list blocks and destroy send their exact requests" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let blocks = "{\"blocks\":[{\"block_id\":\"b1\",\"label\":\"shell\",\"placement\":\"placed\"},{\"block_id\":\"b2\",\"label\":\"logs\",\"placement\":\"detached\"}]}"
+        let (c, server) = test_replies([ok(1, blocks)])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let found = c.list_blocks("s")?
+        assert sent_at(server, "session.list_blocks", "{\"session_id\":\"s\"}")
+        assert found.len() == 2u64
+        assert found[0].block_id == .Some("b1") && found[0].placement == "placed"
+        assert found[1].block_id == .Some("b2") && found[1].placement == "detached"
+    }
+
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        c.destroy_session("s")?
+        assert sent_at(server, "session.destroy", "{\"session_id\":\"s\"}")
     }
 }
 
