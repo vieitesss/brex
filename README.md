@@ -1,7 +1,8 @@
 # brex
 
-A [Rex](https://www.superlogical.com/rex/docs) client for Linux with its own window. It shows a Rex
-session's tabs and terminals, and switches between sessions.
+brex is a native Linux client for [Rex](https://www.superlogical.com/rex/docs), a terminal
+multiplexer. It shows a Rex session in its own window with tabs, splits, floating blocks, and a
+session picker.
 
 ## Requirements
 
@@ -12,21 +13,24 @@ session's tabs and terminals, and switches between sessions.
   which desktop distributions usually have
 - `fc-match` for bold and italic text (the `fontconfig` package on Debian and Ubuntu, separate from
   `libfontconfig1`)
+- `curl` for the installer
 
 ## Install
 
-Download `install.sh` from the latest release and run it:
+Install the latest release:
 
 ```sh
-gh release download --repo vieitesss/brex --pattern install.sh
-sh install.sh
+curl -fsSL https://github.com/vieitesss/brex/releases/latest/download/install.sh | sh
 ```
 
-It checks the download and installs to `~/.local`, with an entry for your app launcher. To choose
-another place or a certain release:
+The installer verifies the checksum and installs brex to `~/.local`, with an entry for your app
+launcher. To read the script before running it, run the `curl` command without `| sh`.
+
+To install to another directory or choose a specific release, set `BREX_PREFIX` or `BREX_VERSION`
+on `sh`:
 
 ```sh
-BREX_PREFIX=/opt/brex BREX_VERSION=v0.1.0 sh install.sh
+curl -fsSL https://github.com/vieitesss/brex/releases/latest/download/install.sh | BREX_PREFIX=/opt/brex BREX_VERSION=v0.1.0 sh
 ```
 
 ## Use
