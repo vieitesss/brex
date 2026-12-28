@@ -7296,6 +7296,51 @@ test "a tab dragged in the running window is moved in Rex, and the view read aga
     }
 }
 
+test "keys typed before a tab drag reach the terminal before the tab moves" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let view = two_tab_view("w1", TwoTabLabels { first: "work", second: "other" })
+        let state = brex.live.SessionState { path: "/work", session: "s", label: "dev", view: view.clone(), shown: "" }
+        let (c, server) = test_replies([
+            ok(1, "{}"),
+            ok(2, "{}"),
+            ok(3, "{\"bytes_written\":1}"),
+            ok(4, "{\"revision\":2}"),
+            ok(5, std.json.encode(two_tab_view("w1", TwoTabLabels { first: "work", second: "other" }))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+        let _ = brex.contents.Contents.follow(mut live.contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.resize(mut live.contents, view, mut win, (300.0, 160.0), false, 0u64)
+
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        input.script([
+            text_host('a'),
+            pointer_event(ui.engine.EV_DOWN, 10.0, bar_y),
+            pointer_event(ui.engine.EV_MOVE, 260.0, bar_y),
+            pointer_event(ui.engine.EV_UP, 260.0, bar_y),
+        ])
+        input.mark_reported()
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64,
+            test_open)?
+        assert driven is .Continue
+        expect_sent(server, "session.own_block", "{\"session_id\":\"s\",\"block_ids\":[\"b1\"],\"mode\":\"take\"}")
+        expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":6,\"cell_width_px\":8,\"cell_height_px\":18}}")
+        expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
+        expect_sent(server, "session.move_window", "{\"session_id\":\"s\",\"window_id\":\"w1\",\"before_window_id\":null}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+    }
+}
+
 test "the running window schedules the next scroll under a tab held at the end of the strip" {
     provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let input = brex.window.Input.new((300.0, 160.0))
