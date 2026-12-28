@@ -740,6 +740,11 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     mut overlay: Option<brex.session_picker.OpenPicker>, move pending: Vec<brex.rex.ClientAction>) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
+    // A batch that chose this session may still hold a resize; keep its size, drop the rest,
+    // and do it before anything reads the window size.
+    input.reset_session()
+    if window_seen { input.mark_reported() }
+
     let state = SessionState {
         path: path.clone(),
         session: session.clone(),
@@ -785,8 +790,6 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
 
     // Registered after the blocks, so its defer closes the wakes before the streams.
     defer live.watches.clear()
-    input.reset_session()
-    if window_seen { input.mark_reported() }
     // The bar needs its width before the first follow_control updates its tabs; nothing is drawn yet.
     let _ = brex.tabbar.State.resize(mut live.state.tabs_bar, window.0)
 
@@ -3266,6 +3269,31 @@ priv fn tabs_view_labels(revision: u64, active: str, ids: [str], labels: [str]) 
     }
 }
 
+priv fn viewer_tabs_view(revision: u64, active: str, ids: [str]) -> SessionView {
+    let windows: Vec<Window> = []
+    for n in 0u64..ids.len() {
+        let block_id = "b${n + 1u64}"
+        windows.push(Window {
+            window_id: ids[n].clone(),
+            label: "tab ${n + 1u64}",
+            focused_block_id: .Some(block_id.clone()),
+            layers: .Some([Layer {
+                layer_id: .Some("l1"),
+                kind: "tiled",
+                state: "normal",
+                blocks: .Some([Block { block_id: .Some(block_id), creator_name: "com.example.viewer" }]),
+            }]),
+        })
+    }
+    SessionView {
+        revision,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: .Some(active.clone()),
+        windows: .Some(move windows),
+    }
+}
+
 priv fn empty_bar(window_w: f32, name_text_w: f32) -> brex.tabbar.State {
     let bar = brex.tabbar.State.new()
     let _ = brex.tabbar.State.resize(mut bar, window_w)
@@ -4824,15 +4852,15 @@ test "a resize after a choice in the picker is the size of the session that come
 
 test "a resize left after a session choice sizes the session that opens" {
     provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let view = tabs_view(1u64, "w1", ["w1", "w2"])
-        let picked = tabs_view(2u64, "w2", ["w1", "w2"])
+        let view = viewer_tabs_view(1u64, "w1", ["w1", "w2"])
+        let picked = viewer_tabs_view(2u64, "w2", ["w1", "w2"])
         let measure = ui.Window.headless(.Dark)
         defer measure.close()
         let name_w = measure.measure_text("dev", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
         let m = brex.tabbar.layout_named(2u64, 420.0, 0u64, name_w)
         let click = (m.name_w + m.tab_w * 1.5, brex.tabbar.HEIGHT / 2.0)
         let old_events: [ui.engine.HostEvent; 2] = [text_host('a'), resize_event(420.0, 112.0)]
-        let replies: Vec<Vec<str>> = [[ok(1, "{}"), ok(2, std.json.encode(picked))]]
+        let replies: Vec<Vec<str>> = [[ok(1, "{\"revision\":1}")], [ok(2, std.json.encode(picked))]]
 
         let (outcome, input, seen) = click_session_tab(view, (300.0, 160.0), (300.0, 160.0), old_events, click, replies)?
         assert outcome is .Closed
