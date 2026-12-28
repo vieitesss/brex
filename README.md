@@ -59,6 +59,8 @@ mise run check                        # typecheck, lint and test
 mise run install                      # build this checkout and install it in ~/.local
 ```
 
+The commit hook checks the working tree, not only what is staged.
+
 To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.1.0`.
 
 ## License
