@@ -2239,6 +2239,119 @@ priv fn serve_until(server: std.os.Fd, last_method: str) -> Vec<str> needs { std
     seen
 }
 
+/// Answers one terminal session's control requests until the client hangs up.
+priv fn serve_terminal_session(server: std.os.Fd, session: str, target: str, gone_after: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    let id = 1u64
+    let sent_gone = false
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, server.borrow(), std.sys.Token { raw: 0 }, read)?
+    loop {
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TEST_SERVER_WAIT_NS))?
+        if !(events.any { e => e.token.raw == 0 }) {
+            if !gone_after.is_empty() && !sent_gone {
+                std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, gone_event(session), .None))?
+            }
+            break
+        }
+        let sent = match next_frame(server) {
+            .Some(sent) => sent,
+            .None => break,
+        }
+        seen.push("${sent.method} ${std.json.encode(sent.payload)}")
+        let body = if sent.method == "com.superlogical.terminal.title" {
+            "{\"title\":\"\"}"
+        } else if sent.method == "data.connect" {
+            "{\"ticket\":\"dGVzdA\"}"
+        } else if sent.method == "com.superlogical.terminal.format" {
+            "{\"content\":\"\"}"
+        } else if sent.method == "session.attach" {
+            "{\"view\":${target}}"
+        } else if sent.method == "com.superlogical.terminal.write" {
+            "{\"bytes_written\":1}"
+        } else {
+            "{}"
+        }
+        std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, ok(id, body), .None))?
+        if sent.method == gone_after {
+            std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, gone_event(session), .None))?
+            sent_gone = true
+        }
+        id += 1u64
+    }
+    seen
+}
+
+/// Runs one session with one terminal over a real stream and a test control server.
+priv fn run_terminal_session(events: Vec<ui.engine.HostEvent>, move bindings: Vec<brex.keys.Binding>,
+    move view: SessionView, window: (f32, f32), target: str, headless: bool, gone_after: str)
+    -> (brex.window.SessionOutcome, Vec<str>)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { brex.rex.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("session")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.r#test.TempDir.join(dir, "stream")?
+    let listener = std.sys.Unix.listen(path, 1)?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let (c, server) = test_replies([])?
+    c.watch("s")
+    defer std.sys.Net.close_quiet(move server)
+    let poll = match try brex.rex.ControlPoll.open(c) {
+        .Ok(poll) => poll,
+        .Err(e) => { c.close(); fail e },
+    }
+    let win = if headless {
+        ui.Window.headless(.Dark)
+    } else {
+        let host = ui.Window.open(window.0, window.1, "session terminal", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        host
+    }
+    defer win.close()
+    if !headless {
+        for event in events {
+            assert win.post_event(event.kind, event.mods, event.a, event.b)
+        }
+    }
+
+    let state = brex.window.SessionState {
+        path: path.clone(),
+        session: "s",
+        label: "dev",
+        view,
+        shown: "",
+    }
+    let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+    let input = brex.window.Input.new(window)
+    let overlay: Option<brex.session_picker.OpenPicker> = .None
+    let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+
+    let (outcome, seen) = scope {
+        let stream_task: std.tasks.Task<(), std.sys.IoError> = fork { serve_stream(listener)? }
+        let control_task: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+            serve_terminal_session(server, "s", target, gone_after)?
+        }
+        let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.run_session(
+            move state, mut win, mut c, mut shortcuts, mut poll, true, faces, mut input, mut overlay, [])
+        brex.rex.ControlPoll.close(mut poll)
+        c.close()
+        let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move control_task) {
+            .Ok(seen) => seen,
+            .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+        }
+        match std.tasks.Task.join<(), std.sys.IoError>(move stream_task) {
+            .Ok(_) => {}
+            .Err(_) => assert false,
+        }
+        (result?, seen)
+    }
+    (outcome, seen)
+}
+
 priv const HOST_SHIFT: u32 = brex.keys.BIT_SHIFT
 
 priv fn raw_ctrl() -> u32 {
@@ -5498,6 +5611,25 @@ test "a session opened with a window gives its tab bar the window width" {
         assert seen.len() == 2u64
         assert seen[0] == "session.focus_window {\"session_id\":\"s\",\"window_id\":\"w2\"}"
         assert seen[1] == "session.view {\"session_id\":\"s\"}"
+    }
+}
+
+test "a session opened in an already open window reports its size to its terminal" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bindings: Vec<brex.keys.Binding> = []
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let no_events: Vec<ui.engine.HostEvent> = []
+        let (outcome, seen) = run_terminal_session(no_events, move bindings, view, (300.0, 160.0), target, true, "com.superlogical.terminal.resize")?
+        assert outcome is .Gone
+        let resized = false
+        for sent in seen {
+            if sent.starts_with("com.superlogical.terminal.resize ") {
+                assert sent == "com.superlogical.terminal.resize {\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":6,\"cell_width_px\":8,\"cell_height_px\":18}}"
+                resized = true
+            }
+        }
+        assert resized
     }
 }
 
