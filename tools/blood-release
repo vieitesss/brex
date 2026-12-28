@@ -1,0 +1,84 @@
+#!/bin/sh
+# Says whether an official Blood release has the text fixes brex takes from its fork:
+#   tools/blood-release [--notify] [TAG]
+# TAG is the newest release by default. BLOOD_REPO names another repository, such as the fork,
+# where TAG can also be a branch.
+#
+# --notify is for a timer: it checks each release once, and sends a desktop notification only when
+# brex can return to the official packages or the check needs a person.
+#
+# Exits 0 when the release has every fix, 1 when one is missing and 2 when it can't tell.
+set -eu
+tools=$(cd "$(dirname "$0")" && pwd)
+repo=${BLOOD_REPO:-https://github.com/anomalyco/blood.git}
+state=${XDG_STATE_HOME:-$HOME/.local/state}/brex/blood-release
+
+notify=
+if [ "${1:-}" = --notify ]; then
+    notify=yes
+    shift
+fi
+
+# Network trouble isn't news: a timer tries again on its next run.
+tag=${1:-$(git ls-remote --tags --refs "$repo" 'v*' | sed 's|.*refs/tags/||' | grep -E '^v[0-9.]+$' | sort -V | tail -n 1)}
+if [ -z "$tag" ]; then
+    echo "blood-release: found no release in $repo" >&2
+    exit 2
+fi
+if [ -n "$notify" ] && [ "$(cat "$state" 2>/dev/null)" = "$tag" ]; then
+    exit 0
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+src=$tmp/blood
+if ! git -c advice.detachedHead=false clone -q --depth 1 --filter=blob:none --sparse --branch "$tag" "$repo" "$src" ||
+    ! git -C "$src" sparse-checkout set pkg/ui; then
+    echo "blood-release: can't download $tag from $repo" >&2
+    exit 2
+fi
+
+# Runs the probe on the release's text code. Its size unit has changed before, so read it there.
+probe() {
+    unit=$(sed -n 's|.*(float)size_milli / \([0-9]*\)\.0f;.*|\1|p' "$src/pkg/ui/linux/text_linux.c" | head -n 1)
+    if [ -z "$unit" ]; then
+        echo "can't tell: the unit of size_milli wasn't found"
+        return 2
+    fi
+    # shellcheck disable=SC2046 # pkg-config prints several flags
+    if ! "${BREX_CLANG:-clang}" -std=c23 -pthread -DSIZE_UNIT="$unit" -I"$src" \
+        $(pkg-config --cflags freetype2 harfbuzz fontconfig) \
+        "$tools/blood-release.c" "$src/pkg/ui/linux/text_linux.c" \
+        $(pkg-config --libs freetype2 harfbuzz fontconfig) -lm -o "$tmp/probe" 2>"$tmp/errors"; then
+        echo "can't tell: the probe doesn't build with this release"
+        head -n 5 "$tmp/errors"
+        return 2
+    fi
+    timeout 60 "$tmp/probe" || {
+        code=$?
+        [ "$code" -le 2 ] || echo "can't tell: the probe stopped with status $code"
+        [ "$code" -le 2 ] || code=2
+        return "$code"
+    }
+}
+
+result=0
+details=$(probe) || result=$?
+case $result in
+0) verdict="Blood $tag has every text fix: brex can use the official packages" ;;
+1) verdict="Blood $tag still lacks a text fix: brex needs the fork" ;;
+*) verdict="Blood $tag needs a check by hand" ;;
+esac
+printf '%s\n%s\n' "$verdict" "$details"
+
+if [ -n "$notify" ]; then
+    if [ "$result" -ne 1 ]; then
+        notify-send -a brex "$verdict" "$details"
+    fi
+    mkdir -p "$(dirname "$state")"
+    echo "$tag" >"$state"
+    # The timer did its job, whatever the answer.
+    exit 0
+fi
+exit "$result"
