@@ -112,6 +112,14 @@ priv enum SessionOutcome {
     Closed,
 }
 
+/// Gives the bar the session's name and its measured width.
+priv fn update_name(state: SessionState, mut win: ui.Window, mut contents: brex.contents.Contents)
+    needs { ui.WindowHost } {
+    let name = session_name(state.label, state.view)
+    let name_text_w = win.measure_text(name, brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
+    brex.contents.Contents.set_name(mut contents, name, name_text_w)
+}
+
 /// Updates the session name and OS title.
 priv fn update_title(mut state: SessionState, mut win: ui.Window, mut contents: brex.contents.Contents)
     needs { ui.WindowHost } {
@@ -121,9 +129,7 @@ priv fn update_title(mut state: SessionState, mut win: ui.Window, mut contents: 
         .Some(title) => .Some(title.clone()),
         .None => .None,
     }
-    let name = session_name(state.label, state.view)
-    let name_text_w = win.measure_text(name, brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
-    brex.contents.Contents.set_name(mut contents, name, name_text_w)
+    update_name(state, mut win, mut contents)
 
     let text = match title_text(state.label, state.view, program_title) {
         .Some(text) => text,
@@ -247,6 +253,8 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
     while again {
         if brex.layout.total_blocks(live.state.view) == 0u64 { return .Emptied }
 
+        // The name goes in before the tabs: the other order can scroll the strip too far.
+        update_name(live.state, mut win, mut live.contents)
         let now = std.sys.Clock.now()
         let (shown_count, missing) = brex.contents.Contents.follow(mut live.contents,
             live.state.view, mut win, input.size(), now)
@@ -5578,6 +5586,44 @@ test "leaving the picker for the terminal resizes the terminal's drawing" {
         assert driven is .Continue
         assert live.overlay is .None
         assert live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.needs_redraw(t))) == .Some(true)
+    }
+}
+
+test "a view that shortens the name and switches tabs scrolls only as far as the new tab needs" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let labels: [str; 6] = ["tab 1", "tab 2", "tab 3", "tab 4", "tab 5", "tab 6"]
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let t = test_terminal("b1", (8, 20))?
+        let win = ui.Window.open(400.0, 160.0, "name-and-tab", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let named_long = tabs_view_labels(1u64, "w1", ids, labels)
+        named_long.label = "a session with a very long name"
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: named_long,
+            shown: "",
+        }
+        let input = brex.window.Input.new((400.0, 160.0))
+        let live = live_of(mut win, move state, move t, move brex.window.Watches { wakes: [] }, (400.0, 160.0))
+        defer live.contents.close()
+        defer live.watches.clear()
+        live.contents.with_bar(|mut bar: brex.tabbar.State| {
+            let _ = brex.tabbar.State.resize(mut bar, 400.0)
+        })
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, sized_open)? is .Continue
+
+        let named_short = tabs_view_labels(2u64, "w5", ids, labels)
+        named_short.label = "x"
+        live.state.view = named_short
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, sized_open)? is .Continue
+        assert live.contents.tabs_bar.first == 1u64
     }
 }
 
