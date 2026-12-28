@@ -477,27 +477,31 @@ priv fn run_session_next(session: str, session_label: str, path: str, mut win: u
         mut overlay, shell.input.size(), outcome)?
 }
 
-/// Picks the session to show after one ends: the one shown before it, else the one after it
-/// in Rex's order, wrapping around. The ended session is never picked.
-priv fn next_session(sessions: Vec<brex.rex.Session>, previous: Option<str>, removed: str)
-    -> Option<brex.rex.Session> {
+/// Sessions to try in order after one ends: the one shown before it, else the one after it in
+/// Rex's order wrapping around, then the rest cyclically. The ended session is never included.
+priv fn next_sessions(sessions: Vec<brex.rex.Session>, previous: Option<str>, removed: str)
+    -> Vec<brex.rex.Session> {
+    let start = 0u64
+    let found = false
     if previous is .Some(prev) {
         if prev != removed {
-            for session in sessions {
-                if session.session_id == prev { return .Some(session.clone()) }
+            for n in 0..sessions.len() {
+                if sessions[n].session_id == prev { start = n; found = true; break }
             }
         }
     }
+    if !found {
+        for n in 0..sessions.len() {
+            if sessions[n].session_id == removed { start = (n + 1u64) % sessions.len(); break }
+        }
+    }
 
-    let after = false
-    for session in sessions {
-        if after && session.session_id != removed { return .Some(session.clone()) }
-        if session.session_id == removed { after = true }
+    let ordered: Vec<brex.rex.Session> = []
+    for offset in 0..sessions.len() {
+        let session = sessions[(start + offset) % sessions.len()]
+        if session.session_id != removed { ordered.push(session.clone()) }
     }
-    for session in sessions {
-        if session.session_id != removed { return .Some(session.clone()) }
-    }
-    .None
+    ordered
 }
 
 priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
@@ -628,26 +632,14 @@ priv fn destroy_forgetting_lost(mut rex: brex.rex.Control, session_id: str) -> (
     }
 }
 
-priv fn without_session(move sessions: Vec<brex.rex.Session>, session_id: str) -> Vec<brex.rex.Session> {
-    let kept: Vec<brex.rex.Session> = []
-    for session in move sessions {
-        if session.session_id != session_id { kept.push(session) }
-    }
-    kept
-}
-
-/// Opens the next session in Rex's order, or names a new one when none opens.
+/// Opens the first session that accepts in Rex's order, or asks Rex to name a new one when none
+/// opens.
 priv fn open_after_end(mut rex: brex.rex.Control, move sessions: Vec<brex.rex.Session>,
     previous: Option<str>, removed: str, from: Option<str>) -> AfterEnd
     needs { std.sys.Clock, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let candidates = sessions
-    while true {
-        let next = next_session(candidates, previous, removed)
-        let .Some(candidate) = next else { break }
+    for candidate in move next_sessions(sessions, previous, removed) {
         let candidate_id = candidate.session_id.clone()
         let candidate_label = candidate.label.clone()
-        let rest = without_session(move candidates, candidate_id)
-        candidates = rest
         match brex.session_picker.open_session(candidate_id, candidate_label, from, mut rex)? {
             brex.session_picker.ChoiceOutcome.Opened { session_id, label, view } =>
                 return AfterEnd.Opened { session_id, label, view, created_at: .None },
@@ -5584,31 +5576,30 @@ test "clicking a missing tab refreshes the view and continues without errors" {
     }
 }
 
-priv fn picked_session(choice: Option<brex.rex.Session>) -> str {
-    match choice {
-        .Some(session) => session.session_id.clone(),
-        .None => "",
-    }
+priv fn session_ids(move sessions: Vec<brex.rex.Session>) -> str {
+    let parts: Vec<str> = []
+    for session in move sessions { parts.push(session.session_id.clone()) }
+    std.text.join(parts, ",")
 }
 
-test "the next session is the previous one, else the one after the removed wrapping" {
+test "the next sessions are the previous one, then the rest after it, skipping the removed" {
     let sessions: Vec<brex.rex.Session> = [
         brex.rex.Session { session_id: "s1", label: "dev" },
         brex.rex.Session { session_id: "s2", label: "notes" },
         brex.rex.Session { session_id: "s3", label: "work" },
     ]
 
-    assert picked_session(brex.window.next_session(sessions, .Some("s3"), "s1")) == "s3"
-    assert picked_session(brex.window.next_session(sessions, .None, "s2")) == "s3"
-    assert picked_session(brex.window.next_session(sessions, .None, "s3")) == "s1"
-    assert picked_session(brex.window.next_session(sessions, .Some("s2"), "s2")) == "s3"
-    assert picked_session(brex.window.next_session(sessions, .Some("s9"), "s2")) == "s3"
-    assert picked_session(brex.window.next_session(sessions, .None, "s9")) == "s1"
+    assert session_ids(brex.window.next_sessions(sessions, .Some("s3"), "s1")) == "s3,s2"
+    assert session_ids(brex.window.next_sessions(sessions, .None, "s2")) == "s3,s1"
+    assert session_ids(brex.window.next_sessions(sessions, .None, "s3")) == "s1,s2"
+    assert session_ids(brex.window.next_sessions(sessions, .Some("s2"), "s2")) == "s3,s1"
+    assert session_ids(brex.window.next_sessions(sessions, .Some("s9"), "s2")) == "s3,s1"
+    assert session_ids(brex.window.next_sessions(sessions, .None, "s9")) == "s1,s2,s3"
 
     let only_removed: Vec<brex.rex.Session> = [brex.rex.Session { session_id: "s1", label: "dev" }]
-    assert picked_session(brex.window.next_session(only_removed, .None, "s1")) == ""
+    assert session_ids(brex.window.next_sessions(only_removed, .None, "s1")) == ""
     let empty: Vec<brex.rex.Session> = []
-    assert picked_session(brex.window.next_session(empty, .Some("s1"), "s1")) == ""
+    assert session_ids(brex.window.next_sessions(empty, .Some("s1"), "s1")) == ""
 }
 
 test "an emptied session is destroyed and the previous one opens" {
