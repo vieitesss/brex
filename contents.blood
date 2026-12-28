@@ -202,7 +202,11 @@ priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window
 priv fn owner(mut c: Contents, kind: u32, button: ui.Button) -> Owner {
     let (x, y) = c.pointer
     match brex.tabbar.State.pointer_event(mut c.tabs_bar, kind, button, x, y) {
-        .Swallowed => .Bar(.None),
+        .Swallowed => {
+            // The release of a press a block took is that block's, wherever it happens.
+            let held = kind == ui.engine.EV_UP && brex.splits.Splits.holds_pointer(c.splits, button)
+            if held { .Block } else { .Bar(.None) }
+        }
         .Pressed { redraw, clicked } => {
             if redraw { c.tabs_dirty = true }
             .Bar(clicked)
@@ -510,6 +514,43 @@ test "a scrollbar drag goes on over the bar, and nothing covered reaches it" {
         assert !brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
             test_splits_bar_captured(s, "b")
         })
+    }
+}
+
+test "a right or middle release over the tab bar reaches the program that took the press" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-release", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let t = test_terminal("b", (8, 20))?
+        test_feed(mut t, "\u{1b}[?1002h\u{1b}[?1006h")
+        let contents = contents_showing(mut win, move t, (300.0, 160.0))
+        defer contents.close()
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        // The host's button number, and the one a program is told.
+        let buttons: [(u32, str); 2] = [(1u32, "\u{1b}[<2;"), (2u32, "\u{1b}[<1;")]
+
+        for (button, report) in buttons {
+            let mods = button << ui.engine.BUTTON_SHIFT
+            let down = ui.engine.HostEvent { mods, ..pointer_event(ui.engine.EV_DOWN, 30.0, 60.0) }
+            let onto_bar = ui.engine.HostEvent { mods, ..pointer_event(ui.engine.EV_MOVE, 30.0, bar_y) }
+            let release = ui.engine.HostEvent { mods, ..pointer_event(ui.engine.EV_UP, 30.0, bar_y) }
+            for event in [down, onto_bar, release] {
+                let _ = brex.contents.Contents.take(mut contents, mut win, brex.input.decode(event), false, 0u64)
+            }
+            let sent = brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+                test_splits_unsent(s, "b")
+            })
+            assert sent.ends_with("m")
+            assert sent.contains(report)
+
+            let bar_down = ui.engine.HostEvent { mods, ..pointer_event(ui.engine.EV_DOWN, 30.0, bar_y) }
+            for event in [bar_down, release] {
+                assert brex.contents.Contents.take(mut contents, mut win, brex.input.decode(event), false, 0u64) is .Done
+            }
+            assert brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+                test_splits_unsent(s, "b")
+            }) == sent
+        }
     }
 }
 
