@@ -10,6 +10,8 @@ session's tabs and terminals, and switches between sessions.
 - Rex, with its server running on this machine
 - glibc 2.38 or newer, and the Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig libraries,
   which desktop distributions usually have
+- `fc-match` for bold and italic text (the `fontconfig` package on Debian and Ubuntu, separate from
+  `libfontconfig1`)
 
 ## Install
 

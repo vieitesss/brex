@@ -1,0 +1,214 @@
+/// Fontconfig lookups for the files of the terminal's monospace family.
+namespace brex.fonts
+
+priv const FORMAT: str = "%{family}\t%{file}\n"
+priv const LOOKUP_TIMEOUT_NS: u64 = 100_000_000
+priv const PLAIN_PATTERN: str = "monospace"
+priv const BOLD_PATTERN: str = "monospace:weight=bold"
+priv const ITALIC_PATTERN: str = "monospace:slant=italic"
+priv const BOLD_ITALIC_PATTERN: str = "monospace:weight=bold:slant=italic"
+
+/// One font file fontconfig matched, with the family it named.
+@derive(Eq)
+priv struct Match {
+    family: str,
+    file: str,
+}
+
+/// Files for the text styles of the plain monospace family; none when fc-match can't name one.
+pub struct Styles {
+    pub bold: Option<str>,
+    pub italic: Option<str>,
+    pub bold_italic: Option<str>,
+}
+
+/// Finds the files of the plain monospace family and its bold, italic and bold-italic faces.
+pub fn monospace() -> Styles needs { std.sys.Process } {
+    monospace_with("fc-match")
+}
+
+priv fn monospace_with(program: str) -> Styles needs { std.sys.Process } {
+    match styles_from(program) {
+        .Some(styles) => styles,
+        .None => no_styles(),
+    }
+}
+
+priv fn styles_from(program: str) -> Option<Styles> needs { std.sys.Process } {
+    let plain = find_with(program, PLAIN_PATTERN)?
+    let bold = find_with(program, BOLD_PATTERN)?
+    let italic = find_with(program, ITALIC_PATTERN)?
+    let bold_italic = find_with(program, BOLD_ITALIC_PATTERN)?
+    .Some(styles_for(plain, bold, italic, bold_italic))
+}
+
+priv fn no_styles() -> Styles {
+    Styles { bold: .None, italic: .None, bold_italic: .None }
+}
+
+priv fn styles_for(plain: Match, bold: Match, italic: Match, bold_italic: Match) -> Styles {
+    Styles {
+        bold: style_file(plain, bold),
+        italic: style_file(plain, italic),
+        bold_italic: style_file(plain, bold_italic),
+    }
+}
+
+priv fn style_file(plain: Match, found: Match) -> Option<str> {
+    if found.family != plain.family || found.file == plain.file { return .None }
+    .Some(found.file.clone())
+}
+
+priv fn find_with(program: str, pattern: str) -> Option<Match> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, FORMAT)
+    std.sys.arg(mut cmd, pattern)
+    std.sys.timeout(mut cmd, LOOKUP_TIMEOUT_NS)
+
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if output.timed_out || !(output.status is std.sys.Exit.Code { code: 0 }) { return .None }
+    parse_output(output.stdout)
+}
+
+priv fn parse_output(output: str) -> Option<Match> {
+    if !output.ends_with("\n") { return .None }
+    let line = output[0..output.len - 1u64].clone()
+    if line.contains("\n") || line.contains("\r") { return .None }
+
+    let tab = try {
+        line.find("\t")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let family = line[0u64..tab].clone()
+    let file = line[tab + 1u64..line.len].clone()
+    if family.is_empty() || !file.starts_with("/") { return .None }
+    .Some(Match { family: family.clone(), file: file.clone() })
+}
+
+priv fn test_match(family: str, file: str) -> Match {
+    Match { family: family.clone(), file: file.clone() }
+}
+
+test "font lookup keeps a style whose family matches the plain face" {
+    let plain = test_match("Terminess Nerd Font Mono", "/fonts/regular.ttf")
+    let bold = test_match("Terminess Nerd Font Mono", "/fonts/bold.ttf")
+    let italic = test_match("Terminess Nerd Font Mono", "/fonts/italic.ttf")
+    let bold_italic = test_match("Terminess Nerd Font Mono", "/fonts/bold-italic.ttf")
+    let styles = styles_for(plain, bold, italic, bold_italic)
+    assert styles.bold == .Some("/fonts/bold.ttf")
+    assert styles.italic == .Some("/fonts/italic.ttf")
+    assert styles.bold_italic == .Some("/fonts/bold-italic.ttf")
+}
+
+test "font lookup rejects a style from another family" {
+    let plain = test_match("Terminess Nerd Font Mono", "/fonts/regular.ttf")
+    let bold = test_match("Liberation Sans", "/fonts/other-bold.ttf")
+    let italic = test_match("Terminess Nerd Font Mono", "/fonts/italic.ttf")
+    let bold_italic = test_match("Liberation Sans", "/fonts/other-bold-italic.ttf")
+    let styles = styles_for(plain, bold, italic, bold_italic)
+    assert styles.bold is .None
+    assert styles.italic == .Some("/fonts/italic.ttf")
+    assert styles.bold_italic is .None
+}
+
+test "font lookup rejects a style missing from the family" {
+    let plain = test_match("Terminess Nerd Font Mono", "/fonts/regular.ttf")
+    let bold = test_match("Terminess Nerd Font Mono", "/fonts/regular.ttf")
+    let italic = test_match("Terminess Nerd Font Mono", "/fonts/italic.ttf")
+    let bold_italic = test_match("Terminess Nerd Font Mono", "/fonts/regular.ttf")
+    let styles = styles_for(plain, bold, italic, bold_italic)
+    assert styles.bold is .None
+    assert styles.italic == .Some("/fonts/italic.ttf")
+    assert styles.bold_italic is .None
+}
+
+test "font lookup reads family and file from fc-match output" {
+    let output = "Terminess Nerd Font Mono\t/fonts/regular.ttf\n"
+    assert parse_output(output) == .Some(test_match("Terminess Nerd Font Mono", "/fonts/regular.ttf"))
+}
+
+test "font lookup keeps a tab inside the font path" {
+    let output = "Terminess Nerd Font Mono\t/fonts/with\ttab.ttf\n"
+    assert parse_output(output) == .Some(test_match("Terminess Nerd Font Mono", "/fonts/with\ttab.ttf"))
+}
+
+test "font lookup falls back to the plain face when fc-match is absent" {
+    provide { std.sys.SystemProcess } {
+        let styles = monospace_with("brex-test-no-such-fc-match")
+        assert styles.bold is .None
+        assert styles.italic is .None
+        assert styles.bold_italic is .None
+    }
+}
+
+test "font lookup falls back to the plain face when fc-match prints unreadable output" {
+    provide { std.sys.SystemProcess } {
+        let styles = monospace_with("echo")
+        assert styles.bold is .None
+        assert styles.italic is .None
+        assert styles.bold_italic is .None
+    }
+}
+
+priv const FAKE_STYLES_SCRIPT: str = r#"#!/bin/sh
+case "$3" in
+monospace) file=regular ;;
+monospace:weight=bold) file=bold ;;
+monospace:slant=italic) file=italic ;;
+monospace:weight=bold:slant=italic) file=bold-italic ;;
+*) exit 1 ;;
+esac
+printf 'Test Mono\t/fonts/%s.ttf\n' "$file"
+"#
+
+priv const HANGING_SCRIPT: str = r#"#!/bin/sh
+sleep 2
+"#
+
+priv const HANG_BUDGET_NS: u64 = 500_000_000
+
+priv fn test_fake_program(path: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(path, script)?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "+x")
+    std.sys.arg(mut chmod, path)
+    let changed = std.sys.Process.run_status(chmod)?
+    if !(changed.status is std.sys.Exit.Code { code: 0 }) {
+        fail std.sys.IoError { kind: .Other { code: 1 }, path: path.clone() }
+    }
+}
+
+test "font lookup reads the style files fc-match prints" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-styles")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-match")?
+        test_fake_program(program, FAKE_STYLES_SCRIPT)?
+        let styles = monospace_with(program)
+        assert styles.bold == .Some("/fonts/bold.ttf")
+        assert styles.italic == .Some("/fonts/italic.ttf")
+        assert styles.bold_italic == .Some("/fonts/bold-italic.ttf")
+    }
+}
+
+test "font lookup falls back to the plain face when fc-match hangs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-hang")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-match")?
+        test_fake_program(program, HANGING_SCRIPT)?
+        let started_ns: u64 = std.sys.Clock.now()
+        let styles = monospace_with(program)
+        let elapsed_ns: u64 = std.sys.Clock.now() - started_ns
+        assert styles.bold is .None
+        assert styles.italic is .None
+        assert styles.bold_italic is .None
+        assert elapsed_ns < HANG_BUDGET_NS
+    }
+}

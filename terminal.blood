@@ -13,6 +13,11 @@ priv const FIRST: u64 = 65_536
 priv const NEAR_TOP: u64 = 5 // screens
 priv const MAX_DROP_NS: u64 = 100_000_000
 priv const MAX_COMPOSED: u64 = 1_024
+priv const BOLD_FACE: u8 = ui.FACE_USER
+priv const ITALIC_FACE: u8 = ui.FACE_USER + 1u8
+priv const BOLD_ITALIC_FACE: u8 = ui.FACE_USER + 2u8
+/// A path already selects the file's own style, so fontconfig's default weight applies.
+priv const FILE_WEIGHT: u8 = 0
 
 /// The area a terminal fills in app window points, relative to the window's origin.
 @derive(Copy, Eq) pub struct Rect {
@@ -34,6 +39,13 @@ priv const MAX_COMPOSED: u64 = 1_024
     pub changed: bool,
 }
 
+/// The user faces for bold, italic and bold-italic text; plain is the fallback for any style that didn't load.
+@derive(Copy, Eq) pub struct StyleFaces {
+    priv bold: u8,
+    priv italic: u8,
+    priv bold_italic: u8,
+}
+
 /// One live terminal: its identity and stream, with the pane, scrollback, bar, and fit that follow it.
 pub struct Terminal {
     priv session: str,
@@ -53,9 +65,26 @@ pub struct Terminal {
     priv hidden_rows: Option<u64> = .None,
 }
 
+/// Registers the style files with the window and returns the faces that loaded.
+pub fn StyleFaces.install(mut win: ui.Window, styles: brex.fonts.Styles) -> StyleFaces needs { ui.WindowHost } {
+    StyleFaces {
+        bold: install_face(mut win, BOLD_FACE, styles.bold),
+        italic: install_face(mut win, ITALIC_FACE, styles.italic),
+        bold_italic: install_face(mut win, BOLD_ITALIC_FACE, styles.bold_italic),
+    }
+}
+
+priv fn install_face(mut win: ui.Window, face: u8, file: Option<str>) -> u8 needs { ui.WindowHost } {
+    let path = match file {
+        .Some(path) => path.clone(),
+        .None => return ui.FACE_MONO,
+    }
+    if win.font(face, path, FILE_WEIGHT) { face } else { ui.FACE_MONO }
+}
+
 /// Opens a terminal's stream and loads its screen, scrollback, and first size.
 /// Returns none if the program exits before the window can show it.
-pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, session: str, block: str) -> Option<Terminal>
+pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, session: str, block: str, faces: StyleFaces) -> Option<Terminal>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
     let startup_title = startup_title(mut rex, session, block)?
@@ -75,7 +104,7 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
 
         let pane = brex.older.new_pane(size.rows, size.cols)
         pane.set_metrics(cell_metrics(win), FONT_SIZE)
-        if win.font(ui.FACE_USER, "monospace", 3) { pane.bold_face = ui.FACE_USER }
+        apply_style_faces(mut pane, faces)
 
         rex.own(session, block, true)?
 
@@ -756,6 +785,12 @@ priv fn resize(mut pane: ui.terminal.PaneState, cols: u64, rows: u64) {
     pane.dirty = true
 }
 
+priv fn apply_style_faces(mut pane: ui.terminal.PaneState, faces: StyleFaces) {
+    pane.bold_face = faces.bold
+    pane.italic_face = faces.italic
+    pane.bold_italic_face = faces.bold_italic
+}
+
 /// How big one character is in the system's monospace font.
 priv fn cell_metrics(win: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
     let base = ui.terminal.CellMetrics.default_mono()
@@ -889,6 +924,24 @@ priv fn test_unsent_text(t: Terminal) -> str {
 }
 
 priv fn test_row_text(t: Terminal, row: u64) -> str { t.pane.term.row_text(row) }
+
+test "style faces set each style and fall back to the plain face" {
+    let pane = brex.older.new_pane(4, 12)
+    apply_style_faces(mut pane, StyleFaces { bold: ui.FACE_USER, italic: ui.FACE_MONO, bold_italic: BOLD_ITALIC_FACE })
+    assert pane.mono_face == ui.FACE_MONO
+    assert pane.bold_face == ui.FACE_USER
+    assert pane.italic_face == ui.FACE_MONO
+    assert pane.bold_italic_face == BOLD_ITALIC_FACE
+}
+
+test "installing missing style files keeps the plain face" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(300.0, 160.0, "style-faces", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let styles = brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None }
+        assert StyleFaces.install(mut win, styles) == StyleFaces { bold: ui.FACE_MONO, italic: ui.FACE_MONO, bold_italic: ui.FACE_MONO }
+    }
+}
 
 namespace brex.rex
 
