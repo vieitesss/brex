@@ -2,13 +2,14 @@
 
 move X Y | down | up | rdown | rup | mdown | mup | wheel N | hwheel N   (positive N: down, right)
 """
+import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import time
 
-WIDTH, HEIGHT = 1000, 700
 BUTTONS = {
     "down": (0x110, 1), "up": (0x110, 0),
     "rdown": (0x111, 1), "rup": (0x111, 0),
@@ -42,6 +43,15 @@ def now():
     return uint(int(time.monotonic() * 1000) & 0xFFFFFFFF)
 
 
+def output_size():
+    outputs = json.loads(subprocess.check_output(
+        ["swaymsg", "-t", "get_outputs", "-r"], text=True
+    ))
+    output = next((o for o in outputs if o.get("focused")), outputs[0])
+    rect = output["rect"]
+    return rect["width"], rect["height"]
+
+
 def read_globals():
     buf, names = b"", {}
     while True:
@@ -72,7 +82,8 @@ with os.fdopen(os.open(sys.argv[1], os.O_RDWR), "rb", buffering=0) as fifo:
             continue
 
         if words[0] == "move":
-            request(POINTER, 1, now(), uint(int(words[1])), uint(int(words[2])), uint(WIDTH), uint(HEIGHT))
+            width, height = output_size()
+            request(POINTER, 1, now(), uint(int(words[1])), uint(int(words[2])), uint(width), uint(height))
         elif words[0] in BUTTONS:
             code, state = BUTTONS[words[0]]
             request(POINTER, 2, now(), uint(code), uint(state))
