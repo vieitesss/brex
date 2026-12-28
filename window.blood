@@ -174,10 +174,10 @@ priv fn classify_refusal(code: str, message: str) -> Refusal {
 
 /// Opens a block, rereading the view if it vanished while opening.
 priv fn attempt_open(path: str, session: str, mut win: ui.Window, mut rex: brex.rex.Control, block: str,
-    faces: brex.terminal.StyleFaces, size_pt: f32) -> Attempt
+    faces: brex.terminal.StyleFaces, colors: brex.theme.Colors, size_pt: f32) -> Attempt
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
     let opened: Option<brex.terminal.Terminal> = try {
-        brex.terminal.Terminal.open(path, mut win, mut rex, session, block, faces, size_pt)?
+        brex.terminal.Terminal.open(path, mut win, mut rex, session, block, faces, colors, size_pt)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             match classify_refusal(code, message) {
@@ -466,7 +466,7 @@ priv fn run_session_next(session: str, session_label: str, path: str, mut win: u
     let overlay: Option<brex.session_picker.OpenPicker> = .None
     let outcome = try {
         run_session(move state, mut win, mut rex, mut shortcuts, mut poll, window_seen,
-            shell.faces, mut shell.input, mut overlay, move pending)?
+            shell.faces, shell.colors, mut shell.input, mut overlay, move pending)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             if from is .Named {
@@ -827,26 +827,25 @@ fn draw_picker_screen(screen: PickerScreen, mut v: ui.View<Nothing>) {
     brex.picker.draw(screen.state, screen.window.0, screen.window.1, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
 }
 
-priv fn draw_picker(mut win: ui.Window, mut scene: ui.Scene<Nothing>, state: brex.picker.State, window: (f32, f32))
-    needs { ui.WindowHost } {
-    let theme = ui.terminal.Theme.dark()
-    let fg = ui.terminal.srgb_to_ui(theme.fg, 1.0)
-    let bg = ui.terminal.srgb_to_ui(theme.bg, 1.0)
+priv fn draw_picker(mut win: ui.Window, mut scene: ui.Scene<Nothing>, state: brex.picker.State,
+    colors: brex.theme.Colors, window: (f32, f32)) needs { ui.WindowHost } {
+    let (fg, bg) = brex.theme.fg_bg(colors.terminal)
     scene.invalidate()
     let kind = scene.step_host_with(PickerScreen { state: state.clone(), window, fg, bg }, mut win, draw_picker_screen)
     let _ = win.present(mut scene, kind, scene.wants_frame())
 }
 
 priv fn draw_picker_if_dirty(mut picker: brex.session_picker.OpenPicker, mut win: ui.Window,
-    mut scene: ui.Scene<Nothing>, window: (f32, f32)) needs { ui.WindowHost } {
+    mut scene: ui.Scene<Nothing>, colors: brex.theme.Colors, window: (f32, f32)) needs { ui.WindowHost } {
     if picker.needs_draw() {
-        draw_picker(mut win, mut scene, brex.session_picker.OpenPicker.state(picker), window)
+        draw_picker(mut win, mut scene, brex.session_picker.OpenPicker.state(picker), colors, window)
         picker.drawn()
     }
 }
 
 priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll,
-    mut picker: brex.session_picker.OpenPicker, mut input: Input, mut scene: ui.Scene<Nothing>, mut watches: Watches) -> WindowNext
+    mut picker: brex.session_picker.OpenPicker, mut input: Input, mut scene: ui.Scene<Nothing>, mut watches: Watches,
+    colors: brex.theme.Colors) -> WindowNext
     needs { ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     watches.control(win, rex)
@@ -859,7 +858,7 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
             watches.rearm()
             let _ = picker.follow_list(mut rex, input.size().1)?
         }
-        draw_picker_if_dirty(mut picker, mut win, mut scene, input.size())
+        draw_picker_if_dirty(mut picker, mut win, mut scene, colors, input.size())
 
         input.poll(win, MAX_WAIT_MS)
         let quit = false
@@ -938,7 +937,7 @@ priv fn session_size(mut win: ui.Window, terminal: brex.terminal.Terminal, windo
 /// Keeps `overlay` as its open picker, if any; `input` holds the app window's size.
 priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
     mut shortcuts: brex.actions.Shortcuts, mut poll: brex.rex.ControlPoll, window_seen: bool,
-    faces: brex.terminal.StyleFaces, mut input: Input,
+    faces: brex.terminal.StyleFaces, colors: brex.theme.Colors, mut input: Input,
     mut overlay: Option<brex.session_picker.OpenPicker>, move pending: Vec<brex.rex.ClientAction>) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
@@ -954,7 +953,7 @@ priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.
     } else {
         first_start(mut state, mut win, mut rex, input,
             { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> Attempt =>
-                attempt_open(path, session, mut win, mut rex, block, faces, size_pt) })?
+                attempt_open(path, session, mut win, mut rex, block, faces, colors, size_pt) })?
     }
     let (window, scene_size, preopened) = match move first {
         .Opened(t) => {
@@ -981,6 +980,7 @@ priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.
 
     let live = Live { state, contents: brex.contents.Contents.new(), watches: Watches { wakes: [] } }
     defer live.contents.close()
+    live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.set_theme(mut splits, colors))
 
     let scene = ui.Scene.open<Nothing>(512, scene_size.0, scene_size.1)
     defer scene.close()
@@ -1002,7 +1002,7 @@ priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.
     }
     match follow_view(mut live, mut win, mut rex, mut input,
         { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> Attempt =>
-            attempt_open(path, session, mut win, mut rex, block, faces, size_pt) })? {
+            attempt_open(path, session, mut win, mut rex, block, faces, colors, size_pt) })? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -1014,7 +1014,7 @@ priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.
         let batch = std.mem.replace(mut queued, [])
         match session_pass(mut live, mut win, mut rex, mut poll, mut shortcuts, mut scene, mut input, mut drawn_at, move batch,
             { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> Attempt =>
-                attempt_open(path, session, mut win, mut rex, block, faces, size_pt) })? {
+                attempt_open(path, session, mut win, mut rex, block, faces, colors, size_pt) })? {
             .Continue => {}
             outcome => break outcome,
         }
@@ -1069,7 +1069,8 @@ priv fn draw_pass(mut live: Live, mut win: ui.Window, mut scene: ui.Scene<Nothin
     if live.overlay is .Some(_) {
         let held = std.mem.replace(mut live.overlay, .None)
         let .Some(picker) = held else { return .None }
-        draw_picker_if_dirty(mut picker, mut win, mut scene, window)
+        let colors = live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.theme(splits))
+        draw_picker_if_dirty(mut picker, mut win, mut scene, colors, window)
         live.overlay = .Some(move picker)
         changed = false
         drawn_at = now
@@ -2646,7 +2647,7 @@ priv fn run_terminal_session(move options: TerminalSessionOptions)
             serve_terminal_session(server, "s", target, gone_after, allow_resizes, sessions)?
         }
         let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.run_session(
-            move state, mut win, mut c, mut shortcuts, mut poll, true, faces, mut input, mut overlay, [])
+            move state, mut win, mut c, mut shortcuts, mut poll, true, faces, brex.theme.builtin(), mut input, mut overlay, [])
         brex.rex.ControlPoll.close(mut poll)
         c.close()
         let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move control_task) {
@@ -3904,12 +3905,12 @@ test "the picker arms a fresh Rex wake every time it starts" {
         defer watches.clear()
 
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
-        let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)?
+        let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches, brex.theme.builtin())?
         assert watches.wakes.len() == 1u64
 
         watches.clear()
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
-        let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)?
+        let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches, brex.theme.builtin())?
         assert watches.wakes.len() == 1u64
     }
 }
@@ -3936,7 +3937,7 @@ test "the full picker draws before its first event" {
         defer watches.clear()
 
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
-        let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)?
+        let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches, brex.theme.builtin())?
         let text = ui.Id.root().child("brex_picker").child("brex_picker_input").child("brex_picker_text")
         assert scene.rect_of(text) is .Some
     }
@@ -4438,7 +4439,7 @@ priv fn click_session_tab(view: SessionView, window: (f32, f32), input_at: (f32,
         }
         let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.run_session(
             move state, mut win, mut c, mut shortcuts, mut poll, true,
-            faces, mut input, mut overlay, [])
+            faces, brex.theme.builtin(), mut input, mut overlay, [])
         let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
             .Ok(seen) => seen,
             .Err(_) => { assert false; let empty: Vec<str> = []; empty },
@@ -6117,7 +6118,7 @@ test "a resize in the picker is the size of the session that comes after it" {
             let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
                 serve_replies(server, replies)?
             }
-            let result: Result<brex.window.WindowNext, brex.rex.Error> = try brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)
+            let result: Result<brex.window.WindowNext, brex.rex.Error> = try brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches, brex.theme.builtin())
             let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
                 .Ok(seen) => seen,
                 .Err(_) => { assert false; let empty: Vec<str> = []; empty },
@@ -6175,7 +6176,7 @@ test "a resize after a choice in the picker is the size of the session that come
             let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
                 serve_replies(server, replies)?
             }
-            let result: Result<brex.window.WindowNext, brex.rex.Error> = try brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)
+            let result: Result<brex.window.WindowNext, brex.rex.Error> = try brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches, brex.theme.builtin())
             let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
                 .Ok(seen) => seen,
                 .Err(_) => { assert false; let empty: Vec<str> = []; empty },
@@ -6449,7 +6450,7 @@ test "a refused choice in the app-window picker drops the rest of the batch" {
                 let _ = std.sys.Net.send(waker, "x")?
                 seen
             }
-            let result: Result<brex.window.WindowNext, brex.rex.Error> = try brex.window.run_picker(mut win, mut c, mut poll, mut picker, mut input, mut scene, mut watches)
+            let result: Result<brex.window.WindowNext, brex.rex.Error> = try brex.window.run_picker(mut win, mut c, mut poll, mut picker, mut input, mut scene, mut watches, brex.theme.builtin())
             let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
                 .Ok(seen) => seen,
                 .Err(_) => { assert false; let empty: Vec<str> = []; empty },
