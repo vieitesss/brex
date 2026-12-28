@@ -109,7 +109,7 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
 
         rex.own(session, block, true)?
         let _ = try {
-            rex.set_theme(session, block, rex_theme(pane.snap_theme, pane.theme_kind()))?
+            announce_theme(mut rex, session, block, pane.snap_theme, pane.theme_kind())?
             true
         } catch {
             brex.rex.Error.Refused { .. } => false,
@@ -513,6 +513,20 @@ priv fn act(mut t: Terminal, win: ui.Window, now: u64, mut actions: Vec<ui.termi
             }
         }
     }
+}
+
+/// Tells Rex the colors we draw with, passing through the other scheme first. A program that started
+/// before we opened its terminal has already asked for the colors, and asks again only when Rex
+/// reports a scheme change.
+priv fn announce_theme(mut rex: brex.rex.Control, session: str, block: str, theme: ui.terminal.Theme, kind: ui.terminal.ThemeKind)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let other: ui.terminal.ThemeKind = match kind {
+        .Dark => .Light,
+        .Light => .Dark,
+    }
+
+    rex.set_theme(session, block, rex_theme(theme, other))?
+    rex.set_theme(session, block, rex_theme(theme, kind))?
 }
 
 priv fn rex_theme(theme: ui.terminal.Theme, kind: ui.terminal.ThemeKind) -> brex.rex.TerminalTheme {
@@ -1679,9 +1693,9 @@ priv fn serve_stream(listener: std.os.Fd) needs { std.sys.Unix, std.sys.Net } fa
     }
 }
 
-/// Answers the requests `Terminal.open` sends, refusing the theme with `code`.
+/// Answers the requests `Terminal.open` sends, refusing the theme if given a code to refuse it with.
 /// Returns the requests it saw as "method payload".
-priv fn serve_open(server: std.os.Fd, code: str) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn serve_open(server: std.os.Fd, theme_refusal: Option<str>) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
     let seen: Vec<str> = []
     loop {
         let sent = match next_frame(server) {
@@ -1697,7 +1711,10 @@ priv fn serve_open(server: std.os.Fd, code: str) -> Vec<str> needs { std.sys.Net
         } else if sent.method == "session.own_block" {
             ok(id, "{}")
         } else if sent.method == "com.superlogical.terminal.set_theme" {
-            failed(id, code, "theme refused")
+            match theme_refusal {
+                .Some(code) => failed(id, code, "theme refused"),
+                .None => ok(id, "{}"),
+            }
         } else if sent.method == "com.superlogical.terminal.format" {
             ok(id, "{\"content\":\"\"}")
         } else {
@@ -1709,54 +1726,80 @@ priv fn serve_open(server: std.os.Fd, code: str) -> Vec<str> needs { std.sys.Net
     seen
 }
 
-test "a terminal opens and sends the palette when Rex refuses the theme" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("t")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = std.r#test.TempDir.join(dir, "s")?
-        // Room for the terminal's connection and the test's wake connection.
-        let listener = std.sys.Unix.listen(path, 2)?
-        defer std.sys.Net.close_quiet(move listener)
-        let (c, server) = test_replies([])?
-        defer std.sys.Net.close_quiet(move server)
+/// Opens a terminal against a fake Rex and returns the requests Rex saw as "method payload".
+priv fn requests_on_open(theme_refusal: Option<str>) -> Vec<str>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+    fails { std.sys.IoError, brex.rex.Error } {
+    let dir = std.r#test.TempDir.with_prefix("t")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.r#test.TempDir.join(dir, "s")?
+    // Room for the terminal's connection and the test's wake connection.
+    let listener = std.sys.Unix.listen(path, 2)?
+    defer std.sys.Net.close_quiet(move listener)
+    let (c, server) = test_replies([])?
+    defer std.sys.Net.close_quiet(move server)
 
-        let win = ui.Window.open(300.0, 160.0, "open-theme", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
-        assert win.is_open()
-        defer win.close()
-        let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+    let win = ui.Window.open(300.0, 160.0, "open-theme", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    assert win.is_open()
+    defer win.close()
+    let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
 
-        scope {
-            let stream_task: std.tasks.Task<(), std.sys.IoError> = fork { serve_stream(listener)? }
-            let control_task: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { serve_open(server, "unknown_method")? }
-            let opened: Result<Option<brex.terminal.Terminal>, brex.rex.Error> = try brex.terminal.Terminal.open(
-                path, mut win, mut c, "s", "b", faces, brex.terminal.FONT_SIZE)
-            c.close()
-            // Unblock serve_stream when Terminal.open returned without connecting.
-            let woken = try {
-                let wake = std.sys.Unix.connect(path)?
-                std.sys.Net.close_quiet(move wake)
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move control_task) {
-                .Ok(seen) => seen,
-                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
-            }
-            let opened_ok = match opened {
-                .Ok(.Some(t)) => { brex.terminal.Terminal.close(move t); true },
-                .Ok(.None) => false,
-                .Err(_) => false,
-            }
-            match std.tasks.Task.join<(), std.sys.IoError>(move stream_task) {
-                .Ok(_) => {},
-                .Err(_) => assert false,
-            }
-
-            assert woken
-            assert opened_ok
-            assert seen.contains("com.superlogical.terminal.set_theme {\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{\"foreground\":\"#e0e4eb\",\"background\":\"#0f1116\",\"cursor\":\"#f0525f\",\"scheme\":\"dark\",\"palette\":[\"0=#2c2d34\",\"1=#f46e73\",\"2=#7dcfa1\",\"3=#edc478\",\"4=#84b0f0\",\"5=#d394d6\",\"6=#85cfda\",\"7=#c6c7cb\",\"8=#80838c\",\"9=#fc9192\",\"10=#97e5b8\",\"11=#fada99\",\"12=#a2c6fb\",\"13=#e4afe6\",\"14=#a5e4ee\",\"15=#f1f2f4\"]}}")
+    scope {
+        let stream_task: std.tasks.Task<(), std.sys.IoError> = fork { serve_stream(listener)? }
+        let control_task: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { serve_open(server, theme_refusal)? }
+        let opened: Result<Option<brex.terminal.Terminal>, brex.rex.Error> = try brex.terminal.Terminal.open(
+            path, mut win, mut c, "s", "b", faces, brex.terminal.FONT_SIZE)
+        c.close()
+        // Unblock serve_stream when Terminal.open returned without connecting.
+        let woken = try {
+            let wake = std.sys.Unix.connect(path)?
+            std.sys.Net.close_quiet(move wake)
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
         }
+        let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move control_task) {
+            .Ok(seen) => seen,
+            .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+        }
+        let opened_ok = match opened {
+            .Ok(.Some(t)) => { brex.terminal.Terminal.close(move t); true },
+            .Ok(.None) => false,
+            .Err(_) => false,
+        }
+        match std.tasks.Task.join<(), std.sys.IoError>(move stream_task) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+
+        assert woken
+        assert opened_ok
+        return seen
+    }
+}
+
+/// The request that tells Rex brex's dark palette, under the given scheme.
+priv fn theme_request(scheme: str) -> str {
+    "com.superlogical.terminal.set_theme {\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{\"foreground\":\"#e0e4eb\",\"background\":\"#0f1116\",\"cursor\":\"#f0525f\",\"scheme\":\"$scheme\",\"palette\":[\"0=#2c2d34\",\"1=#f46e73\",\"2=#7dcfa1\",\"3=#edc478\",\"4=#84b0f0\",\"5=#d394d6\",\"6=#85cfda\",\"7=#c6c7cb\",\"8=#80838c\",\"9=#fc9192\",\"10=#97e5b8\",\"11=#fada99\",\"12=#a2c6fb\",\"13=#e4afe6\",\"14=#a5e4ee\",\"15=#f1f2f4\"]}}"
+}
+
+test "opening a terminal switches the scheme so a running program asks for the palette again" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seen = requests_on_open(.None)?
+        let themes: Vec<str> = []
+        for request in seen {
+            if request.starts_with("com.superlogical.terminal.set_theme ") { themes.push(request.clone()) }
+        }
+
+        assert themes == [theme_request("light"), theme_request("dark")]
+    }
+}
+
+test "a terminal opens when Rex refuses the theme" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seen = requests_on_open(.Some("unknown_method"))?
+
+        assert seen.contains(theme_request("light"))
     }
 }
 
