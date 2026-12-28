@@ -3022,84 +3022,72 @@ test "the picker arms a fresh Rex wake every time it starts" {
     }
 }
 
-test "following the same descriptors keeps the window watches" {
-    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live } {
+test "a follow with no stream change keeps the window watches, and following after control watches the streams again" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "watches keep", .Dark, .Headless { scale: .Scale1x })
         defer win.close()
-        let (a, a_peer) = std.sys.Unix.pair()?
-        defer std.sys.Net.close_quiet(move a)
-        defer std.sys.Net.close_quiet(move a_peer)
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
 
-        let watches = brex.window.Watches { wakes: [] }
-        defer watches.clear()
-        let fd = a.borrow().raw_fd()
-        brex.window.Watches.replace(mut watches, win, [fd])
-        assert watches.wakes.len() == 1u64
-        let kept = watches.wakes[0]
-
-        brex.window.Watches.replace(mut watches, win, [fd])
-        assert watches.wakes.len() == 1u64
-        assert kept.rearm()
-    }
-}
-
-test "a swap moves the window watches to the new stream" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
-        let win = ui.Window.open(300.0, 160.0, "watches", .Dark, .Headless { scale: .Scale1x })
-        assert win.is_open()
-
-        let watches = brex.window.Watches { wakes: [] }
-
-        let (extra, extra_peer) = std.sys.Unix.pair()?
-        defer std.sys.Net.close_quiet(move extra)
-        defer std.sys.Net.close_quiet(move extra_peer)
-        match win.watch_fd(extra.borrow().raw_fd()) {
-            .Some(wake) => watches.wakes.push(move wake),
-            .None => assert false,
-        }
-
-        let bindings: Vec<brex.keys.Binding> = [brex.keys.Binding {
-            keys: ["ctrl+shift+t"],
-            action: "pane.zoom",
-        }]
-
-        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let input = brex.window.Input.new((300.0, 160.0))
-        let letter: u8 = 't'
-        let shortcut = ui.engine.HostEvent {
-            kind: ui.engine.EV_TEXT,
-            mods: raw_ctrl() | HOST_SHIFT,
-            a: 0,
-            b: letter.to_i32(),
-            t_ns: 0u64,
-        }
-        input.script([shortcut])
-
+        let t = test_terminal("b", (24, 80))?
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
             label: "dev",
-            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1", "b2"]),
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
             shown: "",
         }
-        let (c, server) = test_replies([
-            ok(1, "{}"),
-            ok(2, std.json.encode(view_of(2u64, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
-        ])?
-        defer std.sys.Net.close_quiet(move server)
-        defer c.close()
-
-        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
-        let t = test_terminal("b1", (24, 80))?
-        let live = live_of(mut win, move state, move t, move watches, (300.0, 160.0))
-        defer win.close()
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
         defer live.splits.close()
         defer live.watches.clear()
-        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64,
-            test_open)?
-        assert driven is .Continue
-        assert test_splits_with_terminal(mut live.splits, "b2", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.block(t)) == .Some("b2")
+
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, test_open)? is .Continue
         assert live.watches.wakes.len() == 2u64
+        let kept = live.watches.wakes[0]
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, test_open)? is .Continue
+        assert live.watches.wakes.len() == 2u64
+        assert kept.rearm()
+
+        brex.window.Watches.control(mut live.watches, win, c)
+        assert live.watches.wakes.len() == 1u64
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, test_open)? is .Continue
+        assert live.watches.wakes.len() == 2u64
+    }
+}
+
+test "a swap moves the window watches to the new stream" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.open(300.0, 160.0, "watches", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+
+        let t = test_terminal("b1", (24, 80))?
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        defer live.watches.clear()
+
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, test_open)? is .Continue
+        let old_fd = test_splits_stream_fd(live.splits, "b1", c)
+        let old_wake = live.watches.wakes[0]
+
+        live.state.view = view_of(2u64, "b2", brex.layout.TERMINAL, ["b2"])
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, test_open)? is .Continue
+        let new_fd = test_splits_stream_fd(live.splits, "b2", c)
+        assert new_fd == old_fd
+        assert live.watches.wakes.len() == 2u64
+        assert !old_wake.rearm()
     }
 }
 
