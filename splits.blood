@@ -1,0 +1,2514 @@
+/// Keeps all the live terminals of the active tab together, each in its own place.
+namespace brex.splits
+
+priv const LINE_FAINT: f32 = 0.20
+priv const LINE_FOCUS: f32 = 0.65
+priv const LABEL_TINT: f32 = 0.85
+
+priv enum Content {
+    Label,
+    Terminal(Option<brex.terminal.Terminal>),
+}
+
+/// What a slot keeps when the active tab shows its block again.
+priv struct Carryover {
+    content: Content,
+    told_focus: bool,
+    drained: bool,
+    needs_open: bool,
+}
+
+/// One block the active tab shows and the terminal attached to it, if any.
+priv struct Slot {
+    priv shown: brex.layout.ShownBlock,
+    priv content: Content = .Label,
+    priv told_focus: bool = true,
+    priv drained: bool = true,
+}
+
+priv fn content_is_terminal(content: Content) -> bool {
+    match content {
+        .Terminal(_) => true,
+        .Label => false,
+    }
+}
+
+priv fn content_is_live(content: Content) -> bool {
+    match content {
+        .Terminal(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// What reading every terminal left: whether all output drained and which blocks ended.
+pub struct Output {
+    pub drained: bool,
+    pub ended: Vec<str>,
+}
+
+/// Why loading, fitting, or typing in one terminal was refused.
+pub struct LoadRefusal {
+    pub block: str,
+    pub code: str,
+    pub message: str,
+}
+
+/// The terminals shown in the active tab.
+pub struct Splits {
+    priv slots: Vec<Slot> = Vec.new_linear<Slot>(),
+    priv lines: Vec<brex.terminal.Rect> = [],
+    priv app_focused: bool = true,
+    priv pending_keys: Vec<str> = [],
+    priv pointer_block: Option<str> = .None,
+    priv read_cursor: u64 = 0,
+    priv dirty: bool = false,
+    priv laid_out: bool = false,
+    priv stream_epoch: u64 = 0,
+}
+
+pub fn Splits.new() -> Splits {
+    Splits {}
+}
+
+/// A number that changes whenever a live stream is added, closed, or ends.
+pub fn Splits.streams_version(s: Splits) -> u64 { s.stream_epoch }
+
+/// Follows the active tab's blocks: closes terminals no longer shown, moves the rest to their
+/// new rectangles, adopts the new separation lines, and returns the blocks whose terminal must
+/// be opened.
+pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown, now: u64) -> Vec<str>
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let lines = shown.lines.clone()
+    let old_lines = std.mem.replace(mut s.lines, lines)
+    let old_slots: Vec<Slot> = std.mem.replace(mut s.slots, Vec.new_linear<Slot>())
+    let next: Vec<Slot> = Vec.new_linear<Slot>()
+    let open: Vec<str> = []
+
+    for block in shown.blocks {
+        let old_ix: Option<u64> = if block.terminal { slot_index(old_slots, block.block_id) } else { .None }
+        let carried: Carryover = if old_ix is .Some(ix) {
+            let placeholder: Content = if content_is_terminal(old_slots[ix].content) { .Terminal(.None) } else { .Label }
+            let kept = std.mem.replace(mut old_slots[ix].content, move placeholder)
+            let told_focus = old_slots[ix].told_focus
+            let drained = old_slots[ix].drained
+            match move kept {
+                .Terminal(.Some(t)) => {
+                    if !same_rect(block.rect, old_slots[ix].shown.rect) {
+                        brex.terminal.Terminal.place(mut t, block.rect)
+                        if old_slots[ix].shown.rect.width != block.rect.width {
+                            brex.terminal.Terminal.redraw(mut t)
+                        }
+                    }
+                    Carryover { content: .Terminal(.Some(move t)), told_focus, drained, needs_open: false }
+                }
+                .Terminal(.None) => Carryover { content: .Terminal(.None), told_focus: true, drained: true, needs_open: true }
+                .Label => Carryover { content: .Terminal(.None), told_focus: true, drained: true, needs_open: true }
+            }
+        } else if block.terminal {
+            Carryover { content: .Terminal(.None), told_focus: true, drained: true, needs_open: true }
+        } else {
+            Carryover { content: .Label, told_focus: true, drained: true, needs_open: false }
+        }
+        if carried.needs_open { open.push(block.block_id.clone()) }
+
+        let slot_shown = brex.layout.ShownBlock {
+            block_id: block.block_id.clone(),
+            label: block.label.clone(),
+            terminal: block.terminal,
+            focused: block.focused,
+            rect: block.rect,
+        }
+        let slot = Slot { shown: slot_shown, content: carried.content, told_focus: carried.told_focus, drained: carried.drained }
+        next.push_linear(move slot)
+    }
+
+    if layout_differs(old_slots, next, old_lines, s.lines) {
+        if s.laid_out { s.dirty = true }
+    }
+    s.laid_out = true
+
+    let empty = std.mem.replace(mut s.slots, move next)
+    close_slots(move empty)
+    drop_slots(mut s, move old_slots)
+    adopt_pending(mut s)
+    sync_focus(mut s, mut win, now)
+    return open
+}
+
+/// Attaches a terminal the window opened for a shown terminal block.
+pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Terminal, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let block = brex.terminal.Terminal.block(t)
+    if slot_index(s.slots, block) is .Some(ix) {
+        if content_is_terminal(s.slots[ix].content) {
+            let .Some((slot, last)) = detach_slot(mut s, ix) else {
+                brex.terminal.Terminal.close(move t)
+                return
+            }
+            let Slot { shown, content, told_focus, drained } = move slot
+            match move content {
+                .Terminal(.None) => {
+                    let wanted = s.app_focused && shown.focused
+                    if !wanted { brex.terminal.Terminal.set_focus(mut t, mut win, false, now) }
+                    brex.terminal.Terminal.place(mut t, shown.rect)
+                    let slot = Slot {
+                        shown, content: .Terminal(.Some(move t)), told_focus: wanted, drained,
+                    }
+                    restore_slot(mut s, ix, last, move slot)
+                    mark_streams_changed(mut s)
+                    adopt_pending(mut s)
+                    return
+                }
+                .Terminal(.Some(existing)) => {
+                    let slot = Slot {
+                        shown, content: .Terminal(.Some(move existing)), told_focus, drained,
+                    }
+                    restore_slot(mut s, ix, last, move slot)
+                }
+                .Label => {
+                    let slot = Slot { shown, content: .Label, told_focus, drained }
+                    restore_slot(mut s, ix, last, move slot)
+                }
+            }
+        }
+    }
+
+    brex.terminal.Terminal.close(move t)
+}
+
+/// Tells the terminals whether the app window has keyboard focus.
+pub fn Splits.set_focus(mut s: Splits, mut win: ui.Window, focused: bool, now: u64)
+    needs { ui.WindowHost } {
+    s.app_focused = focused
+    sync_focus(mut s, mut win, now)
+}
+
+/// Returns the block under a point in app window points.
+priv fn Splits.block_at(s: Splits, x: f32, y: f32) -> Option<str> {
+    match block_index(s.slots, x, y) {
+        .Some(ix) => .Some(s.slots[ix].shown.block_id.clone()),
+        .None => .None,
+    }
+}
+
+/// Returns the block under a point when it is not already focused.
+pub fn Splits.unfocused_block_at(s: Splits, x: f32, y: f32) -> Option<str> {
+    match block_index(s.slots, x, y) {
+        .Some(ix) => {
+            if s.slots[ix].shown.focused {
+                .None
+            } else {
+                .Some(s.slots[ix].shown.block_id.clone())
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Feeds one host event to the focused terminal, or to the block under a pointer event.
+pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
+    needs { ui.WindowHost } {
+    if is_pointer_event(event.kind) {
+        route_pointer(mut s, mut win, event, pointer, now)
+        return
+    }
+
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].shown.focused {
+            let _ = with_slot(mut s, i, |mut t: brex.terminal.Terminal| {
+                if !brex.terminal.Terminal.ended(t) {
+                    brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now)
+                }
+            })
+            return
+        }
+    }
+}
+
+/// Whether any shown terminal or the block layout needs a frame drawn.
+pub fn Splits.needs_redraw(s: Splits) -> bool {
+    if s.dirty { return true }
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].content {
+            .Terminal(.Some(t)) => {
+                if brex.terminal.Terminal.needs_redraw(t) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Asks for a frame even though no terminal changed, such as after the tab bar changed.
+pub fn Splits.request_redraw(mut s: Splits) { s.dirty = true }
+
+/// Marks every live terminal as needing a frame, such as after a picker over them closes.
+pub fn Splits.redraw_drawings(mut s: Splits) {
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.redraw(mut t))
+}
+
+/// Marks a block as holding the pointer until its release.
+priv fn Splits.capture_pointer(mut s: Splits, block: str) { s.pointer_block = .Some(block.clone()) }
+
+/// Runs `visit` on one block's live terminal, if it has one.
+priv fn Splits.with_terminal<R>(mut s: Splits, block: str, visit: (mut brex.terminal.Terminal) -> R) -> Option<R> {
+    let .Some(ix) = slot_index(s.slots, block) else { return .None }
+    with_slot(mut s, ix, visit)
+}
+
+/// Runs `visit` on the terminal attached to one slot, if it has one.
+priv fn detach_slot(mut s: Splits, ix: u64) -> Option<(Slot, u64)> {
+    let last = s.slots.len_linear() - 1u64
+    s.slots.swap(ix, last)
+    let slot = s.slots.pop_linear() catch { _ => { assert false; return .None } }
+    .Some((slot, last))
+}
+
+priv fn restore_slot(mut s: Splits, ix: u64, last: u64, move slot: Slot) {
+    s.slots.push_linear(move slot)
+    s.slots.swap(ix, last)
+}
+
+/// Runs `visit` on the terminal attached to one slot, if it has one.
+priv fn with_slot<R>(mut s: Splits, ix: u64, visit: (mut brex.terminal.Terminal) -> R) -> Option<R> {
+    let .Some((slot, last)) = detach_slot(mut s, ix) else { return .None }
+    let Slot { shown, content, told_focus, drained } = move slot
+    let out = match move content {
+        .Terminal(.Some(t)) => {
+            let out = visit(mut t)
+            let slot = Slot {
+                shown, content: .Terminal(.Some(move t)), told_focus, drained,
+            }
+            restore_slot(mut s, ix, last, move slot)
+            .Some(out)
+        }
+        .Terminal(.None) => {
+            let slot = Slot { shown, content: .Terminal(.None), told_focus, drained }
+            restore_slot(mut s, ix, last, move slot)
+            .None
+        }
+        .Label => {
+            let slot = Slot { shown, content: .Label, told_focus, drained }
+            restore_slot(mut s, ix, last, move slot)
+            .None
+        }
+    }
+    out
+}
+
+/// Runs `visit` on every live terminal.
+priv fn each_live(mut s: Splits, visit: (mut brex.terminal.Terminal) -> ()) {
+    for i in 0u64..s.slots.len_linear() {
+        let _ = with_slot(mut s, i, visit)
+    }
+}
+
+/// Cancels a scrollbar drag in one block after its view had to be reread.
+pub fn Splits.cancel_bar(mut s: Splits, block: str) {
+    let _ = Splits.with_terminal(mut s, block, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.cancel_bar(mut t))
+}
+
+/// Prepares every live terminal's snapshot for the frame the caller is about to draw.
+pub fn Splits.prepare_frames(mut s: Splits, mut win: ui.Window) needs { ui.WindowHost } {
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.prepare_frame(mut t, mut win))
+    s.dirty = false
+}
+
+/// Marks every live terminal as presented after the frame was shown.
+pub fn Splits.presented(mut s: Splits) {
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.presented(mut t))
+}
+
+/// Draws all shown blocks, each clipped to its own rectangle, with the separation lines between them.
+pub fn Splits.draw<Msg>(s: Splits, mut v: ui.View<Msg>) {
+    let (fg, bg) = Splits.colors(s)
+    let area_style = v.style(ui.Style { bg: .Some(bg), ..ui.Style.plain() })
+    let block_style = v.style(ui.Style { clip_children: true, bg: .Some(bg), ..ui.Style.plain() })
+    let label = ui.Color.over_srgb(bg, fg, LABEL_TINT)
+    let label_style = v.style(ui.Style.plain().with_color(label).with_font(ui.Font.sized(brex.terminal.FONT_SIZE, ui.FACE_REGULAR)))
+    let faint = ui.Color.over_srgb(bg, fg, LINE_FAINT)
+    let strong = ui.Color.over_srgb(bg, fg, LINE_FOCUS)
+    let frame: Option<ui.Color> = if s.slots.len() > 1u64 { .Some(strong) } else { .None }
+
+    v.stack("brex_splits", ui.Box { style: area_style, ..ui.Box.fill() }, { mut v =>
+        draw_lines(s, faint, mut v)
+        for i in 0u64..s.slots.len_linear() {
+            let mark: Option<ui.Color> = if s.slots[i].shown.focused { frame } else { .None }
+            draw_slot(s.slots[i], i, block_style, label_style, mark, mut v)
+        }
+    })
+}
+
+/// The foreground and background colors the focused terminal draws with.
+pub fn Splits.colors(s: Splits) -> (ui.Color, ui.Color) {
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].shown.focused {
+            match s.slots[i].content {
+                .Terminal(.Some(t)) => return brex.terminal.Terminal.colors(t),
+                _ => {}
+            }
+        }
+    }
+    let theme = ui.terminal.Theme.dark()
+    let fg = ui.terminal.srgb_to_ui(theme.fg, 1.0)
+    let bg = ui.terminal.srgb_to_ui(theme.bg, 1.0)
+    (fg, bg)
+}
+
+priv fn draw_lines<Msg>(s: Splits, faint: ui.Color, mut v: ui.View<Msg>) {
+    for line in s.lines {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(line.x, line.y - brex.tabbar.HEIGHT, line.width, line.height),
+            fill: faint,
+            radius: 0.0,
+            pin_x: ui.Pin.Start,
+            pin_y: ui.Pin.Start,
+        })
+    }
+}
+
+priv fn draw_slot<Msg>(slot: Slot, i: u64, block_style: ui.StyleId, label_style: ui.StyleId, frame: Option<ui.Color>, mut v: ui.View<Msg>) {
+    let left = slot.shown.rect.x
+    let top = slot.shown.rect.y - brex.tabbar.HEIGHT
+
+    v.col_at("brex_block_slot", i, ui.Box.fill(), { mut v =>
+        v.spacer("brex_block_top", ui.Sizing.Fixed { pt: 0.0 }, ui.Sizing.Fixed { pt: top })
+        v.row("brex_block_line", ui.Box { h: ui.Sizing.Fixed { pt: slot.shown.rect.height } }, { mut v =>
+            v.spacer("brex_block_left", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: slot.shown.rect.height })
+            v.col_at("brex_block", i, ui.Box {
+                style: block_style,
+                w: ui.Sizing.Fixed { pt: slot.shown.rect.width },
+                h: ui.Sizing.Fixed { pt: slot.shown.rect.height },
+                align: ui.Align.Center,
+                justify: ui.Justify.Center,
+            }, { mut v =>
+                match slot.content {
+                    .Terminal(.Some(t)) => brex.terminal.Terminal.draw_named(t, i, frame, mut v),
+                    .Terminal(.None) => {},
+                    .Label => {
+                        if frame is .Some(color) {
+                            brex.terminal.draw_focus_frame(slot.shown.rect.width, slot.shown.rect.height, color, mut v)
+                        }
+                        v.text("brex_block_label", slot.shown.label, label_style)
+                    }
+                }
+            })
+        })
+    })
+}
+
+/// Reads every live terminal within one shared time limit, rotating which one goes first.
+pub fn Splits.read_output(mut s: Splits, mut rex: brex.rex.Control, mut win: ui.Window, limit_ns: u64) -> Output
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { brex.rex.Error } {
+    let started = std.sys.Clock.now()
+    let count = s.slots.len_linear()
+    let ended: Vec<str> = []
+    let drained = true
+    if count == 0u64 { return Output { drained, ended } }
+
+    let start = s.read_cursor % count
+    let offset = 0u64
+    let first_live: Option<u64> = .None
+    while offset < count {
+        let ix = (start + offset) % count
+        let live_ended = match s.slots[ix].content {
+            .Terminal(.Some(t)) => brex.terminal.Terminal.ended(t),
+            _ => false,
+        }
+        if live_ended {
+            s.slots[ix].drained = true
+        } else if content_is_live(s.slots[ix].content) {
+            let elapsed = std.sys.Clock.now() - started
+            let remaining = if elapsed >= limit_ns { 0u64 } else { limit_ns - elapsed }
+            let block = s.slots[ix].shown.block_id.clone()
+            let result = with_slot(mut s, ix, |mut t: brex.terminal.Terminal| {
+                try brex.terminal.Terminal.read_output(mut t, mut rex, mut win, remaining)
+            })
+            match result {
+                .Some(result) => {
+                    let output = result?
+                    if first_live is .None { first_live = .Some(ix) }
+                    s.slots[ix].drained = output.drained
+                    if !output.drained { drained = false }
+                    if output.ended { ended.push(block) }
+                }
+                .None => {}
+            }
+        }
+        offset += 1
+    }
+
+    if first_live is .Some(ix) { s.read_cursor = (ix + 1u64) % count }
+    if !ended.is_empty() { mark_streams_changed(mut s) }
+    Output { drained, ended }
+}
+
+/// Starts a batch of host events, clearing whether each terminal used them.
+pub fn Splits.begin_events(mut s: Splits) {
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.begin_events(mut t))
+}
+
+/// Loads older lines, fits, and sends keys for every live non-ended terminal.
+pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, reported: bool, now: u64) -> Vec<LoadRefusal>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let refusals: Vec<LoadRefusal> = []
+    for i in 0u64..s.slots.len_linear() {
+        let live_ended = match s.slots[i].content {
+            .Terminal(.Some(t)) => brex.terminal.Terminal.ended(t),
+            _ => false,
+        }
+        if !live_ended && content_is_live(s.slots[i].content) {
+            let result = with_slot(mut s, i, |mut t: brex.terminal.Terminal| {
+                try brex.terminal.Terminal.load_and_type(mut t, mut rex, reported, now)
+            })
+            match result {
+                .Some(result) => match result? {
+                    .Done => {}
+                    .Refused { code, message } => {
+                        let block = s.slots[i].shown.block_id.clone()
+                        refusals.push(LoadRefusal { block, code, message })
+                    }
+                },
+                .None => {}
+            }
+        }
+    }
+    refusals
+}
+
+/// The program title of the focused block when it is a live terminal.
+pub fn Splits.program_title(s: Splits) -> Option<str> {
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].shown.focused {
+            match s.slots[i].content {
+                .Terminal(.Some(t)) => return brex.terminal.Terminal.program_title(t),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Runs every shown terminal's timers after a batch of input.
+pub fn Splits.tick(mut s: Splits, mut win: ui.Window, now: u64) needs { ui.WindowHost } {
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.tick(mut t, mut win, now))
+}
+
+/// Whether any shown terminal still has unsent keys.
+pub fn Splits.has_unsent_keys(s: Splits) -> bool {
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].content {
+            .Terminal(.Some(t)) => {
+                if !brex.terminal.Terminal.ended(t) && brex.terminal.Terminal.has_unsent_keys(t) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The shortest wait any shown terminal asks for before its next loop pass.
+pub fn Splits.loop_wait(s: Splits, state: brex.terminal.LoopWait, now: u64) -> u64 {
+    let wait = brex.terminal.MAX_WAIT_MS
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].content {
+            .Terminal(.Some(t)) => {
+                if !brex.terminal.Terminal.ended(t) {
+                    let own = brex.terminal.LoopWait {
+                        drained: state.drained && s.slots[i].drained,
+                        changed: state.changed,
+                    }
+                    let asked = brex.terminal.Terminal.loop_wait(t, own, now)
+                    if asked < wait { wait = asked }
+                }
+            }
+            _ => {}
+        }
+    }
+    wait
+}
+
+/// The descriptors to watch: each live terminal's stream, then the control once.
+pub fn Splits.descriptors(s: Splits, rex: brex.rex.Control) -> Vec<i32> {
+    let fds: Vec<i32> = []
+    let control_fd = brex.rex.Control.descriptor(rex)
+    for i in 0u64..s.slots.len_linear() {
+        match s.slots[i].content {
+            .Terminal(.Some(t)) => {
+                if !brex.terminal.Terminal.ended(t) {
+                    let pair = brex.terminal.Terminal.descriptors(t, rex)
+                    push_fd(mut fds, pair[0])
+                }
+            }
+            _ => {}
+        }
+    }
+    push_fd(mut fds, control_fd)
+    fds
+}
+
+priv fn push_fd(mut fds: Vec<i32>, fd: i32) {
+    if !fds.contains(fd) { fds.push(fd) }
+}
+
+priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
+    needs { ui.WindowHost } {
+    let (px, py) = pointer
+    if event.kind == ui.engine.EV_DOWN {
+        match pointer_block_index(s, px, py) {
+            .Some(ix) => {
+                let block = s.slots[ix].shown.block_id.clone()
+                brex.splits.Splits.capture_pointer(mut s, block)
+                clear_other_hover(mut s, ix, px, py)
+                send_pointer(mut s, ix, mut win, event, pointer, now)
+            }
+            .None => {
+                s.pointer_block = .None
+                clear_other_hover(mut s, s.slots.len_linear(), px, py)
+            }
+        }
+        return
+    }
+
+    if event.kind == ui.engine.EV_MOVE || event.kind == ui.engine.EV_UP {
+        let held = std.mem.replace(mut s.pointer_block, .None)
+        match move held {
+            .Some(block) => {
+                match slot_index(s.slots, block) {
+                    .Some(ix) => send_pointer(mut s, ix, mut win, event, pointer, now),
+                    .None => {}
+                }
+                if event.kind == ui.engine.EV_MOVE { s.pointer_block = .Some(move block) }
+                return
+            }
+            .None => {}
+        }
+    }
+
+    match pointer_block_index(s, px, py) {
+        .Some(ix) => {
+            clear_other_hover(mut s, ix, px, py)
+            send_pointer(mut s, ix, mut win, event, pointer, now)
+        }
+        .None => clear_other_hover(mut s, s.slots.len_linear(), px, py),
+    }
+}
+
+priv fn pointer_block_index(s: Splits, x: f32, y: f32) -> Option<u64> {
+    match brex.splits.Splits.block_at(s, x, y) {
+        .Some(block) => slot_index(s.slots, block),
+        .None => .None,
+    }
+}
+
+priv fn send_pointer(mut s: Splits, ix: u64, mut win: ui.Window, event: ui.engine.HostEvent,
+    pointer: (f32, f32), now: u64) needs { ui.WindowHost } {
+    let (px, py) = pointer
+    let _ = with_slot(mut s, ix, |mut t: brex.terminal.Terminal| {
+        let took = brex.terminal.Terminal.pointer_to_bar(mut t, event.kind, px, py)
+        if !took {
+            let swallow = event.kind == ui.engine.EV_MOVE && brex.tabbar.over(py)
+                && brex.terminal.Terminal.bar_captured(t)
+            if !swallow { brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now) }
+        }
+    })
+}
+
+priv fn clear_other_hover(mut s: Splits, keep: u64, px: f32, py: f32) {
+    for i in 0u64..s.slots.len_linear() {
+        if i == keep { continue }
+
+        let _ = with_slot(mut s, i, |mut t: brex.terminal.Terminal| {
+            if brex.terminal.Terminal.pointer_to_bar(mut t, ui.engine.EV_MOVE, px, py) {}
+        })
+    }
+}
+
+priv fn block_index(slots: Vec<Slot>, x: f32, y: f32) -> Option<u64> {
+    for i in 0u64..slots.len_linear() {
+        if inside(slots[i].shown.rect, x, y) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn inside(rect: brex.terminal.Rect, x: f32, y: f32) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+priv fn is_pointer_event(kind: u32) -> bool {
+    kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP || kind == ui.engine.EV_SCROLL
+}
+
+priv fn sync_focus(mut s: Splits, mut win: ui.Window, now: u64)
+    needs { ui.WindowHost } {
+    for i in 0u64..s.slots.len_linear() {
+        if !(s.app_focused && s.slots[i].shown.focused) {
+            set_slot_focus(mut s, i, mut win, false, now)
+        }
+    }
+    for i in 0u64..s.slots.len_linear() {
+        if s.app_focused && s.slots[i].shown.focused {
+            set_slot_focus(mut s, i, mut win, true, now)
+        }
+    }
+}
+
+priv fn set_slot_focus(mut s: Splits, i: u64, mut win: ui.Window, wanted: bool, now: u64)
+    needs { ui.WindowHost } {
+    if s.slots[i].told_focus == wanted { return }
+
+    let done = with_slot(mut s, i, |mut t: brex.terminal.Terminal| {
+        brex.terminal.Terminal.set_focus(mut t, mut win, wanted, now)
+    })
+    if done is .Some(_) { s.slots[i].told_focus = wanted }
+}
+
+priv fn drop_slots(mut s: Splits, move slots: Vec<Slot>) needs { std.sys.Net, std.sys.Random } {
+    for old in move slots {
+        let brex.splits.Slot { content, .. } = move old
+        match move content {
+            .Terminal(.Some(t)) => {
+                if brex.terminal.Terminal.has_unsent_keys(t) {
+                    match brex.terminal.Terminal.take_unsent(mut t) {
+                        .Some(text) => {
+                            if !text.is_empty() { s.pending_keys.push(text) }
+                        }
+                        .None => {}
+                    }
+                }
+                brex.terminal.Terminal.close(move t)
+                mark_streams_changed(mut s)
+            }
+            .Terminal(.None) => {}
+            .Label => {}
+        }
+    }
+}
+
+priv fn mark_streams_changed(mut s: Splits) { s.stream_epoch += 1u64 }
+
+priv fn adopt_pending(mut s: Splits) {
+    if s.pending_keys.len() == 0u64 { return }
+
+    match focused_index(s.slots) {
+        .Some(ix) => {
+            if !content_is_terminal(s.slots[ix].content) {
+                s.pending_keys = []
+                return
+            }
+
+            let keys = std.mem.replace(mut s.pending_keys, [])
+            let adopted = with_slot(mut s, ix, |mut t: brex.terminal.Terminal| {
+                for key in keys {
+                    brex.terminal.Terminal.adopt_unsent_text(mut t, key)
+                }
+            })
+            if adopted is .None { s.pending_keys = move keys }
+        }
+        .None => { s.pending_keys = [] },
+    }
+}
+
+/// Closes every terminal still attached.
+pub fn Splits.close(move s: Splits) needs { std.sys.Net, std.sys.Random } {
+    let brex.splits.Splits { slots, .. } = move s
+    close_slots(move slots)
+}
+
+priv fn close_slots(move slots: Vec<Slot>) needs { std.sys.Net, std.sys.Random } {
+    for slot in move slots {
+        let brex.splits.Slot { content, .. } = move slot
+        match move content {
+            .Terminal(.Some(t)) => brex.terminal.Terminal.close(move t),
+            .Terminal(.None) => {}
+            .Label => {}
+        }
+    }
+}
+
+priv fn slot_index(slots: Vec<Slot>, block_id: str) -> Option<u64> {
+    for i in 0u64..slots.len_linear() {
+        if slots[i].shown.block_id == block_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn focused_index(slots: Vec<Slot>) -> Option<u64> {
+    for i in 0u64..slots.len_linear() {
+        if slots[i].shown.focused { return .Some(i) }
+    }
+    .None
+}
+
+priv fn same_rect(a: brex.terminal.Rect, b: brex.terminal.Rect) -> bool {
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+priv fn layout_differs(old: Vec<Slot>, next: Vec<Slot>, old_lines: Vec<brex.terminal.Rect>, new_lines: Vec<brex.terminal.Rect>) -> bool {
+    if old.len_linear() != next.len_linear() { return true }
+    if old_lines.len() != new_lines.len() { return true }
+    for i in 0u64..old.len_linear() {
+        if old[i].shown != next[i].shown { return true }
+        if content_is_terminal(old[i].content) != content_is_terminal(next[i].content) { return true }
+    }
+    for i in 0u64..old_lines.len() {
+        if !same_rect(old_lines[i], new_lines[i]) { return true }
+    }
+    false
+}
+
+namespace brex.rex
+
+priv fn test_splits_rect(x: f32, y: f32, width: f32, height: f32) -> brex.terminal.Rect {
+    brex.terminal.Rect { x, y, width, height }
+}
+
+priv fn test_splits_block(id: str, label: str, terminal: bool, focused: bool, rect: brex.terminal.Rect) -> brex.layout.ShownBlock {
+    brex.layout.ShownBlock {
+        block_id: id.clone(),
+        label: label.clone(),
+        terminal,
+        focused,
+        rect,
+    }
+}
+
+priv fn test_splits_shown(move blocks: Vec<brex.layout.ShownBlock>) -> brex.layout.Shown {
+    brex.layout.Shown { blocks, lines: [] }
+}
+
+priv fn test_splits_slot_rect(s: brex.splits.Splits, block: str) -> Option<brex.terminal.Rect> {
+    for slot in s.slots {
+        if slot.shown.block_id == block {
+            match slot.content {
+                .Terminal(.Some(t)) => return .Some(test_placed(t)),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn test_splits_placed(s: brex.splits.Splits, block: str, rect: brex.terminal.Rect) -> bool {
+    match test_splits_slot_rect(s, block) {
+        .Some(found) => brex.splits.same_rect(found, rect),
+        .None => false,
+    }
+}
+
+priv fn test_splits_text(ch: u8) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: ch.to_i32(), t_ns: 0u64 }
+}
+
+priv fn test_splits_feed(mut s: brex.splits.Splits, block: str, text: str) {
+    let _ = brex.splits.Splits.with_terminal(mut s, block, |mut t: brex.terminal.Terminal| test_feed(mut t, text))
+}
+
+priv fn test_splits_feed_shown(mut s: brex.splits.Splits, block: str, text: str) {
+    let _ = brex.splits.Splits.with_terminal(mut s, block, |mut t: brex.terminal.Terminal| test_feed_shown(mut t, text))
+}
+
+priv fn test_splits_unsent(s: brex.splits.Splits, block: str) -> str {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_unsent_text(t),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn test_splits_pointer_event(kind: u32, x: f32, y: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: 0u32, a: brex.input.fixed(x), b: brex.input.fixed(y), t_ns: 0u64 }
+}
+
+priv fn test_splits_scroll_event(a: i32, b: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a, b, t_ns: 0u64 }
+}
+
+priv fn test_splits_at(s: brex.splits.Splits, x: f32, y: f32, id: str) -> bool {
+    match s.block_at(x, y) {
+        .Some(found) => found == id,
+        .None => false,
+    }
+}
+
+priv fn test_splits_cell_point(s: brex.splits.Splits, block: str, col: u64, row: u64) -> (f32, f32) {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => {
+                let m = test_metrics(t)
+                let r = s.slots[ix].shown.rect
+                (r.x + m.pad_x + m.cell_w * col.to_f32() + 1.0,
+                 r.y + m.pad_y + m.cell_h * row.to_f32() + 1.0)
+            }
+            _ => (0.0, 0.0),
+        },
+        .None => (0.0, 0.0),
+    }
+}
+
+priv fn test_splits_clear_redraw(mut s: brex.splits.Splits, block: str) {
+    let _ = brex.splits.Splits.with_terminal(mut s, block, |mut t: brex.terminal.Terminal| test_clear_redraw(mut t))
+}
+
+priv fn test_splits_hidden_rows(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_hidden_rows(t),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_needs_redraw(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => brex.terminal.Terminal.needs_redraw(t),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_open_older(mut s: brex.splits.Splits, block: str) {
+    let _ = brex.splits.Splits.with_terminal(mut s, block, |mut t: brex.terminal.Terminal| test_open_older(mut t))
+}
+
+priv fn test_splits_bar_grab(s: brex.splits.Splits, block: str) -> (f32, f32) {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => {
+                let g = test_bar_metrics(t)
+                let r = s.slots[ix].shown.rect
+                (r.x + g.zone_left() + 1.0, r.y + g.thumb_top() + 2.0)
+            }
+            _ => (0.0, 0.0),
+        },
+        .None => (0.0, 0.0),
+    }
+}
+
+priv fn test_splits_bar_active(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_bar_active(t),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_bar_captured(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_bar_captured(t),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_bar_dragging(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_bar_dragging(t),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_selecting(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_selecting(t),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_has_selection(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_has_selection(t),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn test_splits_redraw(mut s: brex.splits.Splits, block: str) {
+    let _ = brex.splits.Splits.with_terminal(mut s, block, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.redraw(mut t))
+}
+
+priv fn test_splits_type(mut s: brex.splits.Splits, block: str, text: str) {
+    let _ = brex.splits.Splits.with_terminal(mut s, block, |mut t: brex.terminal.Terminal| test_type(mut t, text))
+}
+
+priv fn test_splits_stream_fd(s: brex.splits.Splits, block: str, rex: brex.rex.Control) -> i32 {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => brex.terminal.Terminal.descriptors(t, rex)[0],
+            _ => -1i32,
+        },
+        .None => -1i32,
+    }
+}
+
+priv fn test_splits_send(peer: std.os.Fd, payload: str) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.send(peer, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, payload, .None)) catch { e => fail .Io(e) }
+}
+
+priv fn test_splits_row_text(s: brex.splits.Splits, block: str, row: u64) -> str {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_row_text(t, row),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn test_splits_marker_output(text: str) -> str {
+    "SNAPSHOT\u{1b}_rex1;7;{\"type\":\"theme\"}\u{1b}\\${text}"
+}
+
+priv fn test_splits_marker_end() -> str {
+    "\u{1b}_rex1;7;{\"type\":\"child_exited\",\"exit_code\":0}\u{1b}\\"
+}
+
+priv fn test_splits_two(mut s: brex.splits.Splits, mut win: ui.Window, rect_a: brex.terminal.Rect, rect_b: brex.terminal.Rect)
+    -> (std.os.Fd, std.os.Fd)
+    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random }
+    fails { Error } {
+    let initial = test_splits_shown([
+        test_splits_block("a", "a", true, true, rect_a),
+        test_splits_block("b", "b", true, false, rect_b),
+    ])
+    assert s.update(mut win, initial, 0u64).len() == 2u64
+
+    let (ta, peer_a) = test_terminal_pair("a", (4, 12))?
+    let (tb, peer_b) = try {
+        test_terminal_pair("b", (4, 12))?
+    } catch {
+        e => {
+            brex.terminal.Terminal.close(move ta)
+            std.sys.Net.close_quiet(move peer_a)
+            fail e
+        }
+    }
+    s.add(mut win, move ta, 0u64)
+    s.add(mut win, move tb, 0u64)
+    (move peer_a, move peer_b)
+}
+
+priv fn test_splits_grid(s: brex.splits.Splits, block: str) -> (u64, u64) {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => {
+                let grid = test_metrics(t).grid_for(s.slots[ix].shown.rect.width, s.slots[ix].shown.rect.height)
+                (grid.cols, grid.rows)
+            }
+            _ => (0u64, 0u64),
+        },
+        .None => (0u64, 0u64),
+    }
+}
+
+priv fn test_splits_used(s: brex.splits.Splits, block: str) -> bool {
+    match brex.splits.slot_index(s.slots, block) {
+        .Some(ix) => match s.slots[ix].content {
+            .Terminal(.Some(t)) => test_used(t),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+@derive(std.Json) priv struct TestSplitsSent {
+    method: str,
+    payload: std.json.Value,
+}
+
+priv fn test_splits_next_frame(server: std.os.Fd) -> Option<TestSplitsSent> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        match http.ws_decode_frame(rx, 1_048_576) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                let msg = std.bytes.to_str(frame.payload) catch { std.Malformed { .. } => return .None }
+                let sent = std.json.decode<TestSplitsSent>(msg) catch { std.json.Bad { .. } => return .None }
+                return .Some(sent)
+            }
+            .Incomplete => {
+                let got = std.sys.Net.recv_upto(server, mut rx, 1u64) catch { std.sys.IoError { .. } => return .None }
+                if got == 0u64 { return .None }
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn test_splits_sent(server: std.os.Fd, method: str) -> str needs { std.sys.Net } {
+    let .Some(sent) = test_splits_next_frame(server) else { assert false; return "" }
+    assert sent.method == method
+    std.json.encode(sent.payload)
+}
+
+priv fn test_splits_take_terminal(mut s: brex.splits.Splits, block: str) -> Option<brex.terminal.Terminal> {
+    brex.splits.test_take_terminal(mut s, block)
+}
+
+priv fn test_splits_capture_pointer(mut s: brex.splits.Splits, block: str) {
+    brex.splits.Splits.capture_pointer(mut s, block)
+}
+
+priv fn test_splits_with_terminal<R>(mut s: brex.splits.Splits, block: str,
+    visit: (mut brex.terminal.Terminal) -> R) -> Option<R> {
+    brex.splits.Splits.with_terminal(mut s, block, visit)
+}
+
+namespace brex.splits
+
+priv fn test_take_terminal(mut s: Splits, block: str) -> Option<brex.terminal.Terminal> {
+    match slot_index(s.slots, block) {
+        .Some(ix) => {
+            let content = std.mem.replace(mut s.slots[ix].content, .Label)
+            match move content {
+                .Terminal(live) => live,
+                .Label => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+namespace brex.rex
+
+test "keys go only to the focused terminal, and are dropped on a block that is not one" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let rect_n = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        s.feed_event(mut win, test_splits_text('x'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "x"
+        assert test_splits_unsent(s, "b") == ""
+
+        let switch_b = test_splits_shown([
+            test_splits_block("a", "a", true, false, rect_a),
+            test_splits_block("b", "b", true, true, rect_b),
+        ])
+        assert s.update(mut win, switch_b, 0u64).is_empty()
+        s.feed_event(mut win, test_splits_text('y'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "x"
+        assert test_splits_unsent(s, "b") == "y"
+
+        let notes_focused = test_splits_shown([
+            test_splits_block("a", "a", true, false, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+            test_splits_block("n", "notes", false, true, rect_n),
+        ])
+        assert s.update(mut win, notes_focused, 0u64).is_empty()
+        s.feed_event(mut win, test_splits_text('z'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "x"
+        assert test_splits_unsent(s, "b") == "y"
+    }
+}
+
+test "only the focused terminal is told it has keyboard focus, and none while the app is unfocused" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "a", "\u{1b}[?1004h")
+        test_splits_feed(mut s, "b", "\u{1b}[?1004h")
+
+        s.set_focus(mut win, false, 0u64)
+        assert test_splits_unsent(s, "a") == "\u{1b}[O"
+        assert test_splits_unsent(s, "b") == ""
+
+        let switch_b = test_splits_shown([
+            test_splits_block("a", "a", true, false, rect_a),
+            test_splits_block("b", "b", true, true, rect_b),
+        ])
+        assert s.update(mut win, switch_b, 0u64).is_empty()
+        assert test_splits_unsent(s, "a") == "\u{1b}[O"
+        assert test_splits_unsent(s, "b") == ""
+
+        s.set_focus(mut win, true, 0u64)
+        assert test_splits_unsent(s, "a") == "\u{1b}[O"
+        assert test_splits_unsent(s, "b") == "\u{1b}[I"
+
+        let switch_a = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, switch_a, 0u64).is_empty()
+        assert test_splits_unsent(s, "a") == "\u{1b}[O\u{1b}[I"
+        assert test_splits_unsent(s, "b") == "\u{1b}[I\u{1b}[O"
+
+        s.set_focus(mut win, false, 0u64)
+        assert test_splits_unsent(s, "a") == "\u{1b}[O\u{1b}[I\u{1b}[O"
+        assert test_splits_unsent(s, "b") == "\u{1b}[I\u{1b}[O"
+    }
+}
+
+test "a terminal added to an unfocused block or while the app is unfocused is told so" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        let a = test_terminal("a", (4, 12))?
+        test_feed(mut a, "\u{1b}[?1004h")
+        s.add(mut win, move a, 0u64)
+        assert test_splits_unsent(s, "a") == ""
+        let b = test_terminal("b", (4, 12))?
+        test_feed(mut b, "\u{1b}[?1004h")
+        s.add(mut win, move b, 0u64)
+        assert test_splits_unsent(s, "b") == "\u{1b}[O"
+
+        let s2 = brex.splits.Splits.new()
+        defer s2.close()
+        let single = test_splits_shown([test_splits_block("a", "a", true, true, rect_a)])
+        s2.set_focus(mut win, false, 0u64)
+        assert s2.update(mut win, single, 0u64).len() == 1u64
+        let blurred = test_terminal("a", (4, 12))?
+        test_feed(mut blurred, "\u{1b}[?1004h")
+        s2.add(mut win, move blurred, 0u64)
+        assert test_splits_unsent(s2, "a") == "\u{1b}[O"
+    }
+}
+
+test "unsent keys of a closed terminal go to the terminal focused next" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        s.feed_event(mut win, test_splits_text('k'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "k"
+        assert test_splits_unsent(s, "b") == ""
+
+        let only_b = test_splits_shown([
+            test_splits_block("b", "b", true, true, rect_b),
+        ])
+        assert s.update(mut win, only_b, 0u64).is_empty()
+        assert test_splits_slot_rect(s, "a") is .None
+        assert test_splits_unsent(s, "b") == "k"
+    }
+}
+
+test "unsent keys survive a tab switch until the focused terminal is added" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let first = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, first, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        s.feed_event(mut win, test_splits_text('k'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "k"
+
+        let next = test_splits_shown([
+            test_splits_block("c", "c", true, true, rect_a),
+            test_splits_block("d", "d", true, false, rect_b),
+        ])
+        let opening = s.update(mut win, next, 0u64)
+        assert opening.len() == 2u64 && opening[0] == "c" && opening[1] == "d"
+        assert test_splits_slot_rect(s, "a") is .None
+        assert test_splits_slot_rect(s, "b") is .None
+
+        s.add(mut win, test_terminal("d", (4, 12))?, 0u64)
+        assert test_splits_unsent(s, "d") == ""
+        s.add(mut win, test_terminal("c", (4, 12))?, 0u64)
+        assert test_splits_unsent(s, "c") == "k"
+        assert test_splits_unsent(s, "d") == ""
+    }
+}
+
+test "unsent keys are dropped when the next focused block is not a terminal" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let rect_n = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let first = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, first, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        s.feed_event(mut win, test_splits_text('k'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "k"
+
+        let notes = test_splits_shown([
+            test_splits_block("c", "c", true, false, rect_a),
+            test_splits_block("d", "d", true, false, rect_b),
+            test_splits_block("n", "notes", false, true, rect_n),
+        ])
+        assert s.update(mut win, notes, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("c", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("d", (4, 12))?, 0u64)
+        assert test_splits_unsent(s, "c") == ""
+        assert test_splits_unsent(s, "d") == ""
+    }
+}
+
+test "update keeps shown terminals, moves them, and asks to open new ones" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let rect_t = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let first = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+            test_splits_block("t", "notes", false, false, rect_t),
+        ])
+
+        let to_open = s.update(mut win, first, 0u64)
+        assert to_open.len() == 2u64 && to_open[0] == "a" && to_open[1] == "b"
+
+        let again = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        let still_open = s.update(mut win, again, 0u64)
+        assert still_open.len() == 2u64 && still_open[0] == "a" && still_open[1] == "b"
+
+        s.add(mut win, test_terminal("a", (8, 20))?, 0u64)
+        let only_b = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        let pending_b = s.update(mut win, only_b, 0u64)
+        assert pending_b.len() == 1u64 && pending_b[0] == "b"
+
+        s.add(mut win, test_terminal("b", (8, 20))?, 0u64)
+        let attached = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, attached, 0u64).is_empty()
+        assert test_splits_placed(s, "a", rect_a)
+        assert test_splits_placed(s, "b", rect_b)
+
+        let moved_a = test_splits_rect(0.0, 24.0, 100.0, 136.0)
+        let moved_b = test_splits_rect(101.0, 24.0, 199.0, 136.0)
+        let moved = test_splits_shown([
+            test_splits_block("a", "renamed", true, true, moved_a),
+            test_splits_block("b", "b", true, false, moved_b),
+        ])
+        assert s.update(mut win, moved, 0u64).is_empty()
+        assert test_splits_placed(s, "a", moved_a)
+        assert test_splits_placed(s, "b", moved_b)
+
+        let removed_b = test_splits_shown([
+            test_splits_block("a", "renamed", true, true, moved_a),
+        ])
+        assert s.update(mut win, removed_b, 0u64).is_empty()
+        assert test_splits_slot_rect(s, "b") is .None
+
+        let back = test_splits_shown([
+            test_splits_block("a", "renamed", true, true, moved_a),
+            test_splits_block("b", "b", true, false, moved_b),
+        ])
+        let reopen = s.update(mut win, back, 0u64)
+        assert reopen.len() == 1u64 && reopen[0] == "b"
+    }
+}
+
+test "pointer events go to the block under the point without changing focus" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 100.0, 136.0)
+        let rect_b = test_splits_rect(101.0, 24.0, 99.0, 136.0)
+        let rect_n = test_splits_rect(201.0, 24.0, 99.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+            test_splits_block("n", "notes", false, false, rect_n),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "b", "\u{1b}[?1000h\u{1b}[?1006h")
+
+        assert test_splits_at(s, 50.0, 80.0, "a")
+        assert test_splits_at(s, 150.0, 80.0, "b")
+        assert test_splits_at(s, 250.0, 80.0, "n")
+        assert s.block_at(100.5, 80.0) is .None
+        assert s.block_at(50.0, 10.0) is .None
+
+        let in_b: (f32, f32) = (121.0, 44.0)
+        let press_b = test_splits_pointer_event(ui.engine.EV_DOWN, in_b.0, in_b.1)
+        s.feed_event(mut win, press_b, in_b, 0u64)
+        let b_pressed = test_splits_unsent(s, "b")
+        assert b_pressed != ""
+        assert test_splits_unsent(s, "a") == ""
+
+        let release_b = test_splits_pointer_event(ui.engine.EV_UP, in_b.0, in_b.1)
+        s.feed_event(mut win, release_b, in_b, 0u64)
+        let b_released = test_splits_unsent(s, "b")
+        assert b_released != b_pressed
+
+        let wheel_b = test_splits_scroll_event(0, 640)
+        s.feed_event(mut win, wheel_b, in_b, 0u64)
+        let b_wheeled = test_splits_unsent(s, "b")
+        assert b_wheeled != b_released
+
+        let in_n: (f32, f32) = (221.0, 44.0)
+        let press_n = test_splits_pointer_event(ui.engine.EV_DOWN, in_n.0, in_n.1)
+        s.feed_event(mut win, press_n, in_n, 0u64)
+        assert test_splits_unsent(s, "b") == b_wheeled
+        assert test_splits_unsent(s, "a") == ""
+
+        s.feed_event(mut win, test_splits_text('q'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "q"
+        assert test_splits_unsent(s, "b") == b_wheeled
+    }
+}
+
+test "a scrollbar stops looking hovered when the pointer leaves its block" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+
+        let (gx, gy) = test_splits_bar_grab(s, "a")
+        let over_bar = test_splits_pointer_event(ui.engine.EV_MOVE, gx, gy)
+        s.feed_event(mut win, over_bar, (gx, gy), 0u64)
+        assert test_splits_bar_active(s, "a")
+        assert !test_splits_bar_active(s, "b")
+
+        test_splits_clear_redraw(mut s, "a")
+        let in_gap = test_splits_pointer_event(ui.engine.EV_MOVE, 150.5, 80.0)
+        s.feed_event(mut win, in_gap, (150.5, 80.0), 0u64)
+        assert !test_splits_bar_active(s, "a")
+        assert test_splits_needs_redraw(s, "a")
+
+        let over_bar_again = test_splits_pointer_event(ui.engine.EV_MOVE, gx, gy)
+        s.feed_event(mut win, over_bar_again, (gx, gy), 0u64)
+        assert test_splits_bar_active(s, "a")
+
+        test_splits_clear_redraw(mut s, "a")
+        let in_b: (f32, f32) = (200.0, 80.0)
+        let over_b = test_splits_pointer_event(ui.engine.EV_MOVE, in_b.0, in_b.1)
+        s.feed_event(mut win, over_b, in_b, 0u64)
+        assert !test_splits_bar_active(s, "a")
+        assert test_splits_needs_redraw(s, "a")
+        assert !test_splits_bar_active(s, "b")
+    }
+}
+
+test "a selection drag started in one block keeps the pointer until release" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "a", "alpha beta gamma\r\ndelta epsilon zeta\r\none two three\r\nfour five six\r\n")
+        test_splits_feed(mut s, "b", "other terminal text\r\n")
+
+        let start: (f32, f32) = (10.0, 40.0)
+        let down = test_splits_pointer_event(ui.engine.EV_DOWN, start.0, start.1)
+        s.feed_event(mut win, down, start, 0u64)
+        assert test_splits_selecting(s, "a")
+        assert !test_splits_selecting(s, "b")
+
+        let over_b: (f32, f32) = (171.0, 40.0)
+        let moved = test_splits_pointer_event(ui.engine.EV_MOVE, over_b.0, over_b.1)
+        s.feed_event(mut win, moved, over_b, 0u64)
+        assert test_splits_selecting(s, "a")
+        assert test_splits_has_selection(s, "a")
+        assert !test_splits_selecting(s, "b")
+        assert !test_splits_has_selection(s, "b")
+
+        let up = test_splits_pointer_event(ui.engine.EV_UP, over_b.0, over_b.1)
+        s.feed_event(mut win, up, over_b, 0u64)
+        assert !test_splits_selecting(s, "a")
+        assert test_splits_has_selection(s, "a")
+        assert !test_splits_selecting(s, "b")
+        assert !test_splits_has_selection(s, "b")
+    }
+}
+
+test "a scrollbar drag started in one block keeps the pointer until release" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+
+        let (gx, gy) = test_splits_bar_grab(s, "a")
+        assert gx > rect_a.x && gy > rect_a.y
+        let down = test_splits_pointer_event(ui.engine.EV_DOWN, gx, gy)
+        s.feed_event(mut win, down, (gx, gy), 0u64)
+        assert test_splits_bar_dragging(s, "a")
+        assert test_splits_bar_captured(s, "a")
+        assert !test_splits_bar_captured(s, "b")
+
+        let over_b: (f32, f32) = (200.0, 80.0)
+        let moved = test_splits_pointer_event(ui.engine.EV_MOVE, over_b.0, over_b.1)
+        s.feed_event(mut win, moved, over_b, 0u64)
+        assert test_splits_bar_dragging(s, "a")
+        assert test_splits_bar_captured(s, "a")
+        assert !test_splits_bar_captured(s, "b")
+
+        let up = test_splits_pointer_event(ui.engine.EV_UP, over_b.0, over_b.1)
+        s.feed_event(mut win, up, over_b, 0u64)
+        assert !test_splits_bar_dragging(s, "a")
+        assert !test_splits_bar_captured(s, "a")
+        assert !test_splits_bar_captured(s, "b")
+
+        s.feed_event(mut win, test_splits_text('q'), (0.0, 0.0), 0u64)
+        assert test_splits_unsent(s, "a") == "q"
+        assert test_splits_unsent(s, "b") == ""
+    }
+}
+
+test "loop combines redraw, wait, unsent keys, and descriptors across terminals" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        test_splits_clear_redraw(mut s, "a")
+        test_splits_clear_redraw(mut s, "b")
+        assert !s.needs_redraw()
+        test_splits_redraw(mut s, "b")
+        assert s.needs_redraw()
+        test_splits_clear_redraw(mut s, "b")
+        assert !s.needs_redraw()
+
+        let idle = brex.terminal.LoopWait { drained: true, changed: false }
+        assert !s.has_unsent_keys()
+        assert s.loop_wait(idle, 0u64) > 0u64
+        assert s.loop_wait(brex.terminal.LoopWait { drained: false, changed: false }, 0u64) == 0u64
+        assert s.loop_wait(brex.terminal.LoopWait { drained: true, changed: true }, 0u64) == 1u64
+        test_splits_type(mut s, "b", "x")
+        assert s.has_unsent_keys()
+        assert s.loop_wait(idle, 0u64) == 0u64
+
+        let (rex, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+        let fds = s.descriptors(rex)
+        assert fds.len() == 3u64
+        assert fds.contains(brex.rex.Control.descriptor(rex))
+        assert fds.contains(test_splits_stream_fd(s, "a", rex))
+        assert fds.contains(test_splits_stream_fd(s, "b", rex))
+    }
+}
+
+test "a program that reads the mouse gets the moves and release of a press in its block" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let rect_n = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "a", "\u{1b}[?1002h\u{1b}[?1006h")
+        test_splits_feed(mut s, "b", "\u{1b}[?1002h\u{1b}[?1006h")
+
+        let (bx, by) = test_splits_cell_point(s, "b", 1u64, 1u64)
+        let (ax, ay) = test_splits_cell_point(s, "a", 2u64, 1u64)
+        let down_b = test_splits_pointer_event(ui.engine.EV_DOWN, bx, by)
+        s.feed_event(mut win, down_b, (bx, by), 0u64)
+        assert test_splits_unsent(s, "b") == "\u{1b}[<0;2;2M"
+        assert test_splits_unsent(s, "a") == ""
+
+        let move_a = test_splits_pointer_event(ui.engine.EV_MOVE, ax, ay)
+        s.feed_event(mut win, move_a, (ax, ay), 0u64)
+        let up_a = test_splits_pointer_event(ui.engine.EV_UP, ax, ay)
+        s.feed_event(mut win, up_a, (ax, ay), 0u64)
+        assert test_splits_unsent(s, "b") == "\u{1b}[<0;2;2M\u{1b}[<32;1;2M\u{1b}[<0;1;2m"
+        assert test_splits_unsent(s, "a") == ""
+
+        let again = test_splits_pointer_event(ui.engine.EV_DOWN, bx, by)
+        s.feed_event(mut win, again, (bx, by), 0u64)
+        let closed_b = test_splits_shown([
+            test_splits_block("a", "a", true, false, rect_a),
+            test_splits_block("n", "notes", false, true, rect_n),
+        ])
+        assert s.update(mut win, closed_b, 0u64).is_empty()
+        s.feed_event(mut win, move_a, (ax, ay), 0u64)
+        s.feed_event(mut win, up_a, (ax, ay), 0u64)
+        assert test_splits_unsent(s, "a") == ""
+    }
+}
+
+test "a press in a block that is not a terminal keeps the pointer until release" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 100.0, 136.0)
+        let rect_b = test_splits_rect(101.0, 24.0, 99.0, 136.0)
+        let rect_n = test_splits_rect(201.0, 24.0, 99.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+            test_splits_block("n", "notes", false, false, rect_n),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed(mut s, "a", "\u{1b}[?1002h\u{1b}[?1006h")
+        test_splits_feed(mut s, "b", "\u{1b}[?1002h\u{1b}[?1006h")
+
+        let in_n: (f32, f32) = (221.0, 44.0)
+        let down_n = test_splits_pointer_event(ui.engine.EV_DOWN, in_n.0, in_n.1)
+        s.feed_event(mut win, down_n, in_n, 0u64)
+        let in_a: (f32, f32) = (21.0, 44.0)
+        let move_a = test_splits_pointer_event(ui.engine.EV_MOVE, in_a.0, in_a.1)
+        let up_a = test_splits_pointer_event(ui.engine.EV_UP, in_a.0, in_a.1)
+        s.feed_event(mut win, move_a, in_a, 0u64)
+        s.feed_event(mut win, up_a, in_a, 0u64)
+        assert test_splits_unsent(s, "a") == ""
+        assert test_splits_unsent(s, "b") == ""
+
+        let move_b = test_splits_pointer_event(ui.engine.EV_MOVE, 150.0, 44.0)
+        s.feed_event(mut win, move_b, (150.0, 44.0), 0u64)
+        assert test_splits_unsent(s, "b") == ""
+
+        let down_b = test_splits_pointer_event(ui.engine.EV_DOWN, 150.0, 44.0)
+        s.feed_event(mut win, down_b, (150.0, 44.0), 0u64)
+        assert test_splits_unsent(s, "b") != ""
+    }
+}
+
+test "output drains every terminal, reports ended blocks, and keeps an ended block asleep" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        let (ta, peer_a) = test_terminal_pair("a", (4, 12))?
+        defer std.sys.Net.close_quiet(move peer_a)
+        let (tb, peer_b) = try {
+            test_terminal_pair("b", (4, 12))?
+        } catch {
+            e => {
+                brex.terminal.Terminal.close(move ta)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer_b)
+        s.add(mut win, move ta, 0u64)
+        s.add(mut win, move tb, 0u64)
+
+        let (rex, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        test_splits_send(peer_a, test_splits_marker_output("A"))?
+        test_splits_send(peer_b, test_splits_marker_output("B"))?
+        let out = s.read_output(mut rex, mut win, 1_000_000_000u64)?
+        assert out.drained && out.ended.len() == 0u64
+        assert test_splits_row_text(s, "a", 0u64).starts_with("A")
+        assert test_splits_row_text(s, "b", 0u64).starts_with("B")
+
+        test_splits_send(peer_a, test_splits_marker_end())?
+        let ended = s.read_output(mut rex, mut win, 1_000_000_000u64)?
+        assert ended.drained && ended.ended.len() == 1u64 && ended.ended[0] == "a"
+        let again = s.read_output(mut rex, mut win, 1_000_000_000u64)?
+        assert again.drained && again.ended.len() == 0u64
+    }
+}
+
+test "an ended terminal has no unsent keys, descriptors, or wait" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        let (ta, peer_a) = test_terminal_pair("a", (4, 12))?
+        defer std.sys.Net.close_quiet(move peer_a)
+        let (tb, peer_b) = try {
+            test_terminal_pair("b", (4, 12))?
+        } catch {
+            e => {
+                brex.terminal.Terminal.close(move ta)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer_b)
+        s.add(mut win, move ta, 0u64)
+        s.add(mut win, move tb, 0u64)
+
+        let (rex, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        test_splits_send(peer_a, test_splits_marker_end())?
+        let ended = s.read_output(mut rex, mut win, 1_000_000_000u64)?
+        assert ended.drained && ended.ended.len() == 1u64 && ended.ended[0] == "a"
+
+        test_splits_type(mut s, "a", "x")
+        assert !s.has_unsent_keys()
+        let idle = brex.terminal.LoopWait { drained: true, changed: false }
+        assert s.loop_wait(idle, 0u64) > 0u64
+        let fds = s.descriptors(rex)
+        assert fds.len() == 2u64
+        assert fds.contains(brex.rex.Control.descriptor(rex))
+        assert fds.contains(test_splits_stream_fd(s, "b", rex))
+        assert !fds.contains(test_splits_stream_fd(s, "a", rex))
+    }
+}
+
+test "output rotates which terminal goes first and shares one time limit" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        let (ta, peer_a) = test_terminal_pair("a", (4, 12))?
+        defer std.sys.Net.close_quiet(move peer_a)
+        let (tb, peer_b) = try {
+            test_terminal_pair("b", (4, 12))?
+        } catch {
+            e => {
+                brex.terminal.Terminal.close(move ta)
+                fail e
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer_b)
+        s.add(mut win, move ta, 0u64)
+        s.add(mut win, move tb, 0u64)
+
+        let (rex, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        test_splits_send(peer_a, test_splits_marker_output("A1"))?
+        test_splits_send(peer_a, test_splits_marker_end())?
+        test_splits_send(peer_b, test_splits_marker_output("B1"))?
+        test_splits_send(peer_b, test_splits_marker_end())?
+
+        let first = s.read_output(mut rex, mut win, 1u64)?
+        assert !first.drained && first.ended.len() == 0u64
+        let second = s.read_output(mut rex, mut win, 1u64)?
+        assert second.drained && second.ended.len() == 2u64
+        assert second.ended[0] == "b" && second.ended[1] == "a"
+        let third = s.read_output(mut rex, mut win, 1u64)?
+        assert third.drained && third.ended.len() == 0u64
+    }
+}
+
+test "loading asks each terminal's own size and only the one typed or clicked in takes over" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        let (click_x, click_y) = test_splits_cell_point(s, "b", 1u64, 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, click_x, click_y), (click_x, click_y), 0u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, click_x, click_y), (click_x, click_y), 0u64)
+        assert test_splits_used(s, "b")
+
+        s.begin_events()
+        assert !test_splits_used(s, "b")
+
+        s.feed_event(mut win, test_splits_text('x'), (0.0, 0.0), 1u64)
+        assert test_splits_used(s, "a") && !test_splits_used(s, "b")
+
+        let (rex, server) = test_replies([
+            ok(1, "{}"), ok(2, "{}"), ok(3, "{\"bytes_written\":1}"), ok(4, "{}"), ok(5, "{}"), ok(6, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let (cols_a, rows_a) = test_splits_grid(s, "a")
+        let (cols_b, rows_b) = test_splits_grid(s, "b")
+
+        let first = s.load_and_type(mut rex, true, 0u64)?
+        assert first.len() == 0u64
+        assert test_splits_unsent(s, "a") == ""
+
+        let own_a = test_splits_sent(server, "session.own_block")
+        assert own_a.contains("\"block_ids\":[\"a\"]")
+        let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_a.contains("\"block_id\":\"a\"") && resize_a.contains("\"columns\":${cols_a},\"rows\":${rows_a}")
+        let write_a = test_splits_sent(server, "com.superlogical.terminal.write")
+        assert write_a.contains("\"block_id\":\"a\"") && write_a.contains("\"data\":\"x\"")
+        let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b.contains("\"block_id\":\"b\"") && resize_b.contains("\"columns\":${cols_b},\"rows\":${rows_b}")
+
+        s.begin_events()
+        assert !test_splits_used(s, "a")
+        let (click_bx, click_by) = test_splits_cell_point(s, "b", 1u64, 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, click_bx, click_by), (click_bx, click_by), 2u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, click_bx, click_by), (click_bx, click_by), 2u64)
+        assert test_splits_used(s, "b")
+
+        let second = s.load_and_type(mut rex, true, 0u64)?
+        assert second.len() == 0u64
+
+        let own_b = test_splits_sent(server, "session.own_block")
+        assert own_b.contains("\"block_ids\":[\"b\"]")
+        let resize_b2 = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b2.contains("\"block_id\":\"b\"") && resize_b2.contains("\"columns\":${cols_b},\"rows\":${rows_b}")
+    }
+}
+
+test "begin_events clears whether every terminal was clicked" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        let (ax, ay) = test_splits_cell_point(s, "a", 1u64, 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, ax, ay), (ax, ay), 0u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, ax, ay), (ax, ay), 0u64)
+        let (bx, by) = test_splits_cell_point(s, "b", 1u64, 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, bx, by), (bx, by), 1u64)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, bx, by), (bx, by), 1u64)
+        assert test_splits_used(s, "a") && test_splits_used(s, "b")
+
+        s.begin_events()
+        assert !test_splits_used(s, "a") && !test_splits_used(s, "b")
+
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let refused = s.load_and_type(mut rex, true, 0u64)?
+        assert refused.len() == 0u64
+
+        let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_a.contains("\"block_id\":\"a\"")
+        let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b.contains("\"block_id\":\"b\"")
+    }
+}
+
+test "a load refusal names its block and leaves the next terminal loaded" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        test_splits_type(mut s, "a", "x")
+        test_splits_type(mut s, "b", "y")
+        let (rex, server) = test_replies([failed(1, "gone", "not here"), ok(2, "{}"), ok(3, "{\"bytes_written\":1}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let refused = s.load_and_type(mut rex, true, 0u64)?
+        assert refused.len() == 1u64
+        assert refused[0].block == "a" && refused[0].code == "gone" && refused[0].message == "not here"
+        assert test_splits_unsent(s, "a") == "" && test_splits_unsent(s, "b") == ""
+
+        let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_a.contains("\"block_id\":\"a\"")
+        let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b.contains("\"block_id\":\"b\"")
+        let write_b = test_splits_sent(server, "com.superlogical.terminal.write")
+        assert write_b.contains("\"block_id\":\"b\"") && write_b.contains("\"data\":\"y\"")
+    }
+}
+
+test "another load failure stops before the next terminal" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        let (rex, server) = test_replies(["not json", ok(2, "{}"), ok(3, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let stopped = try {
+            let _ = s.load_and_type(mut rex, true, 0u64)?
+            false
+        } catch {
+            Error.Json(_) => true,
+            e => fail e,
+        }
+        assert stopped
+
+        let resize_a = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_a.contains("\"block_id\":\"a\"")
+    }
+}
+
+test "loading skips an ended terminal" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 80.0, 80.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        let (empty_rex, empty_server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move empty_server)
+        defer empty_rex.close()
+
+        test_splits_send(peer_a, test_splits_marker_end())?
+        let ended = s.read_output(mut empty_rex, mut win, 1_000_000_000u64)?
+        assert ended.drained && ended.ended.len() == 1u64 && ended.ended[0] == "a"
+        test_splits_type(mut s, "a", "x")
+
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        let refused = s.load_and_type(mut rex, true, 0u64)?
+        assert refused.len() == 0u64
+
+        let resize_b = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_b.contains("\"block_id\":\"b\"")
+    }
+}
+
+@derive(Copy) priv enum TestSplitsMsg { Never }
+
+@derive(Copy) priv struct TestSplitsApp {}
+
+priv fn test_splits_app_draw(s: brex.splits.Splits, mut v: ui.View<TestSplitsMsg>) {
+    v.col("test_splits_screen", ui.Box.fill(), { mut v =>
+        v.spacer("test_splits_bar", ui.Sizing.Fill, ui.Sizing.Fixed { pt: brex.tabbar.HEIGHT })
+        v.col("test_splits_area", ui.Box.fill(), { mut v =>
+            brex.splits.Splits.draw(s, mut v)
+        })
+    })
+}
+
+priv fn test_splits_run_text(scene: ui.Scene<TestSplitsMsg>, fb: ui.engine.FrameBuffers, i: u64) -> str {
+    let run = fb.runs[i]
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    let off = run.byte_off.to_u64()
+    let len = run.byte_len.to_u64()
+    std.text.from_utf8_lossy(bytes[off..off + len])
+}
+
+test "draws all blocks of the active tab in one frame, each in its own rectangle" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed_shown(mut s, "a", "alpha")
+        test_splits_feed_shown(mut s, "b", "beta")
+        s.prepare_frames(mut win)
+
+        let _ = scene.step_host_text_with(TestSplitsApp {}, mut win, win.host_text(), {
+            |_app: TestSplitsApp, mut v: ui.View<TestSplitsMsg>| {
+                test_splits_app_draw(s, mut v)
+            }
+        })
+        let fb = ui.engine.FrameBuffers.new()
+        fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+        ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+
+        let saw_a = false
+        let saw_b = false
+        for i in 0u64..fb.runs.len() {
+            let text = test_splits_run_text(scene, fb, i)
+            let r: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].rect)
+            if text.contains("alpha") {
+                saw_a = true
+                assert r[0u64] >= 0.0 && r[0u64] + r[2u64] <= 150.0
+                assert r[1u64] >= 24.0 && r[1u64] + r[3u64] <= 160.0
+            }
+            if text.contains("beta") {
+                saw_b = true
+                assert r[0u64] >= 151.0 && r[0u64] + r[2u64] <= 300.0
+                assert r[1u64] >= 24.0 && r[1u64] + r[3u64] <= 160.0
+            }
+        }
+        assert saw_a && saw_b
+    }
+}
+
+priv fn test_splits_render(s: brex.splits.Splits, mut win: ui.Window, mut scene: ui.Scene<TestSplitsMsg>)
+    needs { ui.WindowHost } {
+    let _ = scene.step_host_text_with(TestSplitsApp {}, mut win, win.host_text(), {
+        |_app: TestSplitsApp, mut v: ui.View<TestSplitsMsg>| {
+            test_splits_app_draw(s, mut v)
+        }
+    })
+}
+
+priv fn test_splits_frame(s: brex.splits.Splits, mut win: ui.Window, mut scene: ui.Scene<TestSplitsMsg>)
+    -> ui.engine.FrameBuffers needs { ui.WindowHost } {
+    test_splits_render(s, mut win, mut scene)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    fb
+}
+
+priv fn test_splits_run_clip(fb: ui.engine.FrameBuffers, i: u64) -> [f32; 4] {
+    let raw: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].clip)
+    if (fb.runs[i].align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+        let ix = raw[0u64].to_bits().to_u64()
+        if ix < fb.clips.len() {
+            return std.simd.f32x4.to_array(fb.clips[ix].rect)
+        }
+    }
+    raw
+}
+
+priv fn test_splits_line_sum(fb: ui.engine.FrameBuffers, y: f32) -> f32 {
+    for q in fb.quads {
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        if (r[0u64] - 0.0).abs() < 0.01 && (r[1u64] - y).abs() < 0.01 && (r[2u64] - 300.0).abs() < 0.01 && (r[3u64] - 1.0).abs() < 0.01 {
+            let f: [f16; 4] = std.simd.f16x4.to_array(q.fill)
+            return f[0u64].to_f32() + f[1u64].to_f32() + f[2u64].to_f32()
+        }
+    }
+    -1.0
+}
+
+test "a wide terminal is clipped to its own rectangle" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 40))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed_shown(mut s, "a", "widewidewidewidewidewidewidewidewidewide")
+        test_splits_feed_shown(mut s, "b", "beta")
+        s.prepare_frames(mut win)
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let saw_wide = false
+        for i in 0u64..fb.runs.len() {
+            let text = test_splits_run_text(scene, fb, i)
+            if text.contains("widewide") {
+                saw_wide = true
+                let r: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].rect)
+                let clip = test_splits_run_clip(fb, i)
+                assert r[2u64] > 150.0
+                assert clip[0u64] >= 0.0 && clip[0u64] + clip[2u64] <= 150.0
+            }
+            if text.contains("beta") {
+                let clip = test_splits_run_clip(fb, i)
+                assert clip[0u64] >= 151.0 && clip[0u64] + clip[2u64] <= 300.0
+            }
+        }
+        assert saw_wide
+    }
+}
+
+priv fn test_splits_near(a: f32, b: f32) -> bool { (a - b).abs() < 0.02 }
+
+priv fn test_splits_premul_matches(got: simd<f16, 4>, color: ui.Color) -> bool {
+    let g: [f16; 4] = std.simd.f16x4.to_array(got)
+    let a = color.a
+    test_splits_near(g[0u64].to_f32(), color.r * a)
+        && test_splits_near(g[1u64].to_f32(), color.g * a)
+        && test_splits_near(g[2u64].to_f32(), color.b * a)
+        && test_splits_near(g[3u64].to_f32(), a)
+}
+
+priv fn test_splits_border_at(fb: ui.engine.FrameBuffers, x: f32, y: f32, w: f32, h: f32, color: ui.Color) -> Option<u64> {
+    for i in 0u64..fb.quads.len() {
+        let q = fb.quads[i]
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        let bw = std.simd.f16x4.to_array(q.border)[0u64].to_f32()
+        if bw == 1.0
+            && (r[0u64] - x).abs() < 0.01 && (r[1u64] - y).abs() < 0.01
+            && (r[2u64] - w).abs() < 0.01 && (r[3u64] - h).abs() < 0.01
+            && test_splits_premul_matches(q.second_ink, color) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn test_splits_bar_at(fb: ui.engine.FrameBuffers, x: f32) -> Option<u64> {
+    for i in 0u64..fb.quads.len() {
+        let q = fb.quads[i]
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        let f: [f16; 4] = std.simd.f16x4.to_array(q.fill)
+        if (r[0u64] - x).abs() < 0.01 && (r[2u64] - 6.0).abs() < 0.01 && f[3u64].to_f32() > 0.0 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "separator lines stay faint and only the focused block has a strong frame" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 300.0, 45.0)
+        let rect_b = test_splits_rect(0.0, 70.0, 300.0, 45.0)
+        let rect_c = test_splits_rect(0.0, 116.0, 300.0, 44.0)
+        let line_a = test_splits_rect(0.0, 69.0, 300.0, 1.0)
+        let line_b = test_splits_rect(0.0, 115.0, 300.0, 1.0)
+        let lines: Vec<brex.terminal.Rect> = [line_a, line_b]
+
+        let shown_a = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, true, rect_a),
+                test_splits_block("b", "b", false, false, rect_b),
+                test_splits_block("c", "c", false, false, rect_c),
+            ],
+            lines: lines.clone(),
+        }
+        assert s.update(mut win, shown_a, 0u64).len() == 0u64
+        let fb_a = test_splits_frame(s, mut win, mut scene)
+        let top_a = test_splits_line_sum(fb_a, 69.0)
+        let bottom_a = test_splits_line_sum(fb_a, 115.0)
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        let faint = ui.Color.over_srgb(bg, fg, 0.20)
+        let strong = ui.Color.over_srgb(bg, fg, 0.65)
+        assert test_splits_near(top_a, faint.r + faint.g + faint.b)
+        assert test_splits_near(bottom_a, top_a)
+        assert test_splits_border_at(fb_a, 0.0, 24.0, 300.0, 45.0, strong) is .Some(_)
+        assert test_splits_border_at(fb_a, 0.0, 70.0, 300.0, 45.0, strong) is .None
+        assert test_splits_border_at(fb_a, 0.0, 116.0, 300.0, 44.0, strong) is .None
+
+        let shown_c = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, false, rect_a),
+                test_splits_block("b", "b", false, false, rect_b),
+                test_splits_block("c", "c", false, true, rect_c),
+            ],
+            lines: lines.clone(),
+        }
+        assert s.update(mut win, shown_c, 0u64).len() == 0u64
+        let scene_c = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene_c.close()
+        let fb_c = test_splits_frame(s, mut win, mut scene_c)
+        let top_c = test_splits_line_sum(fb_c, 69.0)
+        let bottom_c = test_splits_line_sum(fb_c, 115.0)
+        assert test_splits_near(top_c, top_a) && test_splits_near(bottom_c, top_a)
+        assert test_splits_border_at(fb_c, 0.0, 116.0, 300.0, 44.0, strong) is .Some(_)
+        assert test_splits_border_at(fb_c, 0.0, 24.0, 300.0, 45.0, strong) is .None
+        assert test_splits_border_at(fb_c, 0.0, 70.0, 300.0, 45.0, strong) is .None
+
+        let one = test_splits_shown([test_splits_block("only", "only", false, true, test_splits_rect(0.0, 24.0, 300.0, 136.0))])
+        assert s.update(mut win, one, 0u64).len() == 0u64
+        let scene_one = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene_one.close()
+        let fb_one = test_splits_frame(s, mut win, mut scene_one)
+        assert test_splits_line_sum(fb_one, 69.0) < 0.0 && test_splits_line_sum(fb_one, 115.0) < 0.0
+        assert test_splits_border_at(fb_one, 0.0, 24.0, 300.0, 136.0, strong) is .None
+    }
+}
+
+test "a focused terminal frame is drawn under its scrollbar" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed_shown(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+        s.prepare_frames(mut win)
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        let strong = ui.Color.over_srgb(bg, fg, 0.65)
+        let frame = test_splits_border_at(fb, 0.0, 24.0, 150.0, 136.0, strong)
+        let bar = test_splits_bar_at(fb, 140.0)
+        match (frame, bar) {
+            (.Some(frame_at), .Some(bar_at)) => assert frame_at < bar_at,
+            (_, _) => assert false,
+        }
+        assert test_splits_border_at(fb, 151.0, 24.0, 149.0, 136.0, strong) is .None
+    }
+}
+
+test "a non-terminal block shows its label centred" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let shown = test_splits_shown([test_splits_block("only", "build notes", false, true, test_splits_rect(0.0, 24.0, 300.0, 136.0))])
+        assert s.update(mut win, shown, 0u64).len() == 0u64
+        let fb = test_splits_frame(s, mut win, mut scene)
+
+        let saw_label = false
+        for i in 0u64..fb.runs.len() {
+            if test_splits_run_text(scene, fb, i) == "build notes" {
+                saw_label = true
+                let r: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].rect)
+                let cx = r[0u64] + r[2u64] * 0.5
+                let cy = r[1u64] + r[3u64] * 0.5
+                assert cx > 100.0 && cx < 200.0
+                assert cy > 60.0 && cy < 124.0
+            }
+        }
+        assert saw_label
+    }
+}
+
+test "layout changes and explicit requests ask for a redraw, and unchanged ones do not" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let line = test_splits_rect(150.0, 24.0, 1.0, 136.0)
+
+        let initial = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, true, rect_a),
+                test_splits_block("b", "b", false, false, rect_b),
+            ],
+            lines: [line],
+        }
+        assert s.update(mut win, initial, 0u64).len() == 0u64
+        assert !s.needs_redraw()
+
+        let same = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, true, rect_a),
+                test_splits_block("b", "b", false, false, rect_b),
+            ],
+            lines: [line],
+        }
+        assert s.update(mut win, same, 0u64).len() == 0u64
+        assert !s.needs_redraw()
+
+        let moved_focus = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "a", false, false, rect_a),
+                test_splits_block("b", "b", false, true, rect_b),
+            ],
+            lines: [line],
+        }
+        assert s.update(mut win, moved_focus, 0u64).len() == 0u64
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+
+        let renamed = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "renamed", false, false, rect_a),
+                test_splits_block("b", "b", false, true, rect_b),
+            ],
+            lines: [line],
+        }
+        assert s.update(mut win, renamed, 0u64).len() == 0u64
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+
+        let moved_line = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "renamed", false, false, rect_a),
+                test_splits_block("b", "b", false, true, rect_b),
+            ],
+            lines: [test_splits_rect(149.0, 24.0, 1.0, 136.0)],
+        }
+        assert s.update(mut win, moved_line, 0u64).len() == 0u64
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+
+        let moved_block = brex.layout.Shown {
+            blocks: [
+                test_splits_block("a", "renamed", false, false, rect_a),
+                test_splits_block("b", "b", false, true, test_splits_rect(152.0, 24.0, 148.0, 136.0)),
+            ],
+            lines: [test_splits_rect(149.0, 24.0, 1.0, 136.0)],
+        }
+        assert s.update(mut win, moved_block, 0u64).len() == 0u64
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+
+        s.request_redraw()
+        assert s.needs_redraw()
+        s.presented()
+        assert s.needs_redraw()
+        s.prepare_frames(mut win)
+        assert !s.needs_redraw()
+    }
+}
+
+test "frames prepare and present every terminal and moving a block redraws only it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        assert !test_splits_hidden_rows(s, "a") && !test_splits_hidden_rows(s, "b")
+        s.prepare_frames(mut win)
+        assert test_splits_hidden_rows(s, "a") && test_splits_hidden_rows(s, "b")
+        s.presented()
+        assert !test_splits_hidden_rows(s, "a") && !test_splits_hidden_rows(s, "b")
+
+        test_splits_clear_redraw(mut s, "a")
+        test_splits_clear_redraw(mut s, "b")
+        let moved = test_splits_shown([
+            test_splits_block("a", "a", true, true, test_splits_rect(0.0, 24.0, 120.0, 136.0)),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, moved, 0u64).len() == 0u64
+        assert test_splits_needs_redraw(s, "a")
+        assert !test_splits_needs_redraw(s, "b")
+    }
+}
+

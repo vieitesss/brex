@@ -2,6 +2,8 @@
 namespace brex.layout
 
 pub const TERMINAL: str = "com.superlogical.terminal"
+priv const TILED: str = "tiled"
+priv const LINE_W: i64 = 1
 
 @derive(Eq, std.Show)
 pub struct Tab {
@@ -21,7 +23,7 @@ pub struct Focus {
     pub block_count: u64,
 }
 
-pub fn Focus.is_terminal(f: Focus) -> bool {
+priv fn Focus.is_terminal(f: Focus) -> bool {
     f.creator_name == TERMINAL
 }
 
@@ -140,6 +142,201 @@ pub fn title(program_title: Option<str>, session: str, focused: Focus) -> str {
         .None => focused.tab_label,
     }
     "${name} — ${session} · tab ${focused.tab_index}/${focused.tab_count} · block ${focused.block_index}/${focused.block_count}"
+}
+
+/// One block the active tab shows, with its rectangle in app window points.
+@derive(Eq)
+pub struct ShownBlock {
+    pub block_id: str,
+    pub label: str,
+    pub terminal: bool,
+    pub focused: bool,
+    pub rect: brex.terminal.Rect,
+}
+
+/// The active tab's blocks and the one-point lines that separate neighbours.
+pub struct Shown {
+    pub blocks: Vec<ShownBlock>,
+    pub lines: Vec<brex.terminal.Rect>,
+}
+
+/// The blocks the active tab shows and the lines between them, in app window points.
+pub fn shown(view: brex.rex.SessionView, area: brex.terminal.Rect) -> Shown {
+    let out = Shown { blocks: [], lines: [] }
+    let (window, _, _) = active_window(view) ?? return out
+    let focus = window.focused_block_id.clone()
+    let frame = whole_frame(area)
+    let floating = match focus {
+        .Some(id) => !in_tiled_layer(window, id),
+        .None => false,
+    }
+    if floating {
+        match focus {
+            .Some(id) => out.blocks.push(placed_block(id, block_in_window(window, id), focus, frame)),
+            .None => {}
+        }
+        return out
+    }
+
+    let layer = tiled_layer(window) ?? return out
+    if window.tiled_zoomed_block_id is .Some(zoom) {
+        out.blocks.push(placed(zoom, layer, focus, frame))
+        return out
+    }
+
+    if layer.layout is .Some(tree) {
+        walk(tree, layer, focus, frame, mut out)
+        return out
+    }
+
+    if has_blocks(layer) && focus is .Some(id) {
+        out.blocks.push(placed(id, layer, focus, frame))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Frame {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+priv fn whole(value: f32) -> i64 { std.f32.round(value).to_i64() }
+
+priv fn whole_frame(area: brex.terminal.Rect) -> Frame {
+    let x = whole(area.x)
+    let y = whole(area.y)
+    let right = whole(area.x + area.width)
+    let bottom = whole(area.y + area.height)
+    Frame {
+        x,
+        y,
+        w: if right > x { right - x } else { 0 },
+        h: if bottom > y { bottom - y } else { 0 },
+    }
+}
+
+priv fn rect_of(frame: Frame) -> brex.terminal.Rect {
+    brex.terminal.Rect {
+        x: frame.x.to_f32(),
+        y: frame.y.to_f32(),
+        width: frame.w.to_f32(),
+        height: frame.h.to_f32(),
+    }
+}
+
+priv fn tiled_layer(window: brex.rex.Window) -> Option<brex.rex.Layer> {
+    if window.layers is .Some(layers) {
+        for layer in layers {
+            if layer.kind == TILED { return .Some(layer.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn in_tiled_layer(window: brex.rex.Window, id: str) -> bool {
+    if window.layers is .Some(layers) {
+        for layer in layers {
+            if layer.kind == TILED && block_of(layer, id) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+priv fn block_in_window(window: brex.rex.Window, id: str) -> Option<brex.rex.Block> {
+    if window.layers is .Some(layers) {
+        for layer in layers {
+            match block_of(layer, id) {
+                .Some(block) => return .Some(block),
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_blocks(layer: brex.rex.Layer) -> bool {
+    layer.blocks is .Some(blocks) && !blocks.is_empty()
+}
+
+priv fn block_of(layer: brex.rex.Layer, id: str) -> Option<brex.rex.Block> {
+    if layer.blocks is .Some(blocks) {
+        for block in blocks {
+            if block.block_id is .Some(found) && found == id { return .Some(block.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn placed(id: str, layer: brex.rex.Layer, focus: Option<str>, frame: Frame) -> ShownBlock {
+    placed_block(id, block_of(layer, id), focus, frame)
+}
+
+priv fn placed_block(id: str, found: Option<brex.rex.Block>, focus: Option<str>, frame: Frame) -> ShownBlock {
+    let (label, terminal) = match found {
+        .Some(block) => (block.label.clone(), block.creator_name == TERMINAL),
+        .None => ("", false),
+    }
+    let focused = match focus {
+        .Some(target) => target == id,
+        .None => false,
+    }
+    ShownBlock {
+        block_id: id.clone(),
+        label,
+        terminal,
+        focused,
+        rect: rect_of(frame),
+    }
+}
+
+priv fn walk(node: brex.rex.Layout, layer: brex.rex.Layer, focus: Option<str>,
+    frame: Frame, mut out: Shown) {
+    if node.split is .Some(split) {
+        place_split(split, layer, focus, frame, mut out)
+        return
+    }
+    if node.block_id is .Some(id) {
+        out.blocks.push(placed(id, layer, focus, frame))
+    }
+}
+
+priv fn place_split(split: brex.rex.Split, layer: brex.rex.Layer, focus: Option<str>,
+    frame: Frame, mut out: Shown) {
+    let horizontal = split.direction == "horizontal"
+    let total = if horizontal { frame.w } else { frame.h }
+    let line_len = if total > 0 { LINE_W } else { 0 }
+    let usable = total - line_len
+
+    let ratio = split.ratio
+    let part = if ratio <= 0.0 {
+        0
+    } else if ratio >= 1.0 {
+        usable
+    } else {
+        std.num.clamp(std.f32.round(usable.to_f32() * ratio).to_i64(), 0, usable)
+    }
+    let rest = usable - part
+
+    let (before, line, after) = if horizontal {
+        (
+            Frame { x: frame.x, y: frame.y, w: part, h: frame.h },
+            Frame { x: frame.x + part, y: frame.y, w: line_len, h: frame.h },
+            Frame { x: frame.x + part + line_len, y: frame.y, w: rest, h: frame.h },
+        )
+    } else {
+        (
+            Frame { x: frame.x, y: frame.y, w: frame.w, h: part },
+            Frame { x: frame.x, y: frame.y + part, w: frame.w, h: line_len },
+            Frame { x: frame.x, y: frame.y + part + line_len, w: frame.w, h: rest },
+        )
+    }
+
+    walk(split.before, layer, focus, before, mut out)
+    out.lines.push(rect_of(line))
+    walk(split.after, layer, focus, after, mut out)
 }
 
 priv fn block(id: str, creator: str) -> brex.rex.Block {
@@ -278,4 +475,289 @@ priv fn fail_test() -> Focus {
         block_index: 0u64,
         block_count: 0u64,
     }
+}
+
+priv const REAL_VIEW: str = r#"{"revision":5,"session_id":"session:01a2b955-e112-762f-9753-a9a4af1e52fb","label":"demo","active_window_id":"window:01a2b955-e114-73ee-95d8-7271f7c7f8e0","windows":[{"window_id":"window:01a2b955-e114-73ee-95d8-7271f7c7f8e0","label":"Window f7c7f8e0","focused_block_id":"block:01a2b955-e16a-7ed4-ab77-0f3b45e50263","layers":[{"layer_id":"layer:01a2b955-e114-73fc-a1c2-7ba4b6040230","kind":"tiled","bounds":[0,0,1,1],"layout":{"rect":[0,0,1,1],"split":{"split_id":"split:01a2b955-e150-737b-a70c-2a1fa537786f","direction":"horizontal","ratio":0.5,"before":{"rect":[0,0,0.5,1],"block_id":"block:01a2b955-e112-793f-b66e-8ff7e73e52de"},"after":{"rect":[0.5,0,0.5,1],"split":{"split_id":"split:01a2b955-e16c-7872-9c5a-7525f6f7e3a6","direction":"vertical","ratio":0.5,"before":{"rect":[0.5,0,0.5,0.5],"block_id":"block:01a2b955-e14e-7bc0-a291-7baa6571b1f3"},"after":{"rect":[0.5,0.5,0.5,0.5],"block_id":"block:01a2b955-e16a-7ed4-ab77-0f3b45e50263"}}}}},"blocks":[{"block_id":"block:01a2b955-e112-793f-b66e-8ff7e73e52de","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"3c4b92b6-7c90-49e2-abd6-065b7e6197d5"},{"block_id":"block:01a2b955-e14e-7bc0-a291-7baa6571b1f3","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"3c4b92b6-7c90-49e2-abd6-065b7e6197d5"},{"block_id":"block:01a2b955-e16a-7ed4-ab77-0f3b45e50263","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"3c4b92b6-7c90-49e2-abd6-065b7e6197d5"}]}]}]}"#
+
+priv fn area(x: f32, y: f32, width: f32, height: f32) -> brex.terminal.Rect {
+    brex.terminal.Rect { x, y, width, height }
+}
+
+priv fn same_rect(rect: brex.terminal.Rect, x: f32, y: f32, width: f32, height: f32) -> bool {
+    rect.x == x && rect.y == y && rect.width == width && rect.height == height
+}
+
+test "the real view places one block left and two stacked on the right" {
+    let view = std.json.decode<brex.rex.SessionView>(REAL_VIEW)?
+    let shown = shown(view, area(0.0, 24.0, 1001.0, 677.0))
+
+    assert shown.blocks.len() == 3u64
+    assert shown.blocks[0].block_id == "block:01a2b955-e112-793f-b66e-8ff7e73e52de"
+    assert shown.blocks[0].label == "shell"
+    assert shown.blocks[0].terminal
+    assert !shown.blocks[0].focused
+    assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 500.0, 677.0)
+
+    assert shown.blocks[1].block_id == "block:01a2b955-e14e-7bc0-a291-7baa6571b1f3"
+    assert shown.blocks[1].label == "shell"
+    assert shown.blocks[1].terminal
+    assert !shown.blocks[1].focused
+    assert same_rect(shown.blocks[1].rect, 501.0, 24.0, 500.0, 338.0)
+
+    assert shown.blocks[2].block_id == "block:01a2b955-e16a-7ed4-ab77-0f3b45e50263"
+    assert shown.blocks[2].label == "shell"
+    assert shown.blocks[2].terminal
+    assert shown.blocks[2].focused
+    assert same_rect(shown.blocks[2].rect, 501.0, 363.0, 500.0, 338.0)
+
+    assert shown.lines.len() == 2u64
+    assert same_rect(shown.lines[0], 500.0, 24.0, 1.0, 677.0)
+    assert same_rect(shown.lines[1], 501.0, 362.0, 500.0, 1.0)
+}
+
+priv fn leaf(id: str) -> brex.rex.Layout {
+    brex.rex.Layout { rect: [0.0, 0.0, 1.0, 1.0], block_id: .Some(id.clone()) }
+}
+
+priv fn split_node(direction: str, ratio: f32, move before: brex.rex.Layout, move after: brex.rex.Layout) -> brex.rex.Layout {
+    brex.rex.Layout {
+        rect: [0.0, 0.0, 1.0, 1.0],
+        split: .Some(brex.rex.Split {
+            split_id: "split",
+            direction: direction.clone(),
+            ratio,
+            before: move before,
+            after: move after,
+        }),
+    }
+}
+
+priv fn labelled(id: str, label: str, creator: str) -> brex.rex.Block {
+    brex.rex.Block {
+        block_id: .Some(id.clone()),
+        label: label.clone(),
+        creator_name: creator.clone(),
+    }
+}
+
+priv fn tiled_with(layout: Option<brex.rex.Layout>, blocks: Vec<brex.rex.Block>) -> brex.rex.Layer {
+    brex.rex.Layer {
+        kind: "tiled",
+        blocks: .Some(blocks.clone()),
+        layout: layout.clone(),
+    }
+}
+
+priv fn view_of_layer(layer: brex.rex.Layer, focus: str, zoom: Option<str>) -> brex.rex.SessionView {
+    let focused: Option<str> = if focus == "" { .None } else { .Some(focus.clone()) }
+    brex.rex.SessionView {
+        revision: 1u64,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: .Some("w1"),
+        windows: .Some([brex.rex.Window {
+            window_id: "w1",
+            label: "work",
+            focused_block_id: focused,
+            tiled_zoomed_block_id: zoom.clone(),
+            layers: .Some([layer.clone()]),
+        }]),
+    }
+}
+
+priv fn view_of_layers(layers: Vec<brex.rex.Layer>, focus: str) -> brex.rex.SessionView {
+    let focused: Option<str> = if focus == "" { .None } else { .Some(focus.clone()) }
+    brex.rex.SessionView {
+        revision: 1u64,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: .Some("w1"),
+        windows: .Some([brex.rex.Window {
+            window_id: "w1",
+            label: "work",
+            focused_block_id: focused,
+            tiled_zoomed_block_id: .None,
+            layers: .Some(layers.clone()),
+        }]),
+    }
+}
+
+// Every rectangle and line stays inside the area and together they cover it exactly.
+priv fn assert_partition(shown: Shown, area: brex.terminal.Rect) {
+    let right = area.x + area.width
+    let bottom = area.y + area.height
+    let covered = 0.0f32
+    for block in shown.blocks {
+        assert block.rect.width >= 0.0 && block.rect.height >= 0.0
+        assert block.rect.x >= area.x && block.rect.y >= area.y
+        assert block.rect.x + block.rect.width <= right
+        assert block.rect.y + block.rect.height <= bottom
+        covered += block.rect.width * block.rect.height
+    }
+    for line in shown.lines {
+        assert line.width >= 0.0 && line.height >= 0.0
+        assert line.x >= area.x && line.y >= area.y
+        assert line.x + line.width <= right
+        assert line.y + line.height <= bottom
+        covered += line.width * line.height
+    }
+    assert covered == area.width * area.height
+}
+
+test "a nested split at an odd size keeps whole points with no gaps or overlaps" {
+    let tree = split_node("horizontal", 0.5,
+        leaf("a"),
+        split_node("vertical", 0.25, leaf("b"), leaf("c")))
+    let blocks: Vec<brex.rex.Block> = [block("a", TERMINAL), block("b", TERMINAL), block("c", TERMINAL)]
+    let board = area(13.0, 29.0, 1001.0, 677.0)
+    let view = view_of_layer(tiled_with(.Some(tree), blocks), "a", .None)
+    let shown = shown(view, board)
+
+    assert shown.blocks.len() == 3u64
+    assert same_rect(shown.blocks[0].rect, 13.0, 29.0, 500.0, 677.0)
+    assert same_rect(shown.blocks[1].rect, 514.0, 29.0, 500.0, 169.0)
+    assert same_rect(shown.blocks[2].rect, 514.0, 199.0, 500.0, 507.0)
+    assert shown.lines.len() == 2u64
+    assert same_rect(shown.lines[0], 513.0, 29.0, 1.0, 677.0)
+    assert same_rect(shown.lines[1], 514.0, 198.0, 500.0, 1.0)
+    assert_partition(shown, board)
+}
+
+test "three blocks in a row share whole points and separator lines" {
+    let tree = split_node("horizontal", 1.0 / 3.0,
+        leaf("a"),
+        split_node("horizontal", 0.5, leaf("b"), leaf("c")))
+    let blocks: Vec<brex.rex.Block> = [block("a", TERMINAL), block("b", TERMINAL), block("c", TERMINAL)]
+    let board = area(0.0, 24.0, 1001.0, 677.0)
+    let view = view_of_layer(tiled_with(.Some(tree), blocks), "a", .None)
+    let shown = shown(view, board)
+
+    assert shown.blocks.len() == 3u64
+    assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 333.0, 677.0)
+    assert same_rect(shown.blocks[1].rect, 334.0, 24.0, 333.0, 677.0)
+    assert same_rect(shown.blocks[2].rect, 668.0, 24.0, 333.0, 677.0)
+    assert shown.lines.len() == 2u64
+    assert same_rect(shown.lines[0], 333.0, 24.0, 1.0, 677.0)
+    assert same_rect(shown.lines[1], 667.0, 24.0, 1.0, 677.0)
+    assert_partition(shown, board)
+}
+
+test "a zoomed tiled block fills the area and hides the others" {
+    let tree = split_node("horizontal", 0.5, leaf("a"), leaf("b"))
+    let blocks: Vec<brex.rex.Block> = [block("a", TERMINAL), block("b", TERMINAL)]
+    let board = area(0.0, 24.0, 1000.0, 600.0)
+    let view = view_of_layer(tiled_with(.Some(tree), blocks), "a", .Some("a"))
+    let shown = shown(view, board)
+
+    assert shown.blocks.len() == 1u64
+    assert shown.blocks[0].block_id == "a"
+    assert shown.blocks[0].focused
+    assert shown.blocks[0].terminal
+    assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 1000.0, 600.0)
+    assert shown.lines.len() == 0u64
+    assert_partition(shown, board)
+}
+
+test "only the focused block carries the focus" {
+    let tree = split_node("horizontal", 1.0 / 3.0,
+        leaf("a"),
+        split_node("horizontal", 0.5, leaf("b"), leaf("c")))
+    let blocks: Vec<brex.rex.Block> = [block("a", TERMINAL), block("b", TERMINAL), block("c", TERMINAL)]
+    let view = view_of_layer(tiled_with(.Some(tree), blocks), "b", .None)
+    let shown = shown(view, area(0.0, 24.0, 1001.0, 677.0))
+
+    assert shown.blocks.len() == 3u64
+    assert !shown.blocks[0].focused
+    assert shown.blocks[1].focused
+    assert !shown.blocks[2].focused
+}
+
+test "a block that is not a terminal still shows its label without the terminal flag" {
+    let tree = split_node("horizontal", 0.5, leaf("a"), leaf("b"))
+    let blocks: Vec<brex.rex.Block> = [labelled("a", "shell", TERMINAL), labelled("b", "notes", "other.app")]
+    let view = view_of_layer(tiled_with(.Some(tree), blocks), "b", .None)
+    let shown = shown(view, area(0.0, 24.0, 800.0, 600.0))
+
+    assert shown.blocks.len() == 2u64
+    assert shown.blocks[0].label == "shell" && shown.blocks[0].terminal
+    assert shown.blocks[1].label == "notes" && !shown.blocks[1].terminal
+    assert shown.blocks[1].focused
+}
+
+test "a tiled layer without a layout shows its focused block over the whole area" {
+    let layer = layer("tiled", [block("a", TERMINAL), block("b", TERMINAL)])
+    let board = area(7.0, 24.0, 900.0, 500.0)
+    let view = view_of_layer(layer, "b", .None)
+    let shown = shown(view, board)
+
+    assert shown.blocks.len() == 1u64
+    assert shown.blocks[0].block_id == "b"
+    assert shown.blocks[0].focused
+    assert shown.blocks[0].terminal
+    assert same_rect(shown.blocks[0].rect, 7.0, 24.0, 900.0, 500.0)
+    assert shown.lines.len() == 0u64
+    assert_partition(shown, board)
+}
+
+test "a floating focused block fills the area on its own" {
+    let tiled = tiled_with(.Some(split_node("horizontal", 0.5, leaf("a"), leaf("b"))),
+        [block("a", TERMINAL), block("b", TERMINAL)])
+    let floating = layer("floating", [labelled("f", "float", "other.app")])
+    let board = area(7.0, 24.0, 900.0, 500.0)
+    let view = view_of_layers([tiled, floating], "f")
+    let shown = shown(view, board)
+
+    assert shown.blocks.len() == 1u64
+    assert shown.blocks[0].block_id == "f"
+    assert shown.blocks[0].label == "float"
+    assert !shown.blocks[0].terminal
+    assert shown.blocks[0].focused
+    assert same_rect(shown.blocks[0].rect, 7.0, 24.0, 900.0, 500.0)
+    assert shown.lines.len() == 0u64
+    assert_partition(shown, board)
+}
+
+test "a floating focused block fills the area when the tab has no tiled layer" {
+    let floating = layer("floating", [block("f", TERMINAL)])
+    let board = area(0.0, 24.0, 800.0, 600.0)
+    let view = view_of_layers([floating], "f")
+    let shown = shown(view, board)
+
+    assert shown.blocks.len() == 1u64
+    assert shown.blocks[0].block_id == "f"
+    assert shown.blocks[0].terminal
+    assert shown.blocks[0].focused
+    assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 800.0, 600.0)
+    assert shown.lines.len() == 0u64
+    assert_partition(shown, board)
+}
+
+test "a tiled focused block keeps its splits when a floating layer exists" {
+    let tiled = tiled_with(.Some(split_node("horizontal", 0.5, leaf("a"), leaf("b"))),
+        [block("a", TERMINAL), block("b", TERMINAL)])
+    let floating = layer("floating", [block("f", TERMINAL)])
+    let board = area(0.0, 24.0, 800.0, 600.0)
+    let view = view_of_layers([tiled, floating], "b")
+    let shown = shown(view, board)
+
+    assert shown.blocks.len() == 2u64
+    assert shown.blocks[0].block_id == "a" && !shown.blocks[0].focused
+    assert shown.blocks[1].block_id == "b" && shown.blocks[1].focused
+    assert same_rect(shown.blocks[1].rect, 401.0, 24.0, 399.0, 600.0)
+    assert shown.lines.len() == 1u64
+    assert_partition(shown, board)
+}
+
+test "a tiny area keeps every edge inside it and no rectangle negative" {
+    let tree = split_node("horizontal", 0.5,
+        leaf("a"),
+        split_node("vertical", 0.5, leaf("b"), leaf("c")))
+    let blocks: Vec<brex.rex.Block> = [block("a", TERMINAL), block("b", TERMINAL), block("c", TERMINAL)]
+    let board = area(5.0, 7.0, 1.0, 1.0)
+    let view = view_of_layer(tiled_with(.Some(tree), blocks), "a", .None)
+    let shown = shown(view, board)
+
+    assert shown.blocks.len() == 3u64
+    assert shown.lines.len() == 2u64
+    assert_partition(shown, board)
 }

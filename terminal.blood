@@ -3,10 +3,11 @@ namespace brex.terminal
 
 /// Terminal text size in points. Tab labels use the same size.
 pub const FONT_SIZE: f32 = 13.0
+priv const FOCUS_FRAME_W: f32 = 1.0
 /// While the app window's edge is dragged, resize the terminal this often.
 priv const RESIZE_NS: u64 = 50_000_000
 /// The longest the main loop waits for input at once.
-priv const MAX_WAIT_MS: u64 = 1_000
+pub const MAX_WAIT_MS: u64 = 1_000
 
 priv const FIRST: u64 = 65_536
 priv const NEAR_TOP: u64 = 5 // screens
@@ -14,7 +15,7 @@ priv const MAX_DROP_NS: u64 = 100_000_000
 priv const MAX_COMPOSED: u64 = 1_024
 
 /// The area a terminal fills in app window points, relative to the window's origin.
-@derive(Copy) pub struct Rect {
+@derive(Copy, Eq) pub struct Rect {
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -122,9 +123,6 @@ pub fn Terminal.close(move t: Terminal) needs { std.sys.Net, std.sys.Random } {
 /// The terminal's block in the session.
 pub fn Terminal.block(t: Terminal) -> str { t.block.clone() }
 
-/// The terminal's session id.
-pub fn Terminal.session_id(t: Terminal) -> str { t.session.clone() }
-
 /// The program's title from its output, or the block's title when it opened.
 pub fn Terminal.program_title(t: Terminal) -> Option<str> { t.program_title.clone() }
 
@@ -132,18 +130,13 @@ pub fn Terminal.program_title(t: Terminal) -> Option<str> { t.program_title.clon
 pub fn Terminal.place(mut t: Terminal, rect: Rect) { t.rect = rect }
 
 /// Records that the terminal should fit the app window's current rectangle.
-pub fn Terminal.window_reported(mut t: Terminal) {
+priv fn Terminal.window_reported(mut t: Terminal) {
     t.fit.window = .Some(size_in(t.pane.metrics, t.rect))
 }
 
 /// The file descriptors the window watches for the terminal's stream and control replies.
 pub fn Terminal.descriptors(t: Terminal, rex: brex.rex.Control) -> [i32; 2] {
     t.stream.descriptors(rex)
-}
-
-/// Whether the terminal holds the pointer for a drag or selection in its text.
-pub fn Terminal.holds_text_pointer(t: Terminal) -> bool {
-    !(t.pane.drag is .None)
 }
 
 /// Whether the terminal needs a frame drawn.
@@ -194,16 +187,40 @@ pub fn Terminal.presented(mut t: Terminal) {
     t.pane.mark_presented()
 }
 
-/// Draws the terminal's pane and scrollbar into the caller's open view.
-pub fn Terminal.draw<Msg>(t: Terminal, mut v: ui.View<Msg>) {
+/// Draws the terminal under an area name unique to the block at `ix`, so several blocks can share
+/// one view. When `frame` is set, a one-point frame is drawn over the pane and under the scrollbar.
+pub fn Terminal.draw_named<Msg>(t: Terminal, ix: u64, frame: Option<ui.Color>, mut v: ui.View<Msg>) {
     let g = bar_metrics(t)
     let (fg, bg) = t.colors()
-    v.stack("brex_pane_area", ui.Box.fill()) { mut v =>
-        v.stack("brex_pane", ui.Box.fill()) { mut v =>
-            ui.terminal.view_pane(t.pane, mut v)
-        }
-        brex.scrollbar.draw(t.bar, g, fg, mut v)
+    v.stack_at("brex_pane_area", ix, ui.Box.fill()) { mut v =>
+        draw_terminal_parts(t, g, fg, frame, mut v)
     }
+}
+
+/// Draws the focus outline around a terminal at its width and height.
+pub fn draw_focus_frame<Msg>(width: f32, height: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(0.0, 0.0, width, height),
+        fill: ui.Color.clear(),
+        radius: 0.0,
+        pin_x: ui.Pin.Start,
+        pin_y: ui.Pin.Start,
+        border_w: FOCUS_FRAME_W,
+        border_color: color,
+    })
+}
+
+priv fn draw_terminal_parts<Msg>(t: Terminal, g: brex.scrollbar.Metrics, fg: ui.Color, frame: Option<ui.Color>, mut v: ui.View<Msg>) {
+    v.stack("brex_pane", ui.Box.fill()) { mut v =>
+        ui.terminal.view_pane(t.pane, mut v)
+    }
+    if frame is .Some(color) {
+        v.col("brex_focus_frame", ui.Box.fill(), { mut v =>
+            v.decorative()
+            draw_focus_frame(g.window_w, g.window_h, color, mut v)
+        })
+    }
+    brex.scrollbar.draw(t.bar, g, fg, mut v)
 }
 
 /// Reads what the program printed, stopping to draw now and then, for at most `limit_ns`.
@@ -291,19 +308,21 @@ priv fn Terminal.used(t: Terminal) -> bool { t.used }
 /// Whether keys are waiting to be written to the program.
 pub fn Terminal.has_unsent_keys(t: Terminal) -> bool { !t.keys.is_empty() }
 
-/// Keeps keys typed before a view change from being lost when its terminal is replaced.
-pub fn Terminal.adopt_unsent(mut t: Terminal, from: Terminal) {
-    if from.keys.is_empty() { return }
-    let text = from.keys.to_str() catch { std.Malformed { .. } => return }
+/// Adds keys waiting to be written after any already queued.
+pub fn Terminal.adopt_unsent_text(mut t: Terminal, text: str) {
+    if text.is_empty() { return }
     t.keys.push_str(text)
 }
 
-/// Forgets input state when a session changes.
-pub fn Terminal.reset_input(mut t: Terminal) {
+/// Takes the keys waiting to be written, leaving none behind.
+pub fn Terminal.take_unsent(mut t: Terminal) -> Option<str> {
+    let text = try {
+        .Some(t.keys.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
     t.keys.clear()
-    t.composed = std.buf.filled<u8>(MAX_COMPOSED, 0)
-    t.tracker = ui.terminal.InputTracker.new()
-    t.used = false
+    text
 }
 
 priv fn local_point(t: Terminal, x: f32, y: f32) -> (f32, f32) {
@@ -362,12 +381,6 @@ pub fn Terminal.tick(mut t: Terminal, mut win: ui.Window, now: u64) needs { ui.W
     act(mut t, win, now, mut actions)
 }
 
-/// Tells the pane its drawing area changed size, using a scene step of its own.
-pub fn Terminal.resize_drawing<Msg: std.Clone + std.Storable>(mut t: Terminal, mut scene: ui.Scene<Msg>, width: f32, height: f32) needs { ui.WindowHost } {
-    scene.input_with(mut t.pane, ui.Input.Resize { width, height }, pane_draw<Msg>, pane_ignore<Msg>)
-    t.pane.dirty = true
-}
-
 /// Cancels a scrollbar drag, such as when the window loses focus.
 pub fn Terminal.cancel_bar(mut t: Terminal) {
     let g = bar_metrics(t)
@@ -379,6 +392,11 @@ pub fn Terminal.pointer_to_bar(mut t: Terminal, kind: u32, x: f32, y: f32) -> bo
     let g = bar_metrics(t)
     let (local_x, local_y) = local_point(t, x, y)
     bar_pointer(mut t, g, kind, local_x, local_y)
+}
+
+/// Whether the scrollbar holds the pointer after taking a press, even after a cancel.
+pub fn Terminal.bar_captured(t: Terminal) -> bool {
+    t.bar.captured()
 }
 
 /// How long the main loop may wait for input before its next pass.
@@ -405,10 +423,6 @@ priv fn wait_ms(deadline: Option<u64>, now: u64) -> u64 {
     let at = deadline ?? return MAX_WAIT_MS
     if at <= now { 0 } else { std.num.min((at - now) / 1_000_000 + 1, MAX_WAIT_MS) }
 }
-
-priv fn pane_draw<Msg>(pane: ui.terminal.PaneState, mut v: ui.View<Msg>) { ui.terminal.view_pane(pane, mut v) }
-
-priv fn pane_ignore<Msg>(mut _pane: ui.terminal.PaneState, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { cmds }
 
 /// The text of an event that carries a composed letter, such as `á` typed as ´ then a.
 priv fn composed_text(mut t: Terminal, win: ui.Window, kind: u32) -> str needs { ui.WindowHost } {
@@ -783,6 +797,13 @@ priv fn test_fit_window(mut f: Fit, window: Option<brex.rex.Size>) {
 /// Test-only access to what a terminal received, so tests outside this module never touch fields.
 priv fn test_feed(mut t: Terminal, text: str) { t.pane.term.feed_str(text) }
 
+/// Test-only feed that refreshes the snapshot like real output does.
+priv fn test_feed_shown(mut t: Terminal, text: str) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let data = std.bytes.of_str(text)
+    t.pane.feed(data.view_of(), 0u64, mut actions)
+}
+
 priv fn test_open_older(mut t: Terminal) { t.scroll.aged = brex.older.opened(t.pane) }
 
 priv fn test_metrics(t: Terminal) -> ui.terminal.CellMetrics { t.pane.metrics }
@@ -792,6 +813,8 @@ priv fn test_scrollback_len(t: Terminal) -> u64 { t.pane.term.scrollback_len() }
 priv fn test_viewport_offset(t: Terminal) -> u64 { t.pane.term.viewport_offset() }
 
 priv fn test_clear_redraw(mut t: Terminal) { t.pane.dirty = false }
+
+priv fn test_hidden_rows(t: Terminal) -> bool { t.hidden_rows is .Some(_) }
 
 priv fn test_set_program_title(mut t: Terminal, title: str) { t.program_title = .Some(title.clone()) }
 
@@ -830,6 +853,8 @@ priv fn test_forwarding(t: Terminal) -> bool { t.pane.drag is .ForwardedMouse { 
 
 priv fn test_selecting(t: Terminal) -> bool { t.pane.drag is .LocalSelecting { .. } }
 
+priv fn test_holds_text_pointer(t: Terminal) -> bool { !(t.pane.drag is .None) }
+
 priv fn test_has_selection(t: Terminal) -> bool { !(t.pane.selection is .None) }
 
 priv fn test_selection_points(t: Terminal) -> Option<((u64, u64), (u64, u64))> {
@@ -853,6 +878,8 @@ priv fn test_press_bar(mut t: Terminal, g: brex.scrollbar.Metrics, x: f32, y: f3
 
 priv fn test_type(mut t: Terminal, text: str) { t.keys.push_str(text) }
 
+priv fn test_placed(t: Terminal) -> Rect { t.rect }
+
 priv fn test_unsent_text(t: Terminal) -> str {
     try {
         t.keys.to_str()?
@@ -860,6 +887,8 @@ priv fn test_unsent_text(t: Terminal) -> str {
         std.Malformed { .. } => "<invalid utf-8>",
     }
 }
+
+priv fn test_row_text(t: Terminal, row: u64) -> str { t.pane.term.row_text(row) }
 
 namespace brex.rex
 
@@ -883,6 +912,8 @@ priv fn test_bar_metrics(t: brex.terminal.Terminal) -> brex.scrollbar.Metrics { 
 
 priv fn test_feed(mut t: brex.terminal.Terminal, text: str) { brex.terminal.test_feed(mut t, text) }
 
+priv fn test_feed_shown(mut t: brex.terminal.Terminal, text: str) { brex.terminal.test_feed_shown(mut t, text) }
+
 priv fn test_open_older(mut t: brex.terminal.Terminal) { brex.terminal.test_open_older(mut t) }
 
 priv fn test_metrics(t: brex.terminal.Terminal) -> ui.terminal.CellMetrics { brex.terminal.test_metrics(t) }
@@ -890,6 +921,8 @@ priv fn test_metrics(t: brex.terminal.Terminal) -> ui.terminal.CellMetrics { bre
 priv fn test_viewport_offset(t: brex.terminal.Terminal) -> u64 { brex.terminal.test_viewport_offset(t) }
 
 priv fn test_clear_redraw(mut t: brex.terminal.Terminal) { brex.terminal.test_clear_redraw(mut t) }
+
+priv fn test_hidden_rows(t: brex.terminal.Terminal) -> bool { brex.terminal.test_hidden_rows(t) }
 
 priv fn test_set_program_title(mut t: brex.terminal.Terminal, title: str) { brex.terminal.test_set_program_title(mut t, title) }
 
@@ -901,6 +934,8 @@ priv fn test_bar_active(t: brex.terminal.Terminal) -> bool { brex.terminal.test_
 
 priv fn test_selecting(t: brex.terminal.Terminal) -> bool { brex.terminal.test_selecting(t) }
 
+priv fn test_holds_text_pointer(t: brex.terminal.Terminal) -> bool { brex.terminal.test_holds_text_pointer(t) }
+
 priv fn test_has_selection(t: brex.terminal.Terminal) -> bool { brex.terminal.test_has_selection(t) }
 
 priv fn test_selection_points(t: brex.terminal.Terminal) -> Option<((u64, u64), (u64, u64))> {
@@ -911,7 +946,11 @@ priv fn test_drag_points(t: brex.terminal.Terminal) -> Option<(u64, u64)> { brex
 
 priv fn test_type(mut t: brex.terminal.Terminal, text: str) { brex.terminal.test_type(mut t, text) }
 
+priv fn test_placed(t: brex.terminal.Terminal) -> brex.terminal.Rect { brex.terminal.test_placed(t) }
+
 priv fn test_unsent_text(t: brex.terminal.Terminal) -> str { brex.terminal.test_unsent_text(t) }
+
+priv fn test_row_text(t: brex.terminal.Terminal, row: u64) -> str { brex.terminal.test_row_text(t, row) }
 
 priv fn test_used(t: brex.terminal.Terminal) -> bool { t.used() }
 
@@ -1062,7 +1101,7 @@ test "bar pointer events are swallowed, a pane drag passes through, and no selec
 
         brex.terminal.test_set_forwarded_drag(mut t)
         assert brex.terminal.bar_pointer(mut t, g, ui.engine.EV_DOWN, x, y)
-        assert brex.terminal.test_bar_dragging(t) && !t.holds_text_pointer() && !brex.terminal.test_has_selection(t)
+        assert brex.terminal.test_bar_dragging(t) && !brex.terminal.test_holds_text_pointer(t) && !brex.terminal.test_has_selection(t)
         assert brex.terminal.bar_pointer(mut t, g, ui.engine.EV_UP, x, y)
         assert !brex.terminal.test_bar_dragging(t) && !brex.terminal.test_bar_captured(t)
 
@@ -1123,6 +1162,17 @@ test "waits until the deadline, but never too long" {
     assert brex.terminal.wait_ms(.Some(5), 5) == 0
     assert brex.terminal.wait_ms(.Some(2_500_005), 5) == 3
     assert brex.terminal.wait_ms(.Some(60_000_000_000), 5) == brex.terminal.MAX_WAIT_MS
+}
+
+test "loop_wait does not wait while keys are unsent" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let t = test_terminal("b", (4, 12))?
+        defer t.close()
+        let state = brex.terminal.LoopWait { drained: true, changed: false }
+        assert t.loop_wait(state, 0) > 0u64
+        brex.terminal.test_type(mut t, "x")
+        assert t.loop_wait(state, 0) == 0u64
+    }
 }
 
 test "a drag that can still load does not wait, and one that cannot waits normally" {
