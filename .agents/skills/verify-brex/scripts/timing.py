@@ -2,15 +2,43 @@
 import json
 import os
 import select
+import signal
 import statistics
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 
 ROUNDS = 10
 WARMUP = 1
 WAIT_NEW_S = 8.0
 WAIT_CLOSE_S = 5.0
+POLL_S = 0.1
+
+
+class Stopped(BaseException):
+    """SIGTERM stop, so cleanup runs and main can print one line."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+class TimingError(Exception):
+    pass
+
+
+def on_term(signum, frame):
+    raise Stopped(signum)
+
+
+@contextmanager
+def sigterm_ignored():
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 class WindowEvents:
@@ -25,23 +53,27 @@ class WindowEvents:
         )
         self.buf = b""
 
-    def wait(self, change, pid, timeout):
+    def wait(self, change, matches, timeout, watch=None):
         deadline = time.monotonic() + timeout
         while True:
-            line = self._read_line(deadline)
+            line = self._read_line(deadline, watch)
             event = json.loads(line)
             container = event.get("container") or {}
-            if event.get("change") == change and container.get("pid") == pid:
-                return
+            if event.get("change") == change and matches(container.get("pid")):
+                return container.get("pid")
 
-    def _read_line(self, deadline):
+    def _read_line(self, deadline, watch):
         while b"\n" not in self.buf:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("timed out waiting for a sway window event")
-            ready, _, _ = select.select([self.proc.stdout], [], [], remaining)
+            ready, _, _ = select.select(
+                [self.proc.stdout], [], [], min(remaining, POLL_S)
+            )
+            if watch:
+                watch()
             if not ready:
-                raise TimeoutError("timed out waiting for a sway window event")
+                continue
             chunk = os.read(self.proc.stdout.fileno(), 65536)
             if not chunk:
                 raise RuntimeError("swaymsg event stream ended")
@@ -51,38 +83,93 @@ class WindowEvents:
         return line
 
     def close(self):
-        self.proc.terminate()
-        try:
-            self.proc.wait(timeout=WAIT_CLOSE_S)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
+        with sigterm_ignored():
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=WAIT_CLOSE_S)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+
+def in_group(pid, group):
+    if not isinstance(pid, int):
+        return False
+    try:
+        return os.getpgid(pid) == group
+    except ProcessLookupError:
+        return False
+
+
+def group_alive(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def stop(proc):
-    if proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=WAIT_CLOSE_S)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+    group = proc.pid
+    with sigterm_ignored():
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        deadline = time.monotonic() + WAIT_CLOSE_S
+        while time.monotonic() < deadline:
+            proc.poll()
+            if not group_alive(group):
+                return
+            time.sleep(0.02)
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         proc.wait()
 
 
-def measure(binary, env, events):
+def measure(label, binary, env, events):
     started = time.perf_counter()
     proc = subprocess.Popen(
-        [binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        [binary],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     try:
-        events.wait("new", proc.pid, WAIT_NEW_S)
+        try:
+            window_pid = events.wait(
+                "new",
+                lambda pid: in_group(pid, proc.pid),
+                WAIT_NEW_S,
+                watch=lambda: check_exited(label, binary, proc),
+            )
+        except TimeoutError:
+            raise TimingError(
+                f"{label} {binary}: no window appeared within {WAIT_NEW_S:g} s"
+            ) from None
         elapsed = (time.perf_counter() - started) * 1000.0
     finally:
         stop(proc)
 
-    events.wait("close", proc.pid, WAIT_CLOSE_S)
+    try:
+        events.wait("close", lambda pid: pid == window_pid, WAIT_CLOSE_S)
+    except TimeoutError:
+        raise TimingError(
+            f"{label} {binary}: window {window_pid} did not close "
+            f"within {WAIT_CLOSE_S:g} s"
+        ) from None
     return elapsed
+
+
+def check_exited(label, binary, proc):
+    status = proc.poll()
+    if status is not None and not group_alive(proc.pid):
+        raise TimingError(
+            f"{label} {binary}: no window appeared; process exited with status {status}"
+        )
 
 
 def main():
@@ -90,19 +177,31 @@ def main():
         print("usage: timing.py THIS_BREX OTHER_BREX", file=sys.stderr)
         return 2
 
+    signal.signal(signal.SIGTERM, on_term)
     builds = [("this", sys.argv[1]), ("other", sys.argv[2])]
     env = dict(os.environ)
     env.pop("DISPLAY", None)
-    events = WindowEvents(env)
+    events = None
     results = {label: [] for label, _ in builds}
     try:
+        events = WindowEvents(env)
         for round_index in range(WARMUP + ROUNDS):
             for label, binary in builds:
-                elapsed = measure(binary, env, events)
+                elapsed = measure(label, binary, env, events)
                 if round_index >= WARMUP:
                     results[label].append(elapsed)
+    except Stopped as stopped:
+        print(
+            f"timing: stopped by {signal.Signals(stopped.signum).name}",
+            file=sys.stderr,
+        )
+        return 128 + stopped.signum
+    except (TimingError, TimeoutError, RuntimeError) as error:
+        print(f"timing: {error}", file=sys.stderr)
+        return 1
     finally:
-        events.close()
+        if events is not None:
+            events.close()
 
     for label, binary in builds:
         values = results[label]
