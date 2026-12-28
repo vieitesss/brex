@@ -1,0 +1,52 @@
+#!/bin/sh
+# Lists assert lines a branch dropped since its merge base with BASE.
+# A weakened continuation line of a multi-line assertion is not listed.
+set -eu
+cd "$(dirname "$0")/.."
+base=${1:-main}
+
+merge_base=$(git merge-base "$base" HEAD 2>/dev/null) || {
+    echo "dropped-asserts: unknown base '$base'" >&2
+    exit 1
+}
+
+# Held in a variable so a failing git diff stops the script under set -e.
+diff=$(git -c core.quotePath=false diff --no-color --no-ext-diff --no-prefix \
+    --unified=0 --no-renames --inter-hunk-context=0 "$merge_base" -- '*.blood')
+untracked=$(git -c core.quotePath=false ls-files --others --exclude-standard -- '*.blood')
+
+{
+    printf '%s\n' "$diff"
+    printf '%s\n' "$untracked" | while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        awk '{ print "+" $0 }' < "$path"
+    done
+} | awk '
+function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+function is_assert(s) { return s !~ /^\/\// && s ~ /(^|[^[:alnum:]_])assert([^[:alnum:]_]|$)/ }
+
+/^diff --git / { old = ""; hunk = 0; next }
+!hunk && /^--- / {
+    old = substr($0, 5)
+    # git adds a tab to header paths that contain a space.
+    sub(/\t$/, "", old)
+    next
+}
+!hunk && /^\+\+\+ / { next }
+
+/^@@ / { split($2, a, ","); line = substr(a[1], 2) + 0; hunk = 1; next }
+hunk && /^-/ {
+    text = trim(substr($0, 2))
+    if (is_assert(text)) { n++; r[n] = text; out[n] = old ":" line ": " text }
+    line++; next
+}
+/^\+/ { added[trim(substr($0, 2))]++; next }
+hunk && /^ / { line++ }
+
+END {
+    for (i = 1; i <= n; i++) {
+        if (added[r[i]] > 0) added[r[i]]--
+        else print out[i]
+    }
+}
+'
