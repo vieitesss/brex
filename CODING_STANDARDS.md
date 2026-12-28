@@ -14,3 +14,7 @@ Rules a reviewer can check in a diff. `AGENTS.md` covers layout and naming.
 ## Visibility
 
 - **Public means used in production.** Mark an item `pub` only when production code outside its file uses it. Put a test in the file whose private code it tests. Inline a function whose body only forwards to another.
+
+## Tests
+
+- **Re-guard dropped assertions.** For each assertion `tools/dropped-asserts` lists, the report or pull request names the test that guards it now and shows that test failing when the guarded code is broken.
