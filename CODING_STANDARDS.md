@@ -17,4 +17,4 @@ Rules a reviewer can check in a diff. `AGENTS.md` covers layout and naming.
 
 ## Tests
 
-- **Re-guard dropped assertions.** For each assertion `tools/dropped-asserts` lists, the report names the test that guards it now and shows that test failing when the guarded code is broken.
+- **Re-guard dropped assertions.** For each assertion `tools/dropped-asserts` lists, the report or pull request names the test that guards it now and shows that test failing when the guarded code is broken.
