@@ -81,17 +81,24 @@ with os.fdopen(os.open(sys.argv[1], os.O_RDWR), "rb", buffering=0) as fifo:
         if not words:
             continue
 
-        if words[0] == "move":
-            width, height = output_size()
-            request(POINTER, 1, now(), uint(int(words[1])), uint(int(words[2])), uint(width), uint(height))
-        elif words[0] in BUTTONS:
-            code, state = BUTTONS[words[0]]
-            request(POINTER, 2, now(), uint(code), uint(state))
-        elif words[0] in AXES:
-            notches = int(words[1])
-            request(POINTER, 5, uint(0))
-            request(POINTER, 7, now(), uint(AXES[words[0]]), struct.pack("<ii", NOTCH * 256 * notches, notches))
-        else:
-            print("unknown command:", raw, file=sys.stderr, flush=True)
+        try:
+            if words[0] == "move":
+                x, y = int(words[1]), int(words[2])
+                width, height = output_size()
+                request(POINTER, 1, now(), uint(x), uint(y), uint(width), uint(height))
+            elif words[0] in BUTTONS:
+                code, state = BUTTONS[words[0]]
+                request(POINTER, 2, now(), uint(code), uint(state))
+            elif words[0] in AXES:
+                notches = int(words[1])
+                scroll = struct.pack("<ii", NOTCH * 256 * notches, notches)
+                request(POINTER, 5, uint(0))
+                request(POINTER, 7, now(), uint(AXES[words[0]]), scroll)
+            else:
+                print("unknown command:", raw, file=sys.stderr, flush=True)
+                continue
+        except (IndexError, ValueError, struct.error) as error:
+            line = raw.decode().strip()
+            print(f"bad command: {line}: {error}", file=sys.stderr, flush=True)
             continue
         request(POINTER, 4)
