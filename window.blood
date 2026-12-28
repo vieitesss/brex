@@ -1104,6 +1104,7 @@ priv enum Taken {
     SelectTab(str),
     NewTab,
     Pick,
+    FocusBlock { block: str, event: ui.engine.HostEvent, pointer: (f32, f32) },
 }
 
 priv fn draw_nothing(_state: Nothing, mut _v: ui.View<Nothing>) {}
@@ -1157,6 +1158,12 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
                 .Pass => {}
                 .Handled => continue,
                 .Click(taken) => return taken,
+            }
+            if event.raw.kind == ui.engine.EV_DOWN {
+                match brex.splits.Splits.unfocused_block_at(live.splits, x, y) {
+                    .Some(block) => return Taken.FocusBlock { block, event: event.raw, pointer: i.pointer },
+                    .None => {}
+                }
             }
         }
         match shortcuts.feed(brex.keys.event_to_bindings(event.raw)) {
@@ -1245,6 +1252,43 @@ priv fn apply_effect(
             .Switch(SwitchTarget { session_id, label, view, pending: [] })
         }
     }
+}
+
+/// Focuses the block a click landed on, rereads and follows the view, then feeds the press.
+/// A vanished block still rereads the view, but its press is dropped.
+priv fn focus_clicked_block(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut input: Input,
+    block: str, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let keep_press = true
+    try {
+        brex.rex.Control.focus_block(mut rex, live.state.session, block)?
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            match classify_refusal(code, message) {
+                .SessionLost => return .Gone,
+                .Reread => { keep_press = false }
+                .Other(err) => fail err,
+            }
+        }
+        e => fail e,
+    }
+
+    match read_view(mut rex, live.state.session)? {
+        .None => return .Gone,
+        .Some(seen) => {
+            live.state.view = seen
+            match follow_view(mut live, mut win, mut rex, mut input, open)? {
+                .Continue => {}
+                outcome => return outcome,
+            }
+        }
+    }
+    if keep_press {
+        brex.splits.Splits.feed_event(mut live.splits, mut win, event, pointer, now)
+    }
+    .Continue
 }
 
 /// Serves other clients' perform requests one at a time, applying what each action changes.
@@ -1377,6 +1421,17 @@ fn drive_events(
                     outcome => return outcome,
                 }
                 brex.actions.Effect.Pick
+            }
+            .FocusBlock { block, event, pointer } => {
+                match send_keys_first(mut live, mut win, mut rex, mut input, now, open)? {
+                    .Continue => {}
+                    outcome => return outcome,
+                }
+                match focus_clicked_block(mut live, mut win, mut rex, mut input, block, event, pointer, now, open)? {
+                    .Continue => {}
+                    outcome => return outcome,
+                }
+                brex.actions.Effect.None
             }
         }
         match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open)? {
@@ -2395,8 +2450,9 @@ test "a click focuses another block between keys before and keys after it" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let first = test_terminal("b1", (24, 80))?
-        let second = test_terminal("b2", (24, 80))?
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
         let live = live_of_two(mut win, move state, move first, move second, brex.window.Watches { wakes: [] }, (300.0, 160.0))
         defer win.close()
         defer live.splits.close()
@@ -2441,8 +2497,9 @@ test "a click on another block sends its press once" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let first = test_terminal("b1", (24, 80))?
-        let second = test_terminal("b2", (24, 80))?
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
         let live = live_of_two(mut win, move state, move first, move second, brex.window.Watches { wakes: [] }, (300.0, 160.0))
         defer win.close()
         defer live.splits.close()
@@ -2482,8 +2539,9 @@ test "a drag that starts with the focusing click selects text in the clicked blo
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let first = test_terminal("b1", (24, 80))?
-        let second = test_terminal("b2", (24, 80))?
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
         let live = live_of_two(mut win, move state, move first, move second, brex.window.Watches { wakes: [] }, (300.0, 160.0))
         defer win.close()
         defer live.splits.close()
@@ -2502,10 +2560,10 @@ test "a drag that starts with the focusing click selects text in the clicked blo
         assert c.next_id == 3u64
         expect_sent(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b2\"}")
         expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
-        assert test_splits_with_terminal(mut live.splits, "b1", |t: brex.terminal.Terminal| test_has_selection(t)) == .Some(false)
-        assert test_splits_with_terminal(mut live.splits, "b2", |t: brex.terminal.Terminal| test_selecting(t)) == .Some(false)
-        assert test_splits_with_terminal(mut live.splits, "b2", |t: brex.terminal.Terminal| test_has_selection(t)) == .Some(true)
-        match test_splits_with_terminal(mut live.splits, "b2", |t: brex.terminal.Terminal| test_selection_points(t)) {
+        assert test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_has_selection(t)) == .Some(false)
+        assert test_splits_with_terminal(mut live.splits, "b2", |mut t: brex.terminal.Terminal| test_selecting(t)) == .Some(false)
+        assert test_splits_with_terminal(mut live.splits, "b2", |mut t: brex.terminal.Terminal| test_has_selection(t)) == .Some(true)
+        match test_splits_with_terminal(mut live.splits, "b2", |mut t: brex.terminal.Terminal| test_selection_points(t)) {
             .Some(.Some(((anchor_row, anchor_col), (focus_row, focus_col)))) => {
                 assert anchor_row == 0u64 && focus_row == 0u64
                 assert anchor_col != focus_col
@@ -2562,7 +2620,7 @@ test "a right-button click on a block that is not a terminal focuses it and keep
         expect_sent(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"n\"}")
         expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
         assert test_splits_unsent(live.splits, "b1") == ""
-        assert test_splits_with_terminal(mut live.splits, "b1", |t: brex.terminal.Terminal| test_used(t)) == .Some(false)
+        assert test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_used(t)) == .Some(false)
     }
 }
 
@@ -2588,8 +2646,9 @@ test "a press in the focused block asks Rex nothing" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let first = test_terminal("b1", (24, 80))?
-        let second = test_terminal("b2", (24, 80))?
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
         let live = live_of_two(mut win, move state, move first, move second, brex.window.Watches { wakes: [] }, (300.0, 160.0))
         defer win.close()
         defer live.splits.close()
@@ -2627,8 +2686,9 @@ test "a click on a vanished block rereads the view and drops the press" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let first = test_terminal("b1", (24, 80))?
-        let second = test_terminal("b2", (24, 80))?
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
         let live = live_of_two(mut win, move state, move first, move second, brex.window.Watches { wakes: [] }, (300.0, 160.0))
         defer win.close()
         defer live.splits.close()
@@ -2641,8 +2701,8 @@ test "a click on a vanished block rereads the view and drops the press" {
         assert c.next_id == 3u64
         expect_sent(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b2\"}")
         expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
-        assert test_splits_with_terminal(mut live.splits, "b2", |t: brex.terminal.Terminal| test_used(t)) is .None
-        assert test_splits_with_terminal(mut live.splits, "b1", |t: brex.terminal.Terminal| test_used(t)) == .Some(false)
+        assert test_splits_with_terminal(mut live.splits, "b2", |mut t: brex.terminal.Terminal| test_used(t)) is .None
+        assert test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_used(t)) == .Some(false)
         assert test_splits_unsent(live.splits, "b1") == ""
     }
 }
@@ -2669,8 +2729,9 @@ test "moves and the wheel never change the focused block" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         let bindings: Vec<brex.keys.Binding> = []
         let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
-        let first = test_terminal("b1", (24, 80))?
-        let second = test_terminal("b2", (24, 80))?
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
         let live = live_of_two(mut win, move state, move first, move second, brex.window.Watches { wakes: [] }, (300.0, 160.0))
         defer win.close()
         defer live.splits.close()
