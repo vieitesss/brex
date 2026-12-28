@@ -49,22 +49,6 @@ fn Watches.rearm(w: Watches) needs { ui.WindowHost } {
     for wake in w.wakes { let _ = wake.rearm() }
 }
 
-@derive(Eq, std.Show)
-priv enum Follow {
-    Close,
-    Keep,
-    Swap(str),
-}
-
-/// What to do with the current terminal for a new session view.
-priv fn follow(view: brex.rex.SessionView, current: str) -> Follow {
-    if brex.layout.total_blocks(view) == 0u64 { return .Close }
-    let focused = brex.layout.focus(view) ?? return .Keep
-    if !focused.is_terminal() { return .Keep }
-
-    if focused.block_id == current { .Keep } else { .Swap(focused.block_id.clone()) }
-}
-
 /// Reads the session view, treating a destroyed session as gone instead of an error.
 priv fn read_view(mut rex: brex.rex.Control, session: str) -> Option<brex.rex.SessionView>
     needs { std.sys.Net, std.sys.Random }
@@ -276,10 +260,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
 
     let again = true
     while again {
-        match follow(live.state.view, "") {
-            .Close => return .Gone,
-            .Keep | .Swap(_) => {}
-        }
+        if brex.layout.total_blocks(live.state.view) == 0u64 { return .Gone }
 
         let shown = brex.layout.shown(live.state.view, pane_rect(input.size()))
         let only_one = shown.blocks.len() == 1u64
@@ -1894,46 +1875,6 @@ test "closing the last tab opens nothing and ends the session" {
     }
 }
 
-test "focus changes close, swap, or keep the current terminal" {
-    let empty = SessionView { active_window_id: .None, windows: .None }
-    assert brex.window.follow(empty, "b1") == .Close
-
-    let same = view_of(1, "b1", brex.layout.TERMINAL, ["b1", "b2"])
-    assert brex.window.follow(same, "b1") == .Keep
-    assert brex.window.follow(same, "b2") == .Swap("b1")
-
-    let other = view_of(1, "b1", "com.superlogical.other", ["b1", "b2"])
-    assert brex.window.follow(other, "b2") == .Keep
-
-    let no_focus = view_of(1, "", brex.layout.TERMINAL, ["b1"])
-    assert brex.window.follow(no_focus, "b1") == .Keep
-}
-
-test "after a program exits, the reread view swaps, keeps, closes, or is gone" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = test_replies([
-            ok(1, std.json.encode(view_of(6, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
-            ok(2, std.json.encode(view_of(6, "b1", brex.layout.TERMINAL, ["b1", "b2"]))),
-            ok(3, std.json.encode(view_of(6, "", brex.layout.TERMINAL, []))),
-            failed(4, "session_not_found", "gone"),
-        ])?
-        defer std.sys.Net.close_quiet(move server)
-        defer c.close()
-
-        let seen = brex.window.read_view(mut c, "s")?
-        assert seen is .Some(v) && v.revision == 6u64
-        assert brex.window.follow(seen ?? fail_test_view(), "b1") == .Swap("b2")
-
-        let kept = brex.window.read_view(mut c, "s")?
-        assert kept is .Some(v) && brex.window.follow(v, "b1") == .Keep
-
-        let closed = brex.window.read_view(mut c, "s")?
-        assert closed is .Some(v) && brex.window.follow(v, "b1") == .Close
-
-        assert brex.window.read_view(mut c, "s")? is .None
-    }
-}
-
 test "a destroyed session reads as gone, while other read errors still fail" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let (c, server) = test_replies([
@@ -2009,13 +1950,12 @@ test "a refused open rereads for not_found and conflict, but ends on other error
 
         let missing = brex.window.read_view(mut c, "s")?
         assert missing is .Some(v) && v.revision == 6u64
-        assert brex.layout.focus(missing ?? fail_test_view()) is .Some(f) && f.is_terminal() && f.block_id == "b1"
+        assert brex.layout.focus(missing ?? fail_test_view()) is .Some(f) && f.creator_name == brex.layout.TERMINAL && f.block_id == "b1"
 
         let conflict = brex.window.read_view(mut c, "s")?
         assert conflict is .Some(v) && v.revision == 7u64
         let focused = brex.layout.focus(conflict ?? fail_test_view())
-        assert !(focused is .Some(f) && f.is_terminal() && f.block_id == "b1")
-        assert brex.window.follow(conflict ?? fail_test_view(), "b1") == .Swap("b2")
+        assert !(focused is .Some(f) && f.creator_name == brex.layout.TERMINAL && f.block_id == "b1")
         assert c.next_id == 3u64
 
         assert brex.window.read_view(mut c, "s")? is .None
