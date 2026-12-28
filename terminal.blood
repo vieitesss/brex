@@ -3,6 +3,8 @@ namespace brex.terminal
 
 /// Terminal text size in points. Tab labels use the same size.
 pub const FONT_SIZE: f32 = 13.0
+pub const FONT_MIN: f32 = 6.0
+pub const FONT_MAX: f32 = 72.0
 priv const FOCUS_FRAME_W: f32 = 1.0
 /// While the app window's edge is dragged, resize the terminal this often.
 priv const RESIZE_NS: u64 = 50_000_000
@@ -88,7 +90,8 @@ priv fn install_face(mut win: ui.Window, face: u8, file: Option<str>) -> u8 need
 
 /// Opens a terminal's stream and loads its screen, scrollback, and first size.
 /// Returns none if the program exits before the window can show it.
-pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, session: str, block: str, faces: StyleFaces) -> Option<Terminal>
+pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, session: str, block: str,
+    faces: StyleFaces, size_pt: f32) -> Option<Terminal>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
     let startup_title = startup_title(mut rex, session, block)?
@@ -107,7 +110,7 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
         }
 
         let pane = brex.older.new_pane(size.rows, size.cols)
-        pane.set_metrics(cell_metrics(win), FONT_SIZE)
+        pane.set_metrics(cell_metrics(win, size_pt), size_pt)
         apply_style_faces(mut pane, faces)
 
         rex.own(session, block, true)?
@@ -158,6 +161,12 @@ pub fn Terminal.block(t: Terminal) -> str { t.block.clone() }
 
 /// The program's title from its output, or the block's title when it opened.
 pub fn Terminal.program_title(t: Terminal) -> Option<str> { t.program_title.clone() }
+
+/// Changes the terminal's text size in points, keeping its styles and refitting its window.
+pub fn Terminal.set_font_size(mut t: Terminal, mut win: ui.Window, size_pt: f32) needs { ui.WindowHost } {
+    t.pane.set_metrics(cell_metrics(win, size_pt), size_pt)
+    t.window_reported()
+}
 
 /// Places the terminal's rectangle in app window points.
 pub fn Terminal.place(mut t: Terminal, rect: Rect) { t.rect = rect }
@@ -795,14 +804,28 @@ priv fn apply_style_faces(mut pane: ui.terminal.PaneState, faces: StyleFaces) {
     pane.bold_italic_face = faces.bold_italic
 }
 
-/// How big one character is in the system's monospace font.
-priv fn cell_metrics(win: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
-    let base = ui.terminal.CellMetrics.default_mono()
+/// How big one character is in the system's monospace font at `size_pt`.
+priv fn cell_metrics(win: ui.Window, size_pt: f32) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = default_metrics(size_pt)
     let scale_factor = if win.window_display() is .Some(display) { display.scale * win.ui_scale() } else { 1.0 }
-    let cell_w = win.measure_text("MMMMMMMMMM", FONT_SIZE, ui.FACE_MONO, "") / 10.0
-    let font = win.font_metrics(FONT_SIZE, ui.FACE_MONO) ?? return base
+    let cell_w = win.measure_text("MMMMMMMMMM", size_pt, ui.FACE_MONO, "") / 10.0
+    let font = win.font_metrics(size_pt, ui.FACE_MONO) ?? return base
     if !font.valid() || cell_w < 2.0 { return base }
     ui.terminal.CellMetrics { cell_w, cell_h: font.line_h() * 1.12, ascent: font.ascent, descent: font.descent, scale_factor, ..base }
+}
+
+/// The fallback metrics before a native window measures text, scaled from the default size.
+priv fn default_metrics(size_pt: f32) -> ui.terminal.CellMetrics {
+    let base = ui.terminal.CellMetrics.default_mono()
+    if !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return base }
+    let ratio = size_pt / FONT_SIZE
+    ui.terminal.CellMetrics {
+        cell_w: base.cell_w * ratio,
+        cell_h: base.cell_h * ratio,
+        ascent: base.ascent * ratio,
+        descent: base.descent * ratio,
+        ..base
+    }
 }
 
 /// Builds a terminal around pieces tests already made, without exposing the terminal's fields.
@@ -846,6 +869,8 @@ priv fn test_feed_shown(mut t: Terminal, text: str) {
 priv fn test_open_older(mut t: Terminal) { t.scroll.aged = brex.older.opened(t.pane) }
 
 priv fn test_metrics(t: Terminal) -> ui.terminal.CellMetrics { t.pane.metrics }
+
+priv fn test_terminal_font_size(t: Terminal) -> f32 { t.pane.font_size_pt }
 
 priv fn test_scrollback_len(t: Terminal) -> u64 { t.pane.term.scrollback_len() }
 
@@ -929,6 +954,30 @@ priv fn test_unsent_text(t: Terminal) -> str {
 
 priv fn test_row_text(t: Terminal, row: u64) -> str { t.pane.term.row_text(row) }
 
+test "a font size change scales the cell metrics and keeps the style faces" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "font-size", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let t = brex.rex.test_terminal("b", (4, 12))?
+        defer t.close()
+        t.pane.bold_face = ui.FACE_USER
+        t.pane.italic_face = ui.FACE_USER + 1u8
+        t.pane.bold_italic_face = ui.FACE_USER + 2u8
+        let before = brex.rex.test_metrics(t)
+
+        brex.terminal.Terminal.set_font_size(mut t, mut win, 26.0)
+        assert test_terminal_font_size(t) == 26.0
+        assert t.pane.bold_face == ui.FACE_USER
+        assert t.pane.italic_face == ui.FACE_USER + 1u8
+        assert t.pane.bold_italic_face == ui.FACE_USER + 2u8
+        let after = brex.rex.test_metrics(t)
+        assert after.cell_w > before.cell_w
+        assert after.cell_h > before.cell_h
+        assert t.fit.window == .Some(size_in(after, t.rect))
+    }
+}
+
 test "style faces set each style and fall back to the plain face" {
     let pane = brex.older.new_pane(4, 12)
     apply_style_faces(mut pane, StyleFaces { bold: ui.FACE_USER, italic: ui.FACE_MONO, bold_italic: ui.FACE_USER + 21u8 })
@@ -974,6 +1023,8 @@ priv fn test_feed_shown(mut t: brex.terminal.Terminal, text: str) { brex.termina
 priv fn test_open_older(mut t: brex.terminal.Terminal) { brex.terminal.test_open_older(mut t) }
 
 priv fn test_metrics(t: brex.terminal.Terminal) -> ui.terminal.CellMetrics { brex.terminal.test_metrics(t) }
+
+priv fn test_font_size(t: brex.terminal.Terminal) -> f32 { brex.terminal.test_terminal_font_size(t) }
 
 priv fn test_viewport_offset(t: brex.terminal.Terminal) -> u64 { brex.terminal.test_viewport_offset(t) }
 

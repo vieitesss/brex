@@ -5,6 +5,7 @@ priv const FRAME_NS: u64 = 8_000_000
 priv const MAX_WAIT_MS: u64 = 1_000
 priv const OPEN_W: f32 = 800.0
 priv const OPEN_H: f32 = 600.0
+priv const FONT_STEP_PT: f32 = 1.0
 
 /// The area a terminal fills: the window below the tab bar, in window points.
 priv fn pane_rect(window: (f32, f32)) -> brex.terminal.Rect {
@@ -105,6 +106,7 @@ priv struct Live {
     overlay: Option<brex.session_picker.OpenPicker> = .None,
     refused: Vec<str> = [],
     followed: Option<u64> = .None,
+    font_size: f32 = brex.terminal.FONT_SIZE,
 }
 
 /// What one step of the session loop leads to.
@@ -170,10 +172,10 @@ priv fn classify_refusal(code: str, message: str) -> Refusal {
 
 /// Opens a block, rereading the view if it vanished while opening.
 priv fn attempt_open(path: str, session: str, mut win: ui.Window, mut rex: brex.rex.Control, block: str,
-    faces: brex.terminal.StyleFaces) -> Attempt
+    faces: brex.terminal.StyleFaces, size_pt: f32) -> Attempt
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
     let opened: Option<brex.terminal.Terminal> = try {
-        brex.terminal.Terminal.open(path, mut win, mut rex, session, block, faces)?
+        brex.terminal.Terminal.open(path, mut win, mut rex, session, block, faces, size_pt)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             match classify_refusal(code, message) {
@@ -243,7 +245,7 @@ priv fn relayout(mut live: Live, mut win: ui.Window, size: (f32, f32), now: u64)
 /// rest, and watches the new descriptors. A refused block stays empty until the view changes;
 /// rereading a changed view tries again.
 priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut input: Input,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     let revision = live.state.view.revision
@@ -263,7 +265,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
         again = false
         for block in missing {
             if live.refused.contains(block) { continue }
-            match move open(live.state.path, live.state.session, block.clone(), mut rex, mut win) {
+            match move open(live.state.path, live.state.session, block.clone(), mut rex, mut win, live.font_size) {
                 .Opened(t) => live.splits.add(mut win, move t, now),
                 .Retry(seen) => {
                     live.state.view = seen
@@ -296,7 +298,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
 
 /// Pulls control events, rereads the view once when they are newer, and follows it.
 priv fn follow_control(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll, mut input: Input,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { brex.rex.Error } {
     rex.pull(mut poll)?
@@ -342,7 +344,7 @@ priv fn load_splits(mut splits: brex.splits.Splits, session: str, mut rex: brex.
 /// Applies a reread view, following it, and cancels any scrollbar drag the refused load interrupted.
 priv fn refresh_splits(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut input: Input,
     move seen: brex.rex.SessionView, move blocks: Vec<str>,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     live.state.view = seen
@@ -385,7 +387,7 @@ priv enum FirstStart {
 
 /// Opens the first tab, then opens its one terminal when that is the only block to size from.
 priv fn first_start(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> FirstStart
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> FirstStart
     needs { ui.WindowHost, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     state.view = open_first_tab(mut rex, state.session, state.view)?
@@ -394,7 +396,7 @@ priv fn first_start(mut state: SessionState, mut win: ui.Window, mut rex: brex.r
         let shown = brex.layout.shown(state.view, pane_rect((OPEN_W, OPEN_H)))
         if shown.blocks.len() != 1u64 || !shown.blocks[0].terminal { return .OpenWithoutTerminalSize }
         let block = shown.blocks[0].block_id.clone()
-        match move open(state.path, state.session, block, mut rex, mut win) {
+        match move open(state.path, state.session, block, mut rex, mut win, brex.terminal.FONT_SIZE) {
             .Opened(t) => return .Opened(move t),
             .Retry(seen) => { state.view = seen }
             .Unavailable | .Gone => return .Gone,
@@ -596,7 +598,7 @@ priv fn overlay_take(mut live: Live, mut win: ui.Window, mut input: Input, mut s
 priv fn run_queued(mut live: Live, mut win: ui.Window, mut input: Input,
     mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control,
     move queued: Vec<brex.rex.ClientAction>, now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let at = 0u64
@@ -763,8 +765,8 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         FirstStart.OpenWithoutTerminalSize
     } else {
         first_start(mut state, mut win, mut rex,
-            { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window) -> Attempt =>
-                attempt_open(path, session, mut win, mut rex, block, faces) })?
+            { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> Attempt =>
+                attempt_open(path, session, mut win, mut rex, block, faces, size_pt) })?
     }
     let (window, scene_size, preopened) = match move first {
         .Opened(t) => {
@@ -789,7 +791,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         }
     }
 
-    let live = Live { state, splits: brex.splits.Splits.new(), watches: Watches { wakes: [] } }
+    let live = Live { state, splits: brex.splits.Splits.new(), watches: Watches { wakes: [] }, font_size: input.font_size }
     defer live.splits.close()
 
     let scene = ui.Scene.open<Nothing>(512, scene_size.0, scene_size.1)
@@ -810,8 +812,8 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         .None => {}
     }
     match follow_view(mut live, mut win, mut rex, mut input,
-        { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window) -> Attempt =>
-            attempt_open(path, session, mut win, mut rex, block, faces) })? {
+        { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> Attempt =>
+            attempt_open(path, session, mut win, mut rex, block, faces, size_pt) })? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -822,8 +824,8 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     let outcome = loop {
         let batch = std.mem.replace(mut queued, [])
         match session_pass(mut live, mut win, mut rex, mut poll, mut shortcuts, mut scene, mut input, mut drawn_at, move batch,
-            { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window) -> Attempt =>
-                attempt_open(path, session, mut win, mut rex, block, faces) })? {
+            { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> Attempt =>
+                attempt_open(path, session, mut win, mut rex, block, faces, size_pt) })? {
             .Continue => {}
             outcome => break outcome,
         }
@@ -841,7 +843,7 @@ priv fn follow_and_service(
     mut input: Input,
     mut shortcuts: brex.actions.Shortcuts,
     mut scene: ui.Scene<Nothing>,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
@@ -894,7 +896,7 @@ priv fn wait_ms(live: Live, drained: bool, changed: bool, now: u64) -> u64 {
 priv fn wait_for_input(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control,
     mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, mut input: Input,
     now: u64, changed: bool, drained: bool,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let wait = wait_ms(live, drained, changed, now)
@@ -909,7 +911,7 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
     mut poll: brex.rex.ControlPoll, mut shortcuts: brex.actions.Shortcuts,
     mut scene: ui.Scene<Nothing>, mut input: Input,
     mut drawn_at: u64, move pending: Vec<brex.rex.ClientAction>,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     if !pending.is_empty() {
@@ -1034,12 +1036,14 @@ fn draw(mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut splits: brex.split
 pub struct Input {
     reports: brex.input.Input, // the app window's events, size, and whether it reported it
     pointer: (f32, f32),
+    font_size: f32 = brex.terminal.FONT_SIZE, // the app window's terminal text size in points
 }
 
 fn Input.new(window: (f32, f32)) -> Input {
     Input {
         reports: brex.input.Input.new(window),
         pointer: (0.0, 0.0),
+        font_size: brex.terminal.FONT_SIZE,
     }
 }
 
@@ -1187,7 +1191,7 @@ priv fn apply_effect(
     mut rex: brex.rex.Control,
     move effect: brex.actions.Effect,
     now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
@@ -1201,6 +1205,10 @@ priv fn apply_effect(
 
         .Actions(pending) => run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex,
             move pending, now, open)?,
+        .Font(change) => {
+            change_font_size(mut live, mut win, mut input, change)
+            .Continue
+        }
         .Pick => {
             if live.overlay is .Some(_) {
                 close_picker(mut live, mut shortcuts, mut scene, input.size())
@@ -1218,9 +1226,23 @@ priv fn apply_effect(
     }
 }
 
+/// Changes the app window's terminal font size by one point, or back to the default.
+priv fn change_font_size(mut live: Live, mut win: ui.Window, mut input: Input, change: brex.actions.FontChange)
+    needs { ui.WindowHost } {
+    let next = match change {
+        .Increase => std.f32.min(live.font_size + FONT_STEP_PT, brex.terminal.FONT_MAX),
+        .Decrease => std.f32.max(live.font_size - FONT_STEP_PT, brex.terminal.FONT_MIN),
+        .Reset => brex.terminal.FONT_SIZE,
+    }
+    if next == live.font_size { return }
+    live.font_size = next
+    input.font_size = next
+    brex.splits.Splits.set_font_size(mut live.splits, mut win, next)
+}
+
 /// Rereads the view and follows it.
 priv fn reread_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut input: Input,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     match read_view(mut rex, live.state.session)? {
@@ -1236,7 +1258,7 @@ priv fn reread_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
 /// A vanished block still rereads the view, but its press is dropped.
 priv fn focus_clicked_block(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut input: Input,
     block: str, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     let keep_press = true
@@ -1272,7 +1294,7 @@ priv fn drain_performs(
     mut scene: ui.Scene<Nothing>,
     mut rex: brex.rex.Control,
     now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
@@ -1299,7 +1321,7 @@ priv fn service_rex(
     mut scene: ui.Scene<Nothing>,
     mut rex: brex.rex.Control,
     now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
@@ -1313,7 +1335,7 @@ priv fn service_rex(
 /// Loads the fit and types earlier keys before an action.
 priv fn send_keys_first(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut input: Input,
     now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     match load_splits(mut live.splits, live.state.session, mut rex, input, now)? {
@@ -1335,7 +1357,7 @@ fn drive_events(
     mut scene: ui.Scene<Nothing>,
     mut rex: brex.rex.Control,
     now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window) -> Attempt,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
@@ -2266,7 +2288,18 @@ priv fn text_host(ch: u8) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: ch.to_i32(), t_ns: 0u64 }
 }
 
-priv fn test_open(_path: str, _session: str, block: str, mut _rex: brex.rex.Control, mut _win: ui.Window) -> brex.window.Attempt
+priv fn test_live_font_size(mut splits: brex.splits.Splits, block: str) -> f32 {
+    match test_splits_with_terminal(mut splits, block, |mut t: brex.terminal.Terminal| test_font_size(t)) {
+        .Some(size) => size,
+        .None => 0.0,
+    }
+}
+
+priv fn key_host(mods: u32, ch: u8) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: ch.to_i32(), b: 0, t_ns: 0u64 }
+}
+
+priv fn test_open(_path: str, _session: str, block: str, mut _rex: brex.rex.Control, mut _win: ui.Window, _size_pt: f32) -> brex.window.Attempt
     needs { std.sys.Unix, std.sys.Net } {
     match optional_test_terminal(block) {
         .Some(next) => return brex.window.Attempt.Opened(move next),
@@ -2274,15 +2307,26 @@ priv fn test_open(_path: str, _session: str, block: str, mut _rex: brex.rex.Cont
     }
 }
 
-priv fn gone_open(_path: str, _session: str, _block: str, mut _rex: brex.rex.Control, mut _win: ui.Window) -> brex.window.Attempt {
+priv fn gone_open(_path: str, _session: str, _block: str, mut _rex: brex.rex.Control, mut _win: ui.Window, _size_pt: f32) -> brex.window.Attempt {
     return brex.window.Attempt.Gone
 }
 
-priv fn refuse_open(_path: str, _session: str, _block: str, mut _rex: brex.rex.Control, mut _win: ui.Window) -> brex.window.Attempt {
+priv fn refuse_open(_path: str, _session: str, _block: str, mut _rex: brex.rex.Control, mut _win: ui.Window, _size_pt: f32) -> brex.window.Attempt {
     return brex.window.Attempt.Unavailable
 }
 
-priv fn refuse_once_open(_path: str, _session: str, block: str, mut _rex: brex.rex.Control, mut _win: ui.Window) -> brex.window.Attempt
+priv fn sized_open(_path: str, _session: str, block: str, mut _rex: brex.rex.Control, mut win: ui.Window, size_pt: f32)
+    -> brex.window.Attempt needs { ui.WindowHost, std.sys.Unix, std.sys.Net } {
+    match optional_test_terminal(block) {
+        .Some(t) => {
+            brex.terminal.Terminal.set_font_size(mut t, mut win, size_pt)
+            return .Opened(move t)
+        }
+        .None => return .Unavailable,
+    }
+}
+
+priv fn refuse_once_open(_path: str, _session: str, block: str, mut _rex: brex.rex.Control, mut _win: ui.Window, _size_pt: f32) -> brex.window.Attempt
     needs { std.sys.Fs } {
     let marker = "/tried-${block}"
     if std.sys.Fs.exists(marker) ?? false { return brex.window.Attempt.Gone }
@@ -2443,6 +2487,231 @@ test "the session name follows the title, the program, and a switched session" {
         assert scratch_drawn.texts.contains("scratch")
         assert scratch_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, scratch_w).name_w
         assert brex.splits.Splits.needs_redraw(live.splits)
+    }
+}
+
+test "font actions step by one point, stop at both limits, and reset to the default" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+
+        let input = brex.window.Input.new((300.0, 160.0))
+        let other_window = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Increase)
+        assert live.font_size == 14.0
+        assert input.font_size == 14.0
+        assert test_live_font_size(mut live.splits, "b1") == 14.0
+        assert other_window.font_size == 13.0
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
+        assert live.font_size == 13.0
+        assert input.font_size == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == 13.0
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
+        assert live.font_size == 12.0
+        assert test_live_font_size(mut live.splits, "b1") == 12.0
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Reset)
+        assert live.font_size == 13.0
+        assert input.font_size == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == 13.0
+
+        for _ in 0u64..100u64 {
+            brex.window.change_font_size(mut live, mut win, mut input, .Increase)
+        }
+        assert live.font_size == 72.0
+        assert test_live_font_size(mut live.splits, "b1") == 72.0
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Increase)
+        assert live.font_size == 72.0
+        assert test_live_font_size(mut live.splits, "b1") == 72.0
+
+        for _ in 0u64..100u64 {
+            brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
+        }
+        assert live.font_size == 6.0
+        assert test_live_font_size(mut live.splits, "b1") == 6.0
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
+        assert live.font_size == 6.0
+        assert test_live_font_size(mut live.splits, "b1") == 6.0
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Reset)
+        assert live.font_size == 13.0
+        assert input.font_size == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == 13.0
+    }
+}
+
+test "font shortcuts change every terminal and tell Rex the new rows and columns" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let bindings: Vec<brex.keys.Binding> = [
+            brex.keys.Binding { keys: ["ctrl+="], action: "client.font.increase" },
+            brex.keys.Binding { keys: ["ctrl++"], action: "client.font.increase" },
+            brex.keys.Binding { keys: ["ctrl+-"], action: "client.font.decrease" },
+            brex.keys.Binding { keys: ["ctrl+0"], action: "client.font.reset" },
+        ]
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            ok(1, "{}"),
+            ok(2, "{}"),
+            ok(3, "{}"),
+            ok(4, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+
+        input.script([key_host(raw_ctrl(), '=')])
+        let first = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+        assert first is .Continue
+        assert live.font_size == 14.0
+        assert test_live_font_size(mut live.splits, "b1") == 14.0
+        assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 0u64)? is .Done
+        expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":30,\"rows\":6,\"cell_width_px\":9,\"cell_height_px\":19}}")
+
+        input.script([key_host(raw_ctrl(), '-')])
+        let second = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+        assert second is .Continue
+        assert live.font_size == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == 13.0
+        assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 60_000_000u64)? is .Done
+        expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":6,\"cell_width_px\":8,\"cell_height_px\":18}}")
+
+        input.script([key_host(raw_ctrl() | HOST_SHIFT, '+')])
+        let third = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 60_000_000u64, test_open)?
+        assert third is .Continue
+        assert live.font_size == 14.0
+        assert test_live_font_size(mut live.splits, "b1") == 14.0
+        assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 120_000_000u64)? is .Done
+        expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":30,\"rows\":6,\"cell_width_px\":9,\"cell_height_px\":19}}")
+
+        input.script([key_host(raw_ctrl(), '0')])
+        let fourth = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 120_000_000u64, test_open)?
+        assert fourth is .Continue
+        assert live.font_size == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == 13.0
+        assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 180_000_000u64)? is .Done
+        expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":6,\"cell_width_px\":8,\"cell_height_px\":18}}")
+        assert c.next_id == 5u64
+    }
+}
+
+test "font actions at a limit or reset at the default send no size to Rex" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+
+        live.font_size = 72.0
+        input.font_size = 72.0
+        brex.window.change_font_size(mut live, mut win, mut input, .Increase)
+        assert live.font_size == 72.0
+        assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 0u64)? is .Done
+        assert c.next_id == 1u64
+
+        live.font_size = 6.0
+        input.font_size = 6.0
+        brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
+        assert live.font_size == 6.0
+        assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 60_000_000u64)? is .Done
+        assert c.next_id == 1u64
+
+        live.font_size = 13.0
+        input.font_size = 13.0
+        brex.window.change_font_size(mut live, mut win, mut input, .Reset)
+        assert live.font_size == 13.0
+        assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 120_000_000u64)? is .Done
+        assert c.next_id == 1u64
+    }
+}
+
+test "a font change resizes every live terminal" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let view = split_view(1u64, "b1", "horizontal", ["b1", "b2"])
+        let state = brex.window.SessionState { path: "/work", session: "s", label: "dev", view, shown: "" }
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
+        let live = live_of_two(mut win, move state, move first, move second,
+            brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Increase)
+        for block in ["b1", "b2"] {
+            assert test_live_font_size(mut live.splits, block) == 14.0
+        }
+    }
+}
+
+test "a terminal opened later in another tab uses the changed font size" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: tabs_view(1u64, "w1", ["w1", "w2"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Increase)
+        assert live.font_size == 14.0
+        live.state.view = tabs_view(2u64, "w2", ["w1", "w2"])
+        assert brex.window.follow_view(mut live, mut win, mut c, mut input, sized_open)? is .Continue
+        assert test_live_font_size(mut live.splits, "b2") == 14.0
+        assert c.next_id == 1u64
     }
 }
 
