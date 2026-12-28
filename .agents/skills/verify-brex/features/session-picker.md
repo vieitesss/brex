@@ -2,7 +2,8 @@
 
 The picker lists the sessions in a window. The user types to filter it, then opens a session or
 creates one with the typed name. It is the first screen when there is no last session, and it also opens over a
-session to switch to another.
+session to switch to another. When a shown session ends, the window normally moves to another session instead
+of returning here.
 
 ## Sub-features
 
@@ -14,13 +15,13 @@ session to switch to another.
 - `picker-switch` opens over a session and changes the window to another.
 - `picker-cancel` closes without changing anything.
 - `picker-live` follows sessions that others create or end.
-- `picker-return` comes back when the shown session ends.
+- `picker-return` stays or comes back when a shown session brex just created ends, or ends under the open picker.
 
 ## How to get to it (user POV)
 
 - Run `brex` when it has never shown a session, or its last one ended.
 - Press ctrl+shift+s in a window that shows a session.
-- End the session the window shows.
+- End a session the window shows that brex created less than two seconds ago, or end the shown session while the picker is open over it.
 
 ## Driving it with drive
 
@@ -37,12 +38,13 @@ Preconditions:
 - **Cancel.** Open the picker with ctrl+shift+s again, then run `$d key -k Escape` and `$d title`. It still names `alpha`.
 - **Live list.** Open the picker again and run `$d new omega`, then `$d shot live`. An `omega` row appeared without a key press. Run `$d rex kill omega` and `$d shot live-gone`. The row is gone. Press Escape.
 - **Create.** Open the picker again and run `$d key delta -k Return`, then `$d title` and `$d rex ls`. The title names `delta`, and Rex lists it.
-- **Return.** Run `$d rex kill delta`, then `$d title`. It is `brex`, and the window is still open.
-- **Close.** Run `$d key -k Escape`, then `$d title`. It says brex is not running, with nothing on stderr.
+- **Return.** Run `$d rex kill delta`, then `$d title`. It names `alpha`, the next session in Rex's order, and `$d rex ls` no longer lists `delta`. Run `$d rex kill alpha`, then `$d title`; it names `beta`.
+- **Picker stays when its session ends.** Open the picker with ctrl+shift+s, type `x`, then run `$d rex kill beta`. The title is still `brex` and the typed text remains. Press Escape; `$d title` says brex is not running, with nothing on stderr.
 
 ## Gotchas
 
 - Escape closes the picker when a session is behind it, but closes the whole window when none is.
+- A session the shown one ends into is the previous session the window showed if Rex still has it, else the next one in Rex's order wrapping around, else a new session Rex names.
 - Enter opens the first match. To create `be` while `beta` exists, move down to the create row first.
 - A name that matches a session exactly, including case, has no create row.
 
