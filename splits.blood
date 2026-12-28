@@ -2300,6 +2300,90 @@ test "floating blocks draw over the tiled block with their own line and focus fr
     }
 }
 
+test "a floating layer's split line is painted after the tiled block behind it" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", false)
+        let floating = brex.rex.Layer {
+            kind: "floating",
+            state: "normal",
+            bounds: [0.2, 0.25, 0.4, 0.5],
+            blocks: .Some([
+                brex.rex.Block { block_id: .Some("f1"), label: "f1", creator_name: "other.app" },
+                brex.rex.Block { block_id: .Some("f2"), label: "f2", creator_name: "other.app" },
+            ]),
+            layout: .Some(brex.rex.Layout {
+                rect: [0.0, 0.0, 1.0, 1.0],
+                split: .Some(brex.rex.Split {
+                    split_id: "s",
+                    direction: "vertical",
+                    ratio: 0.5,
+                    before: brex.rex.Layout { rect: [0.0, 0.0, 1.0, 0.5], block_id: .Some("f1") },
+                    after: brex.rex.Layout { rect: [0.0, 0.5, 1.0, 0.5], block_id: .Some("f2") },
+                }),
+            }),
+        }
+        let view = test_splits_view("f1", [tiled, floating])
+        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 0u64
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let tiled_at = test_splits_solid_at(fb, 0.0, 24.0, 300.0, 136.0)
+        let line_at = test_splits_solid_at(fb, 60.0, 92.0, 120.0, 1.0)
+        let f1_at = test_splits_solid_at(fb, 60.0, 58.0, 120.0, 34.0)
+        let f2_at = test_splits_solid_at(fb, 60.0, 93.0, 120.0, 33.0)
+        assert tiled_at < line_at
+        assert line_at < f1_at && line_at < f2_at
+    }
+}
+
+test "a back floating layer's split line stays under a front floating block" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", false)
+        let back = brex.rex.Layer {
+            kind: "floating",
+            state: "normal",
+            bounds: [0.0, 0.0, 1.0, 1.0],
+            blocks: .Some([
+                brex.rex.Block { block_id: .Some("f1"), label: "f1", creator_name: "other.app" },
+                brex.rex.Block { block_id: .Some("f2"), label: "f2", creator_name: "other.app" },
+            ]),
+            layout: .Some(brex.rex.Layout {
+                rect: [0.0, 0.0, 1.0, 1.0],
+                split: .Some(brex.rex.Split {
+                    split_id: "s",
+                    direction: "vertical",
+                    ratio: 0.5,
+                    before: brex.rex.Layout { rect: [0.0, 0.0, 1.0, 0.5], block_id: .Some("f1") },
+                    after: brex.rex.Layout { rect: [0.0, 0.5, 1.0, 0.5], block_id: .Some("f2") },
+                }),
+            }),
+        }
+        let front = test_splits_layer("floating", [0.25, 0.25, 0.5, 0.5], "g", false)
+        let view = test_splits_view("g", [tiled, back, front])
+        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 0u64
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let line_at = test_splits_solid_at(fb, 0.0, 92.0, 300.0, 1.0)
+        let front_at = test_splits_solid_at(fb, 75.0, 58.0, 150.0, 68.0)
+        assert line_at < front_at
+    }
+}
+
 test "pointer events on overlapping floating layers reach the front block" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
@@ -2502,6 +2586,26 @@ priv fn test_splits_border_at(fb: ui.engine.FrameBuffers, x: f32, y: f32, w: f32
         }
     }
     .None
+}
+
+priv fn test_splits_solid_at(fb: ui.engine.FrameBuffers, x: f32, y: f32, w: f32, h: f32) -> u64 {
+    let found: Option<u64> = .None
+    for i in 0u64..fb.quads.len() {
+        let q = fb.quads[i]
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        let bw = std.simd.f16x4.to_array(q.border)[0u64].to_f32()
+        let f: [f16; 4] = std.simd.f16x4.to_array(q.fill)
+        if bw == 0.0
+            && (r[0u64] - x).abs() < 0.01 && (r[1u64] - y).abs() < 0.01
+            && (r[2u64] - w).abs() < 0.01 && (r[3u64] - h).abs() < 0.01
+            && f[3u64].to_f32() > 0.5 {
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(i) => i,
+        .None => { assert false; 0u64 }
+    }
 }
 
 priv fn test_splits_bar_at(fb: ui.engine.FrameBuffers, x: f32) -> Option<u64> {
