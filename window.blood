@@ -6,6 +6,8 @@ priv const MAX_WAIT_MS: u64 = 1_000
 priv const OPEN_W: f32 = 800.0
 priv const OPEN_H: f32 = 600.0
 priv const FONT_STEP_PT: f32 = 1.0
+priv const FONT_MIN: f32 = 6.0
+priv const FONT_MAX: f32 = 72.0
 
 /// The area a terminal fills: the window below the tab bar, in window points.
 priv fn pane_rect(window: (f32, f32)) -> brex.terminal.Rect {
@@ -106,7 +108,6 @@ priv struct Live {
     overlay: Option<brex.session_picker.OpenPicker> = .None,
     refused: Vec<str> = [],
     followed: Option<u64> = .None,
-    font_size: f32 = brex.terminal.FONT_SIZE,
 }
 
 /// What one step of the session loop leads to.
@@ -265,7 +266,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
         again = false
         for block in missing {
             if live.refused.contains(block) { continue }
-            match move open(live.state.path, live.state.session, block.clone(), mut rex, mut win, live.font_size) {
+            match move open(live.state.path, live.state.session, block.clone(), mut rex, mut win, input.font_size) {
                 .Opened(t) => live.splits.add(mut win, move t, now),
                 .Retry(seen) => {
                     live.state.view = seen
@@ -387,7 +388,7 @@ priv enum FirstStart {
 
 /// Opens the first tab, then opens its one terminal when that is the only block to size from.
 priv fn first_start(mut state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> FirstStart
+    input: Input, open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> FirstStart
     needs { ui.WindowHost, std.sys.Net, std.sys.Random }
     fails { brex.rex.Error } {
     state.view = open_first_tab(mut rex, state.session, state.view)?
@@ -396,7 +397,7 @@ priv fn first_start(mut state: SessionState, mut win: ui.Window, mut rex: brex.r
         let shown = brex.layout.shown(state.view, pane_rect((OPEN_W, OPEN_H)))
         if shown.blocks.len() != 1u64 || !shown.blocks[0].terminal { return .OpenWithoutTerminalSize }
         let block = shown.blocks[0].block_id.clone()
-        match move open(state.path, state.session, block, mut rex, mut win, brex.terminal.FONT_SIZE) {
+        match move open(state.path, state.session, block, mut rex, mut win, input.font_size) {
             .Opened(t) => return .Opened(move t),
             .Retry(seen) => { state.view = seen }
             .Unavailable | .Gone => return .Gone,
@@ -764,7 +765,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         state.view = open_first_tab(mut rex, state.session, state.view)?
         FirstStart.OpenWithoutTerminalSize
     } else {
-        first_start(mut state, mut win, mut rex,
+        first_start(mut state, mut win, mut rex, input,
             { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> Attempt =>
                 attempt_open(path, session, mut win, mut rex, block, faces, size_pt) })?
     }
@@ -791,7 +792,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
         }
     }
 
-    let live = Live { state, splits: brex.splits.Splits.new(), watches: Watches { wakes: [] }, font_size: input.font_size }
+    let live = Live { state, splits: brex.splits.Splits.new(), watches: Watches { wakes: [] } }
     defer live.splits.close()
 
     let scene = ui.Scene.open<Nothing>(512, scene_size.0, scene_size.1)
@@ -1230,12 +1231,11 @@ priv fn apply_effect(
 priv fn change_font_size(mut live: Live, mut win: ui.Window, mut input: Input, change: brex.actions.FontChange)
     needs { ui.WindowHost } {
     let next = match change {
-        .Increase => std.f32.min(live.font_size + FONT_STEP_PT, brex.terminal.FONT_MAX),
-        .Decrease => std.f32.max(live.font_size - FONT_STEP_PT, brex.terminal.FONT_MIN),
+        .Increase => std.f32.min(input.font_size + FONT_STEP_PT, FONT_MAX),
+        .Decrease => std.f32.max(input.font_size - FONT_STEP_PT, FONT_MIN),
         .Reset => brex.terminal.FONT_SIZE,
     }
-    if next == live.font_size { return }
-    live.font_size = next
+    if next == input.font_size { return }
     input.font_size = next
     brex.splits.Splits.set_font_size(mut live.splits, mut win, next)
 }
@@ -1763,7 +1763,7 @@ test "an empty session opens one tab and then its terminal" {
         let win = ui.Window.headless(.Dark)
         defer win.close()
 
-        let first = brex.window.first_start(mut state, mut win, mut c, test_open)?
+        let first = brex.window.first_start(mut state, mut win, mut c, brex.window.Input.new((300.0, 160.0)), test_open)?
         match first {
             .Opened(terminal) => {
                 assert terminal.block() == "b1"
@@ -1796,7 +1796,7 @@ test "a session with a tab opens no new tab" {
         let win = ui.Window.headless(.Dark)
         defer win.close()
 
-        let first = brex.window.first_start(mut state, mut win, mut c, test_open)?
+        let first = brex.window.first_start(mut state, mut win, mut c, brex.window.Input.new((300.0, 160.0)), test_open)?
         match first {
             .Opened(terminal) => {
                 assert terminal.block() == "b1"
@@ -1825,7 +1825,7 @@ test "a refused first tab fails without looping" {
         defer win.close()
 
         let code = try {
-            match brex.window.first_start(mut state, mut win, mut c, test_open)? {
+            match brex.window.first_start(mut state, mut win, mut c, brex.window.Input.new((300.0, 160.0)), test_open)? {
                 .Opened(terminal) => { terminal.close(); "returned" }
                 .OpenWithoutTerminalSize | .Gone => "gone",
             }
@@ -1854,7 +1854,7 @@ test "a non-terminal tab opens at the opening size and titles itself with its ta
         let win = ui.Window.headless(.Dark)
         defer win.close()
 
-        match brex.window.first_start(mut state, mut win, mut c, test_open)? {
+        match brex.window.first_start(mut state, mut win, mut c, brex.window.Input.new((300.0, 160.0)), test_open)? {
             .OpenWithoutTerminalSize => {}
             .Opened(terminal) => { terminal.close(); assert false },
             .Gone => assert false,
@@ -2288,11 +2288,8 @@ priv fn text_host(ch: u8) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: ch.to_i32(), t_ns: 0u64 }
 }
 
-priv fn test_live_font_size(mut splits: brex.splits.Splits, block: str) -> f32 {
-    match test_splits_with_terminal(mut splits, block, |mut t: brex.terminal.Terminal| test_font_size(t)) {
-        .Some(size) => size,
-        .None => 0.0,
-    }
+priv fn test_live_font_size(mut splits: brex.splits.Splits, block: str) -> Option<f32> {
+    test_splits_with_terminal(mut splits, block, |mut t: brex.terminal.Terminal| test_font_size(t))
 }
 
 priv fn key_host(mods: u32, ch: u8) -> ui.engine.HostEvent {
@@ -2496,7 +2493,6 @@ test "font actions step by one point, stop at both limits, and reset to the defa
         defer win.close()
 
         let input = brex.window.Input.new((300.0, 160.0))
-        let other_window = brex.window.Input.new((300.0, 160.0))
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
@@ -2509,49 +2505,44 @@ test "font actions step by one point, stop at both limits, and reset to the defa
         defer live.splits.close()
 
         brex.window.change_font_size(mut live, mut win, mut input, .Increase)
-        assert live.font_size == 14.0
         assert input.font_size == 14.0
-        assert test_live_font_size(mut live.splits, "b1") == 14.0
-        assert other_window.font_size == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(14.0)
 
         brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
-        assert live.font_size == 13.0
         assert input.font_size == 13.0
-        assert test_live_font_size(mut live.splits, "b1") == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(13.0)
 
         brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
-        assert live.font_size == 12.0
-        assert test_live_font_size(mut live.splits, "b1") == 12.0
+        assert input.font_size == 12.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(12.0)
 
         brex.window.change_font_size(mut live, mut win, mut input, .Reset)
-        assert live.font_size == 13.0
         assert input.font_size == 13.0
-        assert test_live_font_size(mut live.splits, "b1") == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(13.0)
 
         for _ in 0u64..100u64 {
             brex.window.change_font_size(mut live, mut win, mut input, .Increase)
         }
-        assert live.font_size == 72.0
-        assert test_live_font_size(mut live.splits, "b1") == 72.0
+        assert input.font_size == 72.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(72.0)
 
         brex.window.change_font_size(mut live, mut win, mut input, .Increase)
-        assert live.font_size == 72.0
-        assert test_live_font_size(mut live.splits, "b1") == 72.0
+        assert input.font_size == 72.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(72.0)
 
         for _ in 0u64..100u64 {
             brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
         }
-        assert live.font_size == 6.0
-        assert test_live_font_size(mut live.splits, "b1") == 6.0
+        assert input.font_size == 6.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(6.0)
 
         brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
-        assert live.font_size == 6.0
-        assert test_live_font_size(mut live.splits, "b1") == 6.0
+        assert input.font_size == 6.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(6.0)
 
         brex.window.change_font_size(mut live, mut win, mut input, .Reset)
-        assert live.font_size == 13.0
         assert input.font_size == 13.0
-        assert test_live_font_size(mut live.splits, "b1") == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(13.0)
     }
 }
 
@@ -2591,32 +2582,32 @@ test "font shortcuts change every terminal and tell Rex the new rows and columns
         input.script([key_host(raw_ctrl(), '=')])
         let first = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
         assert first is .Continue
-        assert live.font_size == 14.0
-        assert test_live_font_size(mut live.splits, "b1") == 14.0
+        assert input.font_size == 14.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(14.0)
         assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 0u64)? is .Done
         expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":30,\"rows\":6,\"cell_width_px\":9,\"cell_height_px\":19}}")
 
         input.script([key_host(raw_ctrl(), '-')])
         let second = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
         assert second is .Continue
-        assert live.font_size == 13.0
-        assert test_live_font_size(mut live.splits, "b1") == 13.0
+        assert input.font_size == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(13.0)
         assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 60_000_000u64)? is .Done
         expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":6,\"cell_width_px\":8,\"cell_height_px\":18}}")
 
         input.script([key_host(raw_ctrl() | HOST_SHIFT, '+')])
         let third = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 60_000_000u64, test_open)?
         assert third is .Continue
-        assert live.font_size == 14.0
-        assert test_live_font_size(mut live.splits, "b1") == 14.0
+        assert input.font_size == 14.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(14.0)
         assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 120_000_000u64)? is .Done
         expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":30,\"rows\":6,\"cell_width_px\":9,\"cell_height_px\":19}}")
 
         input.script([key_host(raw_ctrl(), '0')])
         let fourth = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 120_000_000u64, test_open)?
         assert fourth is .Continue
-        assert live.font_size == 13.0
-        assert test_live_font_size(mut live.splits, "b1") == 13.0
+        assert input.font_size == 13.0
+        assert test_live_font_size(mut live.splits, "b1") == .Some(13.0)
         assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 180_000_000u64)? is .Done
         expect_sent(server, "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"columns\":33,\"rows\":6,\"cell_width_px\":8,\"cell_height_px\":18}}")
         assert c.next_id == 5u64
@@ -2643,24 +2634,21 @@ test "font actions at a limit or reset at the default send no size to Rex" {
         defer win.close()
         defer live.splits.close()
 
-        live.font_size = 72.0
         input.font_size = 72.0
         brex.window.change_font_size(mut live, mut win, mut input, .Increase)
-        assert live.font_size == 72.0
+        assert input.font_size == 72.0
         assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 0u64)? is .Done
         assert c.next_id == 1u64
 
-        live.font_size = 6.0
         input.font_size = 6.0
         brex.window.change_font_size(mut live, mut win, mut input, .Decrease)
-        assert live.font_size == 6.0
+        assert input.font_size == 6.0
         assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 60_000_000u64)? is .Done
         assert c.next_id == 1u64
 
-        live.font_size = 13.0
         input.font_size = 13.0
         brex.window.change_font_size(mut live, mut win, mut input, .Reset)
-        assert live.font_size == 13.0
+        assert input.font_size == 13.0
         assert brex.window.load_splits(mut live.splits, live.state.session, mut c, input, 120_000_000u64)? is .Done
         assert c.next_id == 1u64
     }
@@ -2682,7 +2670,7 @@ test "a font change resizes every live terminal" {
 
         brex.window.change_font_size(mut live, mut win, mut input, .Increase)
         for block in ["b1", "b2"] {
-            assert test_live_font_size(mut live.splits, block) == 14.0
+            assert test_live_font_size(mut live.splits, block) == .Some(14.0)
         }
     }
 }
@@ -2707,11 +2695,66 @@ test "a terminal opened later in another tab uses the changed font size" {
         defer live.splits.close()
 
         brex.window.change_font_size(mut live, mut win, mut input, .Increase)
-        assert live.font_size == 14.0
+        assert input.font_size == 14.0
         live.state.view = tabs_view(2u64, "w2", ["w1", "w2"])
         assert brex.window.follow_view(mut live, mut win, mut c, mut input, sized_open)? is .Continue
-        assert test_live_font_size(mut live.splits, "b2") == 14.0
+        assert test_live_font_size(mut live.splits, "b2") == .Some(14.0)
         assert c.next_id == 1u64
+    }
+}
+
+test "a session opened after a size change starts at that size" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let t = test_terminal("b1", (24, 80))?
+        let live = live_of(mut win, move state, move t, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+
+        brex.window.change_font_size(mut live, mut win, mut input, .Increase)
+        assert input.font_size == 14.0
+
+        let first_state = brex.window.SessionState {
+            path: "/next",
+            session: "t",
+            label: "work",
+            view: view_of(1u64, "b2", brex.layout.TERMINAL, ["b2"]),
+            shown: "",
+        }
+        match brex.window.first_start(mut first_state, mut win, mut c, input, sized_open)? {
+            .Opened(next) => {
+                assert test_font_size(next) == 14.0
+                next.close()
+            }
+            .OpenWithoutTerminalSize | .Gone => assert false,
+        }
+
+        let switched_state = brex.window.SessionState {
+            path: "/next",
+            session: "t",
+            label: "work",
+            view: view_of(1u64, "b3", brex.layout.TERMINAL, ["b3"]),
+            shown: "",
+        }
+        let switched = brex.window.Live {
+            state: switched_state,
+            splits: brex.splits.Splits.new(),
+            watches: brex.window.Watches { wakes: [] },
+        }
+        defer switched.splits.close()
+        assert brex.window.follow_view(mut switched, mut win, mut c, mut input, sized_open)? is .Continue
+        assert test_live_font_size(mut switched.splits, "b3") == .Some(14.0)
     }
 }
 
