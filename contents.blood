@@ -1,14 +1,19 @@
 /// The tab bar and the blocks under it: what the app window shows of its session.
 namespace brex.contents
 
-/// The area the blocks fill: the window below the tab bar, in window points.
+/// The area the blocks of a new `Contents` fill, for the window code that runs before there is one.
 pub fn pane_rect(window: (f32, f32)) -> brex.terminal.Rect {
+    area_below(brex.tabbar.State.new(), window)
+}
+
+/// The window below the tab bar, in window points.
+priv fn area_below(bar: brex.tabbar.State, window: (f32, f32)) -> brex.terminal.Rect {
     let (width, height) = window
     brex.terminal.Rect {
         x: 0.0,
-        y: brex.tabbar.HEIGHT,
+        y: bar.height,
         width,
-        height: brex.tabbar.pane_height(height),
+        height: brex.tabbar.pane_height(height, bar.height),
     }
 }
 
@@ -191,7 +196,7 @@ pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.Loop
 priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
     window: (f32, f32), now: u64) -> (u64, Vec<str>)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
-    let shown = brex.layout.shown(view, pane_rect(window))
+    let shown = brex.layout.shown(view, area_below(c.tabs_bar, window))
     let shown_count = shown.blocks.len()
     let missing = brex.splits.Splits.update(mut c.splits, mut win, shown, now)
     (shown_count, missing)
@@ -209,7 +214,7 @@ priv fn owner(mut c: Contents, kind: u32, button: ui.Button) -> Owner {
         }
         .Moved { redraw } => {
             if redraw { c.tabs_dirty = true }
-            let over_bar = kind == ui.engine.EV_MOVE && brex.tabbar.over(y)
+            let over_bar = kind == ui.engine.EV_MOVE && brex.tabbar.over(y, c.tabs_bar.height)
             if over_bar && brex.splits.Splits.scrollbar_holds_pointer(c.splits) {
                 .Scrollbar
             } else {
@@ -250,7 +255,7 @@ priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.Hos
 /// Scrolls the tab strip when the pointer is over the bar, and the block under it otherwise.
 priv fn handle_wheel(mut c: Contents, mut win: ui.Window, event: ui.engine.HostEvent,
     wheel: brex.input.Wheel, now: u64) needs { ui.WindowHost } {
-    if !brex.tabbar.over(c.pointer.1) {
+    if !brex.tabbar.over(c.pointer.1, c.tabs_bar.height) {
         Contents.feed(mut c, mut win, event, now)
         return
     }
@@ -267,7 +272,7 @@ priv fn draw_screen<Msg: std.Clone + std.Storable>(splits: brex.splits.Splits, b
     screen: Screen, mut v: ui.View<Msg>) {
     v.col("brex_screen", ui.Box.fill()) { mut v =>
         brex.tabbar.draw(bar, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
-        brex.splits.Splits.draw(splits, mut v)
+        brex.splits.Splits.draw(splits, bar.height, mut v)
     }
 }
 
@@ -294,6 +299,11 @@ priv fn test_swap_bar(mut c: Contents, mut bar: brex.tabbar.State) {
     let _ = std.mem.replace(mut bar, move held)
 }
 
+/// Sets the bar's height, which nothing changes while brex runs yet.
+priv fn test_set_bar_height(mut c: Contents, height: f32) {
+    c.tabs_bar.height = height
+}
+
 /// Sizes the bar alone, leaving the blocks and the need to draw as they were.
 priv fn test_resize_bar(mut c: Contents, width: f32) {
     let _ = brex.tabbar.State.resize(mut c.tabs_bar, width)
@@ -304,6 +314,10 @@ namespace brex.rex
 // `Contents` seals its fields to its namespace, and the window's tests live in this one.
 priv fn test_swap_bar(mut c: brex.contents.Contents, mut bar: brex.tabbar.State) {
     brex.contents.test_swap_bar(mut c, mut bar)
+}
+
+priv fn test_set_bar_height(mut c: brex.contents.Contents, height: f32) {
+    brex.contents.test_set_bar_height(mut c, height)
 }
 
 priv fn test_resize_bar(mut c: brex.contents.Contents, width: f32) {
@@ -401,7 +415,41 @@ test "a new size places the blocks, and they draw again at once unless covered" 
         let .Some(placed) = brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
             test_splits_with_terminal(mut s, "b", |mut t: brex.terminal.Terminal| test_bar_metrics(t))
         }) else { assert false; return }
-        assert placed.window_h == brex.tabbar.pane_height(200.0)
+        assert placed.window_h == brex.tabbar.pane_height(200.0, brex.tabbar.HEIGHT)
+    }
+}
+
+test "the blocks, a press on the bar and the drawing all follow another bar height" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-height", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = split_view(1u64, "a", "vertical", ["a", "b"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.add(mut contents, mut win, test_terminal("a", (4, 12))?, 0u64)
+        brex.contents.Contents.set_name(mut contents, "dev", 30.0)
+
+        test_set_bar_height(mut contents, 40.0)
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), false, 0u64)
+
+        let .Some(placed) = brex.contents.Contents.with_splits(mut contents,
+            |mut s: brex.splits.Splits| test_splits_slot_rect(s, "a")) else { assert false; return }
+        assert placed.y == 40.0 && placed.height == 60.0
+
+        let on_bar = brex.input.decode(pointer_event(ui.engine.EV_DOWN, 10.0, 30.0))
+        assert brex.contents.Contents.take(mut contents, mut win, on_bar, false, 0u64) is .Pick
+
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        let fb = ui.engine.FrameBuffers.new()
+        fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+        ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+        // The upper block, the line between them, the lower block.
+        let _ = test_splits_solid_at(fb, 0.0, 40.0, 300.0, 60.0)
+        let _ = test_splits_solid_at(fb, 0.0, 100.0, 300.0, 1.0)
+        let _ = test_splits_solid_at(fb, 0.0, 101.0, 300.0, 59.0)
     }
 }
 
