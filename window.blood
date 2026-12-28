@@ -1485,6 +1485,38 @@ priv fn split_view(revision: u64, focus: str, direction: str, ids: [str]) -> Ses
     }
 }
 
+priv fn floating_view(revision: u64, focus: str) -> SessionView {
+    let tiled = Layer {
+        layer_id: .Some("l1"),
+        kind: "tiled",
+        state: "normal",
+        bounds: [0.0, 0.0, 1.0, 1.0],
+        blocks: .Some([Block { block_id: .Some("b1"), creator_name: brex.layout.TERMINAL.clone() }]),
+        layout: .Some(layout_leaf("b1")),
+    }
+    let floating = Layer {
+        layer_id: .Some("l2"),
+        kind: "floating",
+        state: "normal",
+        bounds: [0.25, 0.25, 0.5, 0.5],
+        blocks: .Some([Block { block_id: .Some("f"), creator_name: brex.layout.TERMINAL.clone() }]),
+        layout: .Some(layout_leaf("f")),
+    }
+    let focused: Option<str> = if focus.is_empty() { .None } else { .Some(focus.clone()) }
+    SessionView {
+        revision,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: .Some("w1"),
+        windows: .Some([Window {
+            window_id: "w1",
+            label: "work",
+            focused_block_id: focused,
+            layers: .Some([tiled, floating]),
+        }]),
+    }
+}
+
 priv fn mixed_split_view(revision: u64, focus: str) -> SessionView {
     let blocks: Vec<Block> = [
         Block { block_id: .Some("b1"), creator_name: brex.layout.TERMINAL.clone() },
@@ -2578,6 +2610,92 @@ test "a click on another block sends its press once" {
     }
 }
 
+test "a click on an unfocused floating block focuses it and feeds the press" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: floating_view(1u64, "b1"),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            ok(1, "{\"revision\":2}"),
+            ok(2, std.json.encode(floating_view(2u64, "f"))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "f")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
+        let live = live_of_two(mut win, move state, move first, move second, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+
+        let mouse = "\u{1b}[?1002h\u{1b}[?1006h"
+        let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_feed(mut t, mouse))
+        let _ = test_splits_with_terminal(mut live.splits, "f", |mut t: brex.terminal.Terminal| test_feed(mut t, mouse))
+        let (fx, fy) = test_splits_cell_point(live.splits, "f", 1u64, 1u64)
+        input.script([pointer_event(ui.engine.EV_DOWN, fx, fy)])
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64,
+            test_open)?
+        assert driven is .Continue
+        assert test_splits_unsent(live.splits, "b1") == ""
+        assert test_splits_unsent(live.splits, "f") == "\u{1b}[<0;2;2M"
+        expect_sent(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"f\"}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+    }
+}
+
+test "a click on the tiled block outside a floating block focuses the tiled block" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: floating_view(1u64, "f"),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            ok(1, "{\"revision\":2}"),
+            ok(2, std.json.encode(floating_view(2u64, "b1"))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "f")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
+        let live = live_of_two(mut win, move state, move first, move second, brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer win.close()
+        defer live.splits.close()
+
+        let mouse = "\u{1b}[?1002h\u{1b}[?1006h"
+        let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_feed(mut t, mouse))
+        let _ = test_splits_with_terminal(mut live.splits, "f", |mut t: brex.terminal.Terminal| test_feed(mut t, mouse))
+        let (bx, by) = test_splits_cell_point(live.splits, "b1", 0u64, 1u64)
+        input.script([pointer_event(ui.engine.EV_DOWN, bx, by)])
+        let driven = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64,
+            test_open)?
+        assert driven is .Continue
+        assert test_splits_unsent(live.splits, "f") == ""
+        assert test_splits_unsent(live.splits, "b1") == "\u{1b}[<0;1;2M"
+        expect_sent(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b1\"}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+    }
+}
+
 test "a drag that starts with the focusing click selects text in the clicked block" {
     provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let input = brex.window.Input.new((300.0, 160.0))
@@ -3505,6 +3623,7 @@ priv fn take_in(mut t: brex.terminal.Terminal, mut bar: brex.tabbar.State,
             terminal: true,
             focused: true,
             rect,
+            floating: false,
         }],
         lines: [],
     }
