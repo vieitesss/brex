@@ -16,7 +16,6 @@ priv struct Slot {
     priv live: Option<brex.terminal.Terminal> = .None,
     priv told_focus: bool = true,
     priv drained: bool = true,
-    priv sized: Option<brex.terminal.Rect> = .None,
 }
 
 /// What reading every terminal left: whether all output drained and which blocks ended.
@@ -61,11 +60,10 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
 
     for block in shown.blocks {
         let old_ix: Option<u64> = if block.terminal { slot_index(old_slots, block.block_id) } else { .None }
-        let live_and_told: (Option<brex.terminal.Terminal>, bool, bool, Option<brex.terminal.Rect>) = if old_ix is .Some(ix) {
+        let live_and_told: (Option<brex.terminal.Terminal>, bool, bool) = if old_ix is .Some(ix) {
             let kept = std.mem.replace(mut old_slots[ix].live, .None)
             let told = old_slots[ix].told_focus
             let drained = old_slots[ix].drained
-            let sized = old_slots[ix].sized
             match move kept {
                 .Some(t) => {
                     if !same_rect(block.rect, old_slots[ix].rect) {
@@ -74,14 +72,14 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
                             brex.terminal.Terminal.redraw(mut t)
                         }
                     }
-                    (.Some(move t), told, drained, sized)
+                    (.Some(move t), told, drained)
                 }
-                .None => (.None, true, true, .None)
+                .None => (.None, true, true)
             }
         } else {
-            (.None, true, true, .None)
+            (.None, true, true)
         }
-        let (live, told, drained, sized) = live_and_told
+        let (live, told, drained) = live_and_told
 
         let slot = Slot {
             block_id: block.block_id.clone(),
@@ -92,7 +90,6 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
             live: move live,
             told_focus: told,
             drained,
-            sized,
         }
         if slot.terminal && slot.live is .None { open.push(slot.block_id.clone()) }
         next.push_linear(move slot)
@@ -126,7 +123,6 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
                 .None => {}
             }
             s.slots[ix].told_focus = wanted
-            s.slots[ix].sized = .None
             adopt_pending(mut s)
             return
         }
@@ -261,28 +257,6 @@ pub fn Splits.presented(mut s: Splits) needs { std.sys.Net, std.sys.Random } {
             .Some(t) => {
                 brex.terminal.Terminal.presented(mut t)
                 put_live(mut s, i, move t)
-            }
-            .None => {}
-        }
-    }
-}
-
-/// Tells each live terminal the size of its block's rectangle whenever the rectangle changed.
-pub fn Splits.resize_drawings<Msg: std.Clone + std.Storable>(mut s: Splits, mut scene: ui.Scene<Msg>)
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
-    for i in 0u64..s.slots.len_linear() {
-        if s.slots[i].live is .None { continue }
-        let rect = s.slots[i].rect
-        match s.slots[i].sized {
-            .Some(done) => if same_rect(done, rect) { continue }
-            .None => {}
-        }
-        let live = std.mem.replace(mut s.slots[i].live, .None)
-        match move live {
-            .Some(t) => {
-                brex.terminal.Terminal.resize_drawing(mut t, mut scene, rect.width, rect.height)
-                put_live(mut s, i, move t)
-                s.slots[i].sized = .Some(rect)
             }
             .None => {}
         }
@@ -2440,12 +2414,10 @@ test "layout changes and explicit requests ask for a redraw, and unchanged ones 
     }
 }
 
-test "frames prepare and present every terminal and resize only blocks whose rectangle changed" {
+test "frames prepare and present every terminal and moving a block redraws only it" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         defer win.close()
-        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
-        defer scene.close()
         let s = brex.splits.Splits.new()
         defer s.close()
 
@@ -2465,7 +2437,6 @@ test "frames prepare and present every terminal and resize only blocks whose rec
         s.presented()
         assert !test_splits_hidden_rows(s, "a") && !test_splits_hidden_rows(s, "b")
 
-        s.resize_drawings(mut scene)
         test_splits_clear_redraw(mut s, "a")
         test_splits_clear_redraw(mut s, "b")
         let moved = test_splits_shown([
@@ -2473,9 +2444,6 @@ test "frames prepare and present every terminal and resize only blocks whose rec
             test_splits_block("b", "b", true, false, rect_b),
         ])
         assert s.update(mut win, moved, 0u64).len() == 0u64
-        test_splits_clear_redraw(mut s, "a")
-        test_splits_clear_redraw(mut s, "b")
-        s.resize_drawings(mut scene)
         assert test_splits_needs_redraw(s, "a")
         assert !test_splits_needs_redraw(s, "b")
     }
