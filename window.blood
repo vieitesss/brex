@@ -2114,6 +2114,26 @@ priv fn serve_replies(server: std.os.Fd, replies: Vec<Vec<str>>) -> Vec<str> nee
     seen
 }
 
+/// Answers requests with matching ids until one reaches `last_method`, returning what it saw.
+/// Used when the requests before it depend on whether a terminal took over.
+priv fn serve_until(server: std.os.Fd, last_method: str) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    let id = 1u64
+    loop {
+        let sent = match next_frame(server) {
+            .Some(sent) => sent,
+            .None => break,
+        }
+        seen.push("${sent.method} ${std.json.encode(sent.payload)}")
+        let body = if sent.method == "com.superlogical.terminal.write" { "{\"bytes_written\":1}" } else { "{}" }
+        let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, ok(id, body), .None)
+        std.sys.Net.send(server, frame)?
+        id += 1u64
+        if sent.method == last_method { break }
+    }
+    seen
+}
+
 priv const HOST_SHIFT: u32 = brex.keys.BIT_SHIFT
 
 priv fn raw_ctrl() -> u32 {
@@ -5002,6 +5022,110 @@ test "a whole pass continues and sends keys typed during it" {
         assert outcome is .Continue
         assert !brex.splits.Splits.has_unsent_keys(live.splits)
         assert c.next_id == 2u64
+    }
+}
+
+test "a whole pass takes over the terminal when a key is typed" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let win = ui.Window.open(300.0, 160.0, "pass take key", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let letter: u8 = 'a'
+        assert win.post_event(ui.engine.EV_RESIZE, 0u32, brex.input.fixed(300.0), brex.input.fixed(160.0))
+        assert win.post_event(ui.engine.EV_TEXT, 0u32, 0, letter.to_i32())
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (t, peer) = pass_terminal("b1", (24, 80))?
+        defer std.sys.Net.close_quiet(move peer)
+        test_clear_redraw(mut t)
+        let live = live_of(mut win, move state, move t, move brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let drawn_at = std.sys.Clock.now()
+
+        let outcome = scope {
+            let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                serve_until(server, "com.superlogical.terminal.write")?
+            }
+            let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.session_pass(mut live, mut win, mut c, mut poll, mut shortcuts,
+                mut scene, mut input, mut drawn_at, [], test_open)
+            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+                .Ok(seen) => seen,
+                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+            }
+            assert seen.len() == 3u64
+            assert seen[0] == "session.own_block {\"session_id\":\"s\",\"block_ids\":[\"b1\"],\"mode\":\"take\"}"
+            assert seen[1].starts_with("com.superlogical.terminal.resize ")
+            assert seen[2] == "com.superlogical.terminal.write {\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}"
+            result?
+        }
+        assert outcome is .Continue
+        assert !brex.splits.Splits.has_unsent_keys(live.splits)
+    }
+}
+
+test "a whole pass takes over the terminal when it is clicked" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let win = ui.Window.open(300.0, 160.0, "pass take click", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        assert win.post_event(ui.engine.EV_RESIZE, 0u32, brex.input.fixed(300.0), brex.input.fixed(160.0))
+        assert win.post_event(ui.engine.EV_DOWN, 0u32, brex.input.fixed(30.0), brex.input.fixed(50.0))
+        assert win.post_event(ui.engine.EV_UP, 0u32, brex.input.fixed(30.0), brex.input.fixed(50.0))
+
+        let state = brex.window.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let (t, peer) = pass_terminal("b1", (24, 80))?
+        defer std.sys.Net.close_quiet(move peer)
+        test_clear_redraw(mut t)
+        let live = live_of(mut win, move state, move t, move brex.window.Watches { wakes: [] }, (300.0, 160.0))
+        defer live.splits.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let drawn_at = std.sys.Clock.now()
+
+        let outcome = scope {
+            let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                serve_until(server, "com.superlogical.terminal.resize")?
+            }
+            let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.session_pass(mut live, mut win, mut c, mut poll, mut shortcuts,
+                mut scene, mut input, mut drawn_at, [], test_open)
+            let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+                .Ok(seen) => seen,
+                .Err(_) => { assert false; let empty: Vec<str> = []; empty },
+            }
+            assert seen.len() == 2u64
+            assert seen[0] == "session.own_block {\"session_id\":\"s\",\"block_ids\":[\"b1\"],\"mode\":\"take\"}"
+            assert seen[1].starts_with("com.superlogical.terminal.resize ")
+            result?
+        }
+        assert outcome is .Continue
     }
 }
 
