@@ -310,6 +310,24 @@ pub enum LoadResult {
     Refused { code: str, message: str },
 }
 
+/// Sends a held-back size without waiting for the resize interval, as leaving the session does.
+pub fn Terminal.flush_size(mut t: Terminal, mut rex: brex.rex.Control, now: u64)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    if t.ended || !t.fit.waiting() { return }
+    let .Some(size) = t.fit.window else { return }
+    t.fit.asked = .Some(size)
+    t.fit.asked_at = now
+
+    // Leaving goes on even if Rex refuses this block; another client may own it.
+    let _ = try {
+        rex.resize(t.session, t.block, size)?
+        true
+    } catch {
+        brex.rex.Error.Refused { .. } => false,
+        e => fail e,
+    }
+}
+
 /// Writes the keys waiting in the terminal, ignoring bytes that are not text.
 priv fn write_keys(mut t: Terminal, mut rex: brex.rex.Control) -> ()
     needs { std.sys.Net, std.sys.Random }
@@ -928,6 +946,14 @@ priv fn test_fit_window(mut f: Fit, window: Option<brex.rex.Size>) {
     f.window = window
 }
 
+priv fn test_set_fit(mut t: Terminal, window: brex.rex.Size) { t.fit.window = .Some(window) }
+
+priv fn test_fit_waiting(t: Terminal) -> bool { t.fit.waiting() }
+
+priv fn test_set_ended(mut t: Terminal, ended: bool) { t.ended = ended }
+
+priv fn test_fit_ask(t: Terminal) -> (Option<brex.rex.Size>, u64) { (t.fit.asked, t.fit.asked_at) }
+
 /// Test-only access to what a terminal received, so tests outside this module never touch fields.
 priv fn test_feed(mut t: Terminal, text: str) { t.pane.term.feed_str(text) }
 
@@ -1144,6 +1170,39 @@ test "asks for the window's size once, and not too often while it changes" {
     assert fit.next(false, 3).size is .None && fit.waiting()
     assert fit.next(false, 3 + brex.terminal.RESIZE_NS).size == .Some(size_of(101, 30))
     assert !fit.waiting()
+}
+
+test "leaving sends a held-back size only while the program runs" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let pane = brex.older.new_pane(4, 12)
+        let aged = brex.older.opened(pane)
+        let scroll = brex.terminal.test_scrollback(aged, .None, brex.scrollbar.Scale { rows: 0, bytes: 0 })
+        let t = test_terminal_with(move pane, move scroll)?
+        defer t.close()
+        let waiting = size_of(100, 30)
+        brex.terminal.test_set_fit(mut t, waiting)
+        assert brex.terminal.test_fit_waiting(t)
+
+        brex.terminal.test_set_ended(mut t, true)
+        let (ended_c, ended_server) = test_replies([ok(1, "{}")])?
+        defer std.sys.Net.close_quiet(move ended_server)
+        defer ended_c.close()
+        brex.terminal.Terminal.flush_size(mut t, mut ended_c, 5)?
+        assert brex.terminal.test_fit_waiting(t)
+        assert ended_c.next_id == 1u64
+
+        brex.terminal.test_set_ended(mut t, false)
+        let (c, server) = test_replies([ok(1, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        brex.terminal.Terminal.flush_size(mut t, mut c, 5)?
+        assert !brex.terminal.test_fit_waiting(t)
+        let (asked, asked_at) = brex.terminal.test_fit_ask(t)
+        assert asked == .Some(waiting) && asked_at == 5u64
+        let .Some(sent) = next_frame(server) else { assert false; return }
+        assert sent.method == "com.superlogical.terminal.resize"
+        assert std.json.encode(sent.payload) == "{\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{\"columns\":100,\"rows\":30,\"cell_width_px\":8,\"cell_height_px\":16}}"
+    }
 }
 
 test "takes the terminal over only when used, and only while it doesn't fit" {
