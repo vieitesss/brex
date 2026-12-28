@@ -303,6 +303,22 @@ pub enum LoadResult {
     Refused { code: str, message: str },
 }
 
+/// Writes the keys waiting in the terminal, ignoring bytes that are not text.
+priv fn write_keys(mut t: Terminal, mut rex: brex.rex.Control) -> ()
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    if t.keys.is_empty() { return () }
+    let text: Option<str> = try {
+        .Some(t.keys.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match text {
+        .Some(keys) => rex.write(t.session, t.block, keys)?,
+        .None => {}
+    }
+}
+
 /// Makes one loading pass, fits the terminal, then sends the keys and clears them.
 pub fn Terminal.load_and_type(mut t: Terminal, mut rex: brex.rex.Control, reported: bool, now: u64) -> LoadResult
     needs { std.sys.Net, std.sys.Random }
@@ -316,17 +332,22 @@ pub fn Terminal.load_and_type(mut t: Terminal, mut rex: brex.rex.Control, report
         if ask.own { rex.own(t.session, t.block, false)? }
         if ask.size is .Some(size) { rex.resize(t.session, t.block, size)? }
 
-        if !t.keys.is_empty() {
-            let text: Option<str> = try {
-                .Some(t.keys.to_str()?)
-            } catch {
-                std.Malformed { .. } => .None,
-            }
-            match text {
-                .Some(keys) => rex.write(t.session, t.block, keys)?,
-                .None => {}
-            }
-        }
+        write_keys(mut t, mut rex)?
+        .Done
+    } catch {
+        brex.rex.Error.Refused { code, message } => .Refused { code, message },
+        e => fail e,
+    }
+    result
+}
+
+/// Sends the keys waiting in the terminal and clears them, without loading or fitting.
+pub fn Terminal.type_queued(mut t: Terminal, mut rex: brex.rex.Control) -> LoadResult
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    defer t.keys.clear()
+    let result = try {
+        write_keys(mut t, mut rex)?
         .Done
     } catch {
         brex.rex.Error.Refused { code, message } => .Refused { code, message },
