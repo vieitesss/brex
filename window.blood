@@ -297,19 +297,6 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
     .Continue
 }
 
-/// Pulls control events, rereads the view once when they are newer, and follows it.
-priv fn follow_control(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll, mut input: Input,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
-    fails { brex.rex.Error } {
-    rex.pull(mut poll)?
-    live.state.view = match sync_events(mut rex, live.state.session, live.state.view)? {
-        .Some(seen) => seen,
-        .None => return .Gone,
-    }
-    follow_view(mut live, mut win, mut rex, mut input, open)?
-}
-
 priv enum SplitsStep {
     Done,
     Refresh(brex.rex.SessionView, Vec<str>),
@@ -440,28 +427,34 @@ priv enum WindowNext {
 priv fn run_session_next(session: str, session_label: str, path: str, mut win: ui.Window,
     mut rex: brex.rex.Control, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
     mut poll: brex.rex.ControlPoll, window_seen: bool, from: SessionFrom,
-    faces: brex.terminal.StyleFaces,
-    mut picker: brex.session_picker.OpenPicker, mut input: Input, mut scene: ui.Scene<Nothing>,
+    mut shell: Shell, mut scene: ui.Scene<Nothing>,
     move pending: Vec<brex.rex.ClientAction>) -> WindowNext
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
+    let state = SessionState {
+        path: path.clone(),
+        session: session.clone(),
+        label: session_label.clone(),
+        view: view.clone(),
+        shown: "",
+    }
     let overlay: Option<brex.session_picker.OpenPicker> = .None
     let outcome = try {
-        run_session(session_label, path, mut win, mut rex, session, view,
-            mut shortcuts, mut poll, window_seen, faces, mut input, mut overlay, move pending)?
+        run_session(move state, mut win, mut rex, mut shortcuts, mut poll, window_seen,
+            shell.faces, mut shell.input, mut overlay, move pending)?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             if from is .Named {
                 fail brex.rex.Error.Refused { code, message }
             }
-            enter_full_picker(mut picker, mut win, mut rex, .Some(session.clone()), brex.session_picker.LeftSession.Detach, input.size().1)?
-            picker.refuse("open", code, message, input.size().1)
-            picker.resize(mut scene, input.size())
+            enter_full_picker(mut shell.picker, mut win, mut rex, .Some(session.clone()), brex.session_picker.LeftSession.Detach, shell.input.size().1)?
+            shell.picker.refuse("open", code, message, shell.input.size().1)
+            shell.picker.resize(mut scene, shell.input.size())
             return WindowNext.Picker
         }
         e => fail e,
     }
-    next_from_outcome(mut win, mut rex, mut picker, mut scene, session, mut overlay, input.size(), outcome)?
+    next_from_outcome(mut win, mut rex, mut shell.picker, mut scene, session, mut overlay, shell.input.size(), outcome)?
 }
 
 priv fn next_from_outcome(mut win: ui.Window, mut rex: brex.rex.Control,
@@ -743,9 +736,9 @@ priv fn session_size(mut win: ui.Window, terminal: brex.terminal.Terminal, windo
 
 /// Follows one session in the app window until the app window closes or the session ends.
 /// Keeps `overlay` as its open picker, if any; `input` holds the app window's size.
-priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: brex.rex.Control,
-    session: str, view: brex.rex.SessionView, mut shortcuts: brex.actions.Shortcuts,
-    mut poll: brex.rex.ControlPoll, window_seen: bool, faces: brex.terminal.StyleFaces, mut input: Input,
+priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.rex.Control,
+    mut shortcuts: brex.actions.Shortcuts, mut poll: brex.rex.ControlPoll, window_seen: bool,
+    faces: brex.terminal.StyleFaces, mut input: Input,
     mut overlay: Option<brex.session_picker.OpenPicker>, move pending: Vec<brex.rex.ClientAction>) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error } {
@@ -754,13 +747,6 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     input.reset_session()
     if window_seen { input.mark_reported() }
 
-    let state = SessionState {
-        path: path.clone(),
-        session: session.clone(),
-        label: session_label.clone(),
-        view: view.clone(),
-        shown: "",
-    }
     let first: FirstStart = if window_seen {
         state.view = open_first_tab(mut rex, state.session, state.view)?
         FirstStart.OpenWithoutTerminalSize
@@ -801,7 +787,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
 
     // Registered after the blocks, so its defer closes the wakes before the streams.
     defer live.watches.clear()
-    // The bar needs its width before the first follow_control updates its tabs; nothing is drawn yet.
+    // The bar needs its width before the first follow_view updates its tabs; nothing is drawn yet.
     let _ = brex.tabbar.State.resize(mut live.state.tabs_bar, window.0)
 
     match preopened {
@@ -848,7 +834,12 @@ priv fn follow_and_service(
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
-    match follow_control(mut live, mut win, mut rex, mut poll, mut input, open)? {
+    rex.pull(mut poll)?
+    live.state.view = match sync_events(mut rex, live.state.session, live.state.view)? {
+        .Some(seen) => seen,
+        .None => return .Gone,
+    }
+    match follow_view(mut live, mut win, mut rex, mut input, open)? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -891,19 +882,6 @@ priv fn wait_ms(live: Live, drained: bool, changed: bool, now: u64) -> u64 {
     } else {
         brex.splits.Splits.loop_wait(live.splits, brex.terminal.LoopWait { drained, changed }, now)
     }
-}
-
-/// Waits for keys, the mouse, more output, or the cursor's next blink, then runs the events.
-priv fn wait_for_input(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control,
-    mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, mut input: Input,
-    now: u64, changed: bool, drained: bool,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
-    fails { brex.rex.Error } {
-    let wait = wait_ms(live, drained, changed, now)
-    input.poll(win, wait)
-    brex.splits.Splits.begin_events(mut live.splits)
-    drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, std.sys.Clock.now(), open)?
 }
 
 /// One pass of the session loop: run queued actions, follow the view, read output, draw, wait for
@@ -951,8 +929,9 @@ priv fn session_pass(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contr
     }
 
     // 4. Wait for keys, the mouse, more output, or the cursor's next blink.
-    match wait_for_input(mut live, mut win, mut rex, mut shortcuts, mut scene, mut input,
-        drawn.now, drawn.changed, output.drained, open)? {
+    input.poll(win, wait_ms(live, output.drained, drawn.changed, drawn.now))
+    brex.splits.Splits.begin_events(mut live.splits)
+    match drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, std.sys.Clock.now(), open)? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -1285,35 +1264,8 @@ priv fn focus_clicked_block(mut live: Live, mut win: ui.Window, mut rex: brex.re
     .Continue
 }
 
-/// Serves other clients' perform requests one at a time, applying what each action changes.
-priv fn drain_performs(
-    mut live: Live,
-    mut win: ui.Window,
-    mut input: Input,
-    mut shortcuts: brex.actions.Shortcuts,
-    mut scene: ui.Scene<Nothing>,
-    mut rex: brex.rex.Control,
-    now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt,
-) -> SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
-    fails { brex.rex.Error } {
-    loop {
-        let pending = rex.take_performs()
-        if pending.is_empty() { return .Continue }
-        for request in pending {
-            let effect = brex.actions.serve_perform(mut rex, live.state.session, live.state.view, shortcuts, request)?
-            match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open)? {
-                .Continue => {}
-                outcome => return outcome,
-            }
-        }
-    }
-}
-
 /// Brings shortcuts up to date, feeds back abandoned keys, and serves pending perform requests.
 priv fn service_rex(
-
     mut live: Live,
     mut win: ui.Window,
     mut input: Input,
@@ -1329,7 +1281,17 @@ priv fn service_rex(
     if live.overlay is .None {
         feed_released(mut input, mut win, mut live.splits, released, now)
     }
-    drain_performs(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, now, open)?
+    loop {
+        let pending = rex.take_performs()
+        if pending.is_empty() { return .Continue }
+        for request in pending {
+            let effect = brex.actions.serve_perform(mut rex, live.state.session, live.state.view, shortcuts, request)?
+            match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open)? {
+                .Continue => {}
+                outcome => return outcome,
+            }
+        }
+    }
 }
 
 /// Loads the fit and types earlier keys before an action.
@@ -4008,6 +3970,13 @@ priv fn click_session_tab(view: SessionView, window: (f32, f32), input_at: (f32,
     let bindings: Vec<brex.keys.Binding> = []
     let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
     let overlay: Option<brex.session_picker.OpenPicker> = .None
+    let state = brex.window.SessionState {
+        path: "/work",
+        session: "s",
+        label: "dev",
+        view: view.clone(),
+        shown: "",
+    }
     let faces = brex.terminal.StyleFaces.install(mut win,
         brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
     let (outcome, seen) = scope {
@@ -4015,7 +3984,7 @@ priv fn click_session_tab(view: SessionView, window: (f32, f32), input_at: (f32,
             serve_replies_within(server, replies, TEST_SERVER_WAIT_NS)?
         }
         let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.run_session(
-            "dev", "/work", mut win, mut c, "s", view, mut shortcuts, mut poll, true,
+            move state, mut win, mut c, mut shortcuts, mut poll, true,
             faces, mut input, mut overlay, [])
         let seen = match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
             .Ok(seen) => seen,
