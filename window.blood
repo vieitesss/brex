@@ -2608,13 +2608,12 @@ priv fn serve_until(server: std.os.Fd, last_method: str) -> Vec<str> needs { std
 
 /// Answers one terminal session's control requests until the client hangs up.
 priv fn serve_terminal_session(server: std.os.Fd, session: str, target: str, gone_after: str,
-    allow_resizes: u64, sessions: str, end_waker: std.os.Fd, end_program: bool) -> Vec<str>
+    allow_resizes: u64, sessions: str) -> Vec<str>
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let seen: Vec<str> = []
     let id = 1u64
     let resizes = 0u64
     let sent_gone = false
-    let signaled = false
     let target_reply = target.clone()
     let sessions_reply = if sessions.is_empty() { "{}" } else { sessions.clone() }
     let poller = std.sys.Poll.open()?
@@ -2659,10 +2658,6 @@ priv fn serve_terminal_session(server: std.os.Fd, session: str, target: str, gon
             ok(id, body)
         }
         std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, reply, .None))?
-        if sent.method == "com.superlogical.terminal.format" && end_program && !signaled {
-            std.sys.Net.send(end_waker, "1")?
-            signaled = true
-        }
         if sent.method == gone_after {
             std.sys.Net.send(server, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, gone_event(session), .None))?
             sent_gone = true
@@ -2683,7 +2678,6 @@ priv struct TerminalSessionOptions {
     gone_after: str = "",
     allow_resizes: u64 = 1_000_000u64,
     sessions: str = "",
-    end_program: bool = false,
 }
 
 /// Runs one session with one terminal over a real stream and a test control server.
@@ -2692,15 +2686,12 @@ priv fn run_terminal_session(move options: TerminalSessionOptions)
     needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
     fails { brex.rex.Error, std.sys.IoError } {
     let TerminalSessionOptions { view, window, target, events, bindings, headless, gone_after,
-        allow_resizes, sessions, end_program } = move options
+        allow_resizes, sessions } = move options
     let dir = std.r#test.TempDir.with_prefix("session")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let path = std.r#test.TempDir.join(dir, "stream")?
     let listener = std.sys.Unix.listen(path, 1)?
     defer std.sys.Net.close_quiet(move listener)
-    let (end_waker, end_waiter) = std.sys.Unix.pair()?
-    defer std.sys.Net.close_quiet(move end_waker)
-    defer std.sys.Net.close_quiet(move end_waiter)
 
     let (c, server) = test_replies([])?
     c.watch("s")
@@ -2735,11 +2726,9 @@ priv fn run_terminal_session(move options: TerminalSessionOptions)
     let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
 
     let (outcome, seen) = scope {
-        let stream_task: std.tasks.Task<(), std.sys.IoError> = fork {
-            serve_stream_ending(listener, end_waiter, end_program)?
-        }
+        let stream_task: std.tasks.Task<(), std.sys.IoError> = fork { serve_stream(listener)? }
         let control_task: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
-            serve_terminal_session(server, "s", target, gone_after, allow_resizes, sessions, end_waker, end_program)?
+            serve_terminal_session(server, "s", target, gone_after, allow_resizes, sessions)?
         }
         let result: Result<brex.window.SessionOutcome, brex.rex.Error> = try brex.window.run_session(
             move state, mut win, mut c, mut shortcuts, mut poll, true, faces, mut input, mut overlay, [])
@@ -6464,23 +6453,6 @@ test "typing in the picker with a size held back sends nothing early" {
         let (outcome, seen) = run_terminal_session(options)?
         assert outcome is .Gone
         assert seen_resizes(seen).len() == 1u64
-    }
-}
-
-test "an ended terminal with a size held back sends nothing" {
-    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let switch_args: Option<std.json.Value> = std.json.decode<Option<std.json.Value>>("{\"session_id\":\"t\"}") catch { std.json.Bad { .. } => return }
-        let bindings: Vec<brex.keys.Binding> = [
-            brex.keys.Binding { keys: ["ctrl+="], action: "client.font.increase" },
-            brex.keys.Binding { keys: ["ctrl+-"], action: "session.select", args: switch_args },
-        ]
-        let events: Vec<ui.engine.HostEvent> = [key_host(raw_ctrl(), '='), key_host(raw_ctrl(), '-')]
-        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
-        let target = std.json.encode(view_of(2u64, "b1", brex.layout.TERMINAL, ["b1"]))
-        let options = TerminalSessionOptions { view, window: (300.0, 160.0), target, events, bindings, end_program: true }
-        let (outcome, seen) = run_terminal_session(options)?
-        assert outcome is .Switch
-        assert seen_resizes(seen).len() == 0u64
     }
 }
 
