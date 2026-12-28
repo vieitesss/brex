@@ -50,5 +50,9 @@ Preconditions:
 - The copy step needs `SELECTME` at y 648, the row above the prompt when the screen is full. Check
   `$d shot` if the clipboard is wrong.
 - The shell is the account's login shell with an empty config and the prompt `$ `.
+- `$d key` with an icon character such as U+E0B0 shows `<b0>` in zsh's line editor. Print icons
+  with `printf` and its `\u` escape: `$d key "printf '\ue0b0\n'" -k Return`.
+- The private home has no fontconfig unless `$d up --user-fonts` was used; `up` prints the
+  `monospace` font it resolved and records it in `revision.txt`.
 - The font keys change only terminal text; the tab bar, block labels and session picker keep their
   size. The size is per app window and not saved, so a newly opened brex window starts at 13.
