@@ -2346,7 +2346,9 @@ test "the session name follows the title, the program, and a switched session" {
         defer live.splits.close()
         brex.window.update_title(mut live.state, mut win, mut live.splits)
         let dev_w = win.measure_text("dev", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
-        assert bar_texts(live.state.tabs_bar).contains("dev")
+        let dev_drawn = bar_drawn(live.state.tabs_bar)
+        assert dev_drawn.texts.contains("dev")
+        assert dev_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, dev_w).name_w
         assert dev_w > 0.0
         assert brex.splits.Splits.needs_redraw(live.splits)
 
@@ -2354,7 +2356,9 @@ test "the session name follows the title, the program, and a switched session" {
         let _ = test_splits_with_terminal(mut live.splits, "b1", |mut t: brex.terminal.Terminal| test_set_program_title(mut t, "vim"))
         brex.window.update_title(mut live.state, mut win, mut live.splits)
         assert live.state.shown == "vim — dev · tab 1/1 · block 1/1"
-        assert bar_texts(live.state.tabs_bar).contains("dev")
+        let program_drawn = bar_drawn(live.state.tabs_bar)
+        assert program_drawn.texts.contains("dev")
+        assert program_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, dev_w).name_w
         assert !brex.splits.Splits.needs_redraw(live.splits)
 
         let switched = SessionView {
@@ -2385,7 +2389,9 @@ test "the session name follows the title, the program, and a switched session" {
         }
         brex.window.update_title(mut next, mut win, mut live.splits)
         let notes_w = win.measure_text("notes", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
-        assert bar_texts(next.tabs_bar).contains("notes")
+        let notes_drawn = bar_drawn(next.tabs_bar)
+        assert notes_drawn.texts.contains("notes")
+        assert notes_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, notes_w).name_w
         assert notes_w > dev_w
         assert brex.splits.Splits.needs_redraw(live.splits)
 
@@ -2405,8 +2411,11 @@ test "the session name follows the title, the program, and a switched session" {
             shown: "",
             tabs_bar: empty_bar(300.0, 0.0),
         }
+        let scratch_w = win.measure_text("scratch", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
         brex.window.update_title(mut fallback, mut win, mut live.splits)
-        assert bar_texts(fallback.tabs_bar).contains("scratch")
+        let scratch_drawn = bar_drawn(fallback.tabs_bar)
+        assert scratch_drawn.texts.contains("scratch")
+        assert scratch_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, scratch_w).name_w
         assert brex.splits.Splits.needs_redraw(live.splits)
     }
 }
@@ -3429,7 +3438,12 @@ priv fn window_bar(view: SessionView, window_w: f32, name_text_w: f32) -> brex.t
     bar
 }
 
-priv fn bar_texts(state: brex.tabbar.State) -> Vec<str> needs { ui.WindowHost } {
+priv struct DrawnBar {
+    texts: Vec<str>,
+    first_tab_x: f32,
+}
+
+priv fn bar_drawn(state: brex.tabbar.State) -> DrawnBar needs { ui.WindowHost } {
     let fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
     let bg = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
     let win = ui.Window.open(600.0, 100.0, "window-bar-drawn", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
@@ -3444,14 +3458,23 @@ priv fn bar_texts(state: brex.tabbar.State) -> Vec<str> needs { ui.WindowHost } 
     let fb = ui.engine.FrameBuffers.new()
     fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
     ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
-    let out: Vec<str> = []
+    let texts: Vec<str> = []
     let bytes = scene.slab.v.decl.bytes.view_of()
     for run in fb.runs {
         let from = run.byte_off.to_u64()
         let to = from + run.byte_len.to_u64()
-        out.push(std.text.from_utf8_lossy(bytes[from..to]))
+        texts.push(std.text.from_utf8_lossy(bytes[from..to]))
     }
-    out
+    let viewport_id = ui.Id.root().child("brex_tabbar").child("brex_tab_viewport")
+    let first_tab_x: f32 = match scene.rect_of(viewport_id) {
+        .Some(r) => r.x,
+        .None => { assert false; 0.0f32 }
+    }
+    DrawnBar { texts, first_tab_x }
+}
+
+priv fn bar_texts(state: brex.tabbar.State) -> Vec<str> needs { ui.WindowHost } {
+    bar_drawn(state).texts
 }
 
 priv fn take_in(mut t: brex.terminal.Terminal, mut bar: brex.tabbar.State,
@@ -4441,6 +4464,8 @@ test "a window resize reveals the active tab" {
 
         let _ = take_pointer_bar(mut t, mut bar, (300.0, 160.0), [resize_event(300.0, 160.0)])
         assert bar_texts(bar).contains("tab 4")
+        assert !bar_texts(bar).contains("tab 3")
+        assert bar_texts(bar).contains("tab 6")
         assert !bar_texts(bar).contains("tab 1")
         assert t.needs_redraw()
         assert !test_used(t)
@@ -4461,12 +4486,16 @@ test "a height-only window resize reveals the active tab" {
         let view = tabs_view(1u64, "w6", ids)
         let bar = window_bar(view, 300.0, 0.0)
         assert bar_texts(bar).contains("tab 4")
+        assert !bar_texts(bar).contains("tab 3")
+        assert bar_texts(bar).contains("tab 6")
         assert brex.tabbar.State.wheel(mut bar, brex.input.Wheel.Steps(-3i64))
         assert bar_texts(bar).contains("tab 1")
 
         test_clear_redraw(mut t)
         let _ = take_pointer_bar(mut t, mut bar, (300.0, 160.0), [resize_event(300.0, 200.0)])
         assert bar_texts(bar).contains("tab 4")
+        assert !bar_texts(bar).contains("tab 3")
+        assert bar_texts(bar).contains("tab 6")
         assert !bar_texts(bar).contains("tab 1")
         assert t.needs_redraw()
         assert !test_used(t)
@@ -4653,6 +4682,8 @@ test "closing the picker after a resize brings the active tab into view" {
         assert live.overlay is .None
         assert input.size() == (300.0, 160.0)
         assert bar_texts(live.state.tabs_bar).contains("tab 4")
+        assert !bar_texts(live.state.tabs_bar).contains("tab 3")
+        assert bar_texts(live.state.tabs_bar).contains("tab 6")
         assert !bar_texts(live.state.tabs_bar).contains("tab 1")
         assert test_splits_with_terminal(mut live.splits, "b6", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.needs_redraw(t)) == .Some(true)
     }
@@ -4681,8 +4712,11 @@ test "closing the picker without a resize keeps the tab strip scroll" {
         let view = tabs_view(1u64, "w6", ids)
         let bar = window_bar(view, 300.0, 0.0)
         assert bar_texts(bar).contains("tab 4")
+        assert !bar_texts(bar).contains("tab 3")
+        assert bar_texts(bar).contains("tab 6")
         assert brex.tabbar.State.wheel(mut bar, brex.input.Wheel.Steps(-1i64))
         assert bar_texts(bar).contains("tab 3")
+        assert !bar_texts(bar).contains("tab 2")
         let state = brex.window.SessionState {
             path: "/work",
             session: "s",
@@ -4708,6 +4742,7 @@ test "closing the picker without a resize keeps the tab strip scroll" {
             .None => assert false,
         }
         assert bar_texts(live.state.tabs_bar).contains("tab 3")
+        assert !bar_texts(live.state.tabs_bar).contains("tab 2")
 
         input.script([shortcut])
         let closed = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, gone_open)?
