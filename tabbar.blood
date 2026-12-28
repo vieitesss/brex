@@ -31,6 +31,16 @@ priv const EDGE_W: f32 = 24.0
 priv const SCROLL_STEP_NS: u64 = 250_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 
+/// How much of the text's colour a folder keeps over the tab behind it.
+priv const DIM_MIX: f32 = 0.6
+
+/// The text styles of a tab's name: the name itself, and a folder after it.
+@derive(Copy)
+priv struct NameStyles {
+    name: ui.StyleId,
+    folder: ui.StyleId,
+}
+
 /// What the pointer is over in the tab bar.
 @derive(Copy, Eq)
 priv enum Target {
@@ -91,6 +101,7 @@ pub struct State {
     carry: f32 = 0.0,
     height: f32 = HEIGHT,
     drag: Option<Drag> = .None,
+    names: Vec<(str, brex.names.TabName)> = [],
 }
 
 pub fn State.new() -> State { State {} }
@@ -213,6 +224,22 @@ priv fn State.hover(s: State) -> Target {
         .Some((x, y)) => hit(m, x, y),
         .None => .None,
     }
+}
+
+/// Sets what each tab is called, by window ID, saying whether drawing is needed. It moves
+/// nothing: tabs share the width whatever they are called.
+pub fn State.set_tab_names(mut s: State, names: Vec<(str, brex.names.TabName)>) -> bool {
+    if s.names == names { return false }
+    s.names = names.clone()
+    true
+}
+
+/// A tab's name, or its label until it has one.
+priv fn State.tab_name(s: State, tab: brex.layout.Tab) -> brex.names.TabName {
+    for (window_id, name) in s.names {
+        if window_id == tab.window_id { return name.clone() }
+    }
+    brex.names.TabName.Text(tab.label.clone())
 }
 
 /// Sets the session name and measured text width, saying whether drawing is needed.
@@ -520,7 +547,7 @@ pub fn pane_height(window_h: f32, height: f32) -> f32 {
     std.num.max(0.0, window_h - height)
 }
 
-/// Draws the session name, the visible tabs, cutting long labels, marking the active and
+/// Draws the session name, the visible tabs, cutting long names, marking the active and
 /// hovered ones, and keeping `+`.
 pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v: ui.View<Msg>) {
     let font = ui.Font.sized(font_size, ui.FACE_MONO)
@@ -549,6 +576,10 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v
     let active_text = v.style(ui.Style.plain().with_color(fg).with_font(font))
     let quiet_text = v.style(ui.Style.plain().with_color(quiet_fg).with_font(font))
     let plus_text = v.style(ui.Style.plain().with_color(fg).with_font(font))
+    let active_dim = ui.Color.over_srgb(active_bg, fg, DIM_MIX)
+    let quiet_dim = ui.Color.over_srgb(bar_bg, quiet_fg, DIM_MIX)
+    let active_names = NameStyles { name: active_text, folder: v.style(ui.Style.plain().with_color(active_dim).with_font(font)) }
+    let quiet_names = NameStyles { name: quiet_text, folder: v.style(ui.Style.plain().with_color(quiet_dim).with_font(font)) }
 
     v.row("brex_tabbar", ui.Box { style: bar_style, h: ui.Sizing.Fixed { pt: state.height } }, { mut v =>
         if m.name_w > 0.0 {
@@ -586,7 +617,7 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v
                     let tab_style = if is_hovered {
                         if tab.active { active_hover_tab } else { hover_tab }
                     } else if tab.active { active_tab } else { quiet_tab }
-                    let text_style = if tab.active { active_text } else { quiet_text }
+                    let names = if tab.active { active_names } else { quiet_names }
                     let gap = match lifted {
                         .Some((home, _, _)) => ix == home,
                         .None => false,
@@ -598,8 +629,9 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v
                         align: ui.Align.Center,
                     }, { mut v =>
                         if !gap {
-                            let label = fit_label(mut v, tab.label, inner, font)
-                            v.text("brex_tab_label", label, text_style)
+                            let (name, folder) = fit_name(mut v, State.tab_name(state, tab), inner, font)
+                            v.text("brex_tab_label", name, names.name)
+                            if !folder.is_empty() { v.text("brex_tab_folder", folder, names.folder) }
                         }
                     })
                 }
@@ -609,7 +641,7 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v
                 let tab = state.tabs[home]
                 // Its fill has to hide the tabs under it.
                 let tab_style = if tab.active { active_hover_tab } else { hover_tab }
-                let text_style = if tab.active { active_text } else { quiet_text }
+                let names = if tab.active { active_names } else { quiet_names }
                 v.row("brex_tab_over", ui.Box.fill(), { mut v =>
                     v.spacer("brex_tab_before", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fill)
                     v.row("brex_tab_dragged", ui.Box {
@@ -618,8 +650,9 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v
                         h: ui.Sizing.Fill,
                         align: ui.Align.Center,
                     }, { mut v =>
-                        let label = fit_label(mut v, tab.label, inner, font)
-                        v.text("brex_tab_dragged_label", label, text_style)
+                        let (name, folder) = fit_name(mut v, State.tab_name(state, tab), inner, font)
+                        v.text("brex_tab_dragged_label", name, names.name)
+                        if !folder.is_empty() { v.text("brex_tab_dragged_folder", folder, names.folder) }
                     })
                 })
             }
@@ -637,6 +670,39 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, mut v
             })
         }
     })
+}
+
+/// A tab's name as it fits in `width` points: the name, then the folder after it, if any. The
+/// folder is cut from its start, and goes altogether before the program is cut.
+priv fn fit_name<Msg>(mut v: ui.View<Msg>, name: brex.names.TabName, width: f32, font: ui.Font) -> (str, str) {
+    match name {
+        .Text(text) => (fit_label(mut v, text, width, font), ""),
+        .Program { program, folder } => {
+            let folder = folder ?? return (fit_label(mut v, program, width, font), "")
+            let room = width - v.measure_text(program, font)
+            let tail = fit_tail(mut v, "${brex.names.FOLDER_GAP}$folder", room, font)
+            if tail.is_empty() { return (fit_label(mut v, program, width, font), "") }
+            (program.clone(), tail)
+        }
+    }
+}
+
+/// `text` if it fits in `width` points, else the gap, an ellipsis and the longest end of the
+/// folder that fits, or nothing when none of it does.
+priv fn fit_tail<Msg>(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) -> str {
+    if v.measure_text(text, font) <= width { return text.clone() }
+
+    let dots = "${brex.names.FOLDER_GAP}…"
+    let room = width - v.measure_text(dots, font)
+    let at = brex.names.FOLDER_GAP.len()
+    while at < text.len() {
+        at += std.text.decode_char(text, at).len
+        if at < text.len() && v.measure_text(text[at..text.len()], font) <= room {
+            let end = text[at..text.len()]
+            return "$dots$end"
+        }
+    }
+    ""
 }
 
 /// The longest prefix of `text` that fits in `width` points, with an ellipsis when it is cut.
@@ -1701,4 +1767,45 @@ test "a dragged tab is drawn on top, with a gap where it will land" {
         for text in drawn_texts(bar) { order.push(text) }
         assert order == "0231+"
     }
+}
+
+/// The texts a bar `width` points wide draws for one tab running `program`.
+priv fn program_texts(program: str, width: f32) -> Vec<str> needs { ui.WindowHost } {
+    let bar = bar_for(view_of_ids(.Some("w0"), ["w0"]), width, 0.0)
+    let name = brex.names.TabName.Program { program: program.clone(), folder: .Some("~/code/some/deeper/app") }
+    let _ = State.set_tab_names(mut bar, [("w0", name)])
+    drawn_texts(bar)
+}
+
+test "a running program shows with its folder, cut from its start before the program is" {
+    provide { ui.WindowHost } {
+        let wide = program_texts("nvim", 300.0)
+        assert wide.contains("nvim") && wide.contains(" ~/code/some/deeper/app")
+
+        let narrow = program_texts("nvim", 160.0)
+        assert narrow.contains("nvim")
+        assert narrow.any { t => t.starts_with(" …") && t.ends_with("/app") }
+
+        let narrower = program_texts("nvim", 90.0)
+        assert narrower.contains("nvim") && narrower.all { t => !t.contains("app") }
+
+        let tiny = program_texts("a-program-with-a-long-name", 90.0)
+        assert tiny.any { t => t.ends_with("…") && !t.contains("/") }
+    }
+}
+
+test "a name that changes doesn't move the tabs, scroll the bar or end a drag" {
+    let bar = bar_for(view_of_ids(.Some("w0"), ["w0", "w1", "w2", "w3", "w4", "w5"]), 300.0, 0.0)
+    let _ = State.scroll(mut bar, 1i64)
+    drag_to(mut bar, 100.0, 120.0)
+    let before = State.metrics(bar)
+    let held = State.lifted(bar)
+    assert before.first == 1u64 && held is .Some(_)
+
+    let long = brex.names.TabName.Text("a very long title that would not fit in any tab of the bar")
+    assert State.set_tab_names(mut bar, [("w0", long.clone()), ("w2", long.clone())])
+    let after = State.metrics(bar)
+    assert after.first == before.first && after.tab_w == before.tab_w
+    assert State.dragging(bar) && State.lifted(bar) == held
+    assert !State.set_tab_names(mut bar, [("w0", long.clone()), ("w2", long.clone())])
 }

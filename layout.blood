@@ -21,7 +21,6 @@ pub struct Tab {
 pub struct Focus {
     pub block_id: str,
     pub creator_name: str,
-    pub tab_label: str,
     pub tab_index: u64,
     pub tab_count: u64,
     pub block_index: u64,
@@ -68,10 +67,37 @@ priv fn auto_label(window: brex.rex.Window) -> bool {
     label.len() == prefix_len + suffix.len() && label[prefix_len..label.len()] == suffix
 }
 
-/// A tab's 1-based number when it has no name of its own, or Rex's automatic window name.
+/// The label a user gave the tab, which Rex's automatic window name isn't.
+pub fn user_label(window: brex.rex.Window) -> Option<str> {
+    if window.label != "" && !auto_label(window) { return .Some(window.label.clone()) }
+    .None
+}
+
+/// The tab's focused block, when it is a terminal.
+pub fn focused_terminal(window: brex.rex.Window) -> Option<str> {
+    let target = window.focused_block_id.clone() ?? return .None
+    let (_, creator_name) = locate(window, target) ?? return .None
+    if creator_name != TERMINAL { return .None }
+    .Some(target)
+}
+
+/// Every terminal block in the session.
+pub fn terminal_ids(view: brex.rex.SessionView) -> Vec<str> {
+    let out: Vec<str> = []
+    for window in view.windows ?? [] {
+        for layer in window.layers ?? [] {
+            for block in layer.blocks ?? [] {
+                if block.creator_name != TERMINAL { continue }
+                if block.block_id is .Some(id) { out.push(id.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// A tab's label, or its 1-based number when the user gave it none.
 fn tab_name(window: brex.rex.Window, index: u64) -> str {
-    if window.label != "" && !auto_label(window) { return window.label.clone() }
-    "${index}"
+    user_label(window) ?? "${index}"
 }
 
 /// Every tab in Rex's order, with its label and whether it is active.
@@ -132,7 +158,6 @@ pub fn focus(view: brex.rex.SessionView) -> Option<Focus> {
     .Some(Focus {
         block_id: target,
         creator_name,
-        tab_label: window.label.clone(),
         tab_index,
         tab_count,
         block_index,
@@ -140,12 +165,8 @@ pub fn focus(view: brex.rex.SessionView) -> Option<Focus> {
     })
 }
 
-/// The window title: the program's title if it set one, else the tab label.
-pub fn title(program_title: Option<str>, session: str, focused: Focus) -> str {
-    let name = match program_title {
-        .Some(text) => text,
-        .None => focused.tab_label,
-    }
+/// The window title: the active tab's name, the session, and the places of the tab and block.
+pub fn title(name: str, session: str, focused: Focus) -> str {
     "${name} — ${session} · tab ${focused.tab_index}/${focused.tab_count} · block ${focused.block_index}/${focused.block_count}"
 }
 
@@ -587,7 +608,6 @@ test "focus picks the active tab's block and counts every layer" {
     let focused = focus(view) ?? fail_test()
     assert focused.block_id == "c"
     assert focused.creator_name == "other"
-    assert focused.tab_label == "work"
     assert focused.tab_index == 2u64
     assert focused.tab_count == 2u64
     assert focused.block_index == 3u64
@@ -630,19 +650,6 @@ test "unnamed or auto-named tabs show their number and other labels stay" {
     assert tabs[2].label == "Window bbbb2222"
     assert tabs[3].label == "notes"
 
-    let focused = focus(view) ?? fail_test()
-    assert focused.tab_label == "Window bbbb2222"
-
-    let blank = brex.rex.SessionView {
-        active_window_id: .Some("w1"),
-        windows: .Some([brex.rex.Window {
-            window_id: "w1",
-            label: "",
-            focused_block_id: .Some("b1"),
-            layers: .Some([layer("tiled", [block("b1", TERMINAL)])]),
-        }]),
-    }
-    assert (focus(blank) ?? fail_test()).tab_label == ""
 }
 
 test "no windows means no focus, no blocks, and no tabs" {
@@ -671,20 +678,16 @@ test "blocks count in every window and layer" {
     assert total_blocks(view) == 4u64
 }
 
-test "the title uses the program title, else the tab label" {
+test "the title is the tab's name, the session, and the places of the tab and block" {
     let focused = Focus {
         block_id: "b",
         creator_name: TERMINAL.clone(),
-        tab_label: "work",
         tab_index: 2u64,
         tab_count: 3u64,
         block_index: 1u64,
         block_count: 2u64,
     }
-    let program: Option<str> = .Some("vim")
-    assert title(program, "dev", focused) == "vim — dev · tab 2/3 · block 1/2"
-    let none: Option<str> = .None
-    assert title(none, "dev", focused) == "work — dev · tab 2/3 · block 1/2"
+    assert title("vim", "dev", focused) == "vim — dev · tab 2/3 · block 1/2"
     assert focused.is_terminal()
 }
 
@@ -700,7 +703,6 @@ priv fn fail_test() -> Focus {
     Focus {
         block_id: "",
         creator_name: "",
-        tab_label: "",
         tab_index: 0u64,
         tab_count: 0u64,
         block_index: 0u64,

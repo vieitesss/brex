@@ -1,0 +1,337 @@
+/// What each tab is called: what is known about its terminals, and the choice of a name from it.
+namespace brex.names
+
+/// How long after taking Rex's news about the terminals brex takes it again. Names change no
+/// more often than this, however often a program sets its title.
+priv const GAP_NS: u64 = 100_000_000
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// Between a program and its folder.
+pub const FOLDER_GAP: str = " "
+
+/// The most characters of a program's title we keep.
+priv const TITLE_MAX: u64 = 256
+
+priv const DEL: u32 = 0x7F
+priv const LAST_C1: u32 = 0x9F
+priv const LINE_SEPARATOR: u32 = 0x2028
+priv const PARAGRAPH_SEPARATOR: u32 = 0x2029
+
+/// What a tab is called.
+@derive(Eq, std.Show)
+pub enum TabName {
+    Text(str),
+    /// The program running in the tab, and the folder it is in.
+    Program { program: str, folder: Option<str> },
+}
+
+/// The name as one line of plain text.
+pub fn TabName.text(n: TabName) -> str {
+    match n {
+        .Text(text) => text.clone(),
+        .Program { program, folder } => match folder {
+            .Some(folder) => "$program$FOLDER_GAP$folder",
+            .None => program.clone(),
+        },
+    }
+}
+
+/// What Rex has said about one terminal.
+priv struct Facts {
+    title: str = "",
+    owner: Option<brex.rex.Owner> = .None,
+    foreground: Option<brex.rex.Process> = .None,
+    /// The processes that started the foreground one, nearest first.
+    ancestors: Vec<brex.rex.Process> = [],
+    home: str = "",
+}
+
+/// The first of: the label the user gave the tab, the title of the program in its focused
+/// terminal, that program and its folder, the tab's number.
+priv fn choose(label: Option<str>, facts: Option<Facts>, number: u64) -> TabName {
+    if label is .Some(given) { return .Text(given.clone()) }
+    let known = facts ?? return .Text("$number")
+
+    if !known.title.is_empty() && !left_behind(known) { return .Text(known.title.clone()) }
+
+    let process = known.foreground.clone() ?? return .Text("$number")
+    let program = program_name(process)
+    if program.is_empty() { return .Text("$number") }
+    .Program { program, folder: folder_name(process, known.home) }
+}
+
+/// Whether the process that set the title has ended. A title whose owner or whose terminal's
+/// processes Rex doesn't know is taken as current.
+priv fn left_behind(facts: Facts) -> bool {
+    let owner = facts.owner.clone() ?? return false
+    let foreground = facts.foreground.clone() ?? return false
+    if is_owner(foreground, owner) { return false }
+    for ancestor in facts.ancestors {
+        if is_owner(ancestor, owner) { return false }
+    }
+    true
+}
+
+/// The system reuses process IDs, so the name has to match too.
+priv fn is_owner(process: brex.rex.Process, owner: brex.rex.Owner) -> bool {
+    process.pid == owner.pid && process.name == owner.name
+}
+
+/// The first of the process's script, first argument and name, without its path or the dash
+/// that marks a login shell.
+priv fn program_name(process: brex.rex.Process) -> str {
+    let shown = process.script ?? process.argv0 ?? process.name
+    let start = try { shown.rfind("/")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
+    let base = shown[start..shown.len()]
+    clean(if base.starts_with("-") { base[1..base.len()] } else { base })
+}
+
+/// The process's working directory, with the home directory written as `~`.
+priv fn folder_name(process: brex.rex.Process, home: str) -> Option<str> {
+    let cwd = process.cwd.clone() ?? return .None
+    if cwd.is_empty() { return .None }
+    if home.len() > 1u64 {
+        if cwd == home { return .Some("~") }
+        if cwd.starts_with("$home/") {
+            let below = cwd[home.len()..cwd.len()]
+            return .Some(clean("~$below"))
+        }
+    }
+    .Some(clean(cwd))
+}
+
+/// Leaves out control characters and line breaks, and cuts a very long text.
+priv fn clean(text: str) -> str {
+    let out: str = ""
+    let kept = 0u64
+    let at = 0u64
+    while at < text.len() && kept < TITLE_MAX {
+        let decoded = std.text.decode_char(text, at)
+        let next = at + decoded.len
+        if !breaks_line(decoded.c) {
+            out.push(text[at..next])
+            kept += 1u64
+        }
+        at = next
+    }
+    out
+}
+
+priv fn breaks_line(cp: u32) -> bool {
+    cp < 0x20u32 || (cp >= DEL && cp <= LAST_C1) || cp == LINE_SEPARATOR || cp == PARAGRAPH_SEPARATOR
+}
+
+/// One terminal block of the session.
+priv struct Terminal {
+    block_id: str,
+    facts: Facts,
+    asked: bool = false,
+}
+
+/// What is known about the session's terminals. It follows Rex's events, and asks about a
+/// terminal only once, when a tab is first named after it.
+pub struct Names {
+    priv terminals: Vec<Terminal> = [],
+    /// Focused terminals not asked about yet.
+    priv unasked: Vec<str> = [],
+    /// Whether the bar has been drawn: nothing is asked before, so that it shows at once.
+    priv drawn: bool = false,
+    priv taken_at: Option<u64> = .None,
+    /// When to take the news that came too soon after the last.
+    priv due: Option<u64> = .None,
+}
+
+pub fn Names.new() -> Names {
+    Names {}
+}
+
+/// Keeps the terminals the view has, and notes which focused ones to ask about.
+pub fn Names.follow(mut n: Names, view: brex.rex.SessionView) {
+    let kept: Vec<Terminal> = []
+    for block_id in brex.layout.terminal_ids(view) {
+        let terminal = match Names.find(n, block_id) {
+            .Some(at) => Terminal { block_id: block_id.clone(), facts: n.terminals[at].facts.clone(), asked: n.terminals[at].asked },
+            .None => Terminal { block_id: block_id.clone(), facts: Facts {} },
+        }
+        kept.push(move terminal)
+    }
+    n.terminals = move kept
+
+    let unasked: Vec<str> = []
+    for window in view.windows ?? [] {
+        let block_id = brex.layout.focused_terminal(window) ?? continue
+        let at = Names.find(n, block_id) ?? continue
+        if !n.terminals[at].asked { unasked.push(block_id.clone()) }
+    }
+    n.unasked = move unasked
+}
+
+/// Each tab's name, by its window ID.
+pub fn Names.tab_names(n: Names, view: brex.rex.SessionView) -> Vec<(str, TabName)> {
+    let windows = view.windows ?? []
+    let out: Vec<(str, TabName)> = []
+    for at in 0..windows.len() {
+        out.push((windows[at].window_id.clone(), Names.name(n, windows[at], at + 1u64)))
+    }
+    out
+}
+
+/// The active tab's name, if the view has an active tab.
+pub fn Names.active_name(n: Names, view: brex.rex.SessionView) -> Option<TabName> {
+    let active = view.active_window_id.clone() ?? return .None
+    let windows = view.windows ?? []
+    for at in 0..windows.len() {
+        if windows[at].window_id == active { return .Some(Names.name(n, windows[at], at + 1u64)) }
+    }
+    .None
+}
+
+priv fn Names.name(n: Names, window: brex.rex.Window, number: u64) -> TabName {
+    let facts: Option<Facts> = match brex.layout.focused_terminal(window) {
+        .Some(block_id) => match Names.find(n, block_id) {
+            .Some(at) => .Some(n.terminals[at].facts.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    choose(brex.layout.user_label(window), facts, number)
+}
+
+priv fn Names.find(n: Names, block_id: str) -> Option<u64> {
+    for at in 0..n.terminals.len() {
+        if n.terminals[at].block_id == block_id { return .Some(at) }
+    }
+    .None
+}
+
+/// Notes that the bar is on screen.
+pub fn Names.bar_drawn(mut n: Names) {
+    n.drawn = true
+}
+
+/// Takes Rex's news when it is due, and asks about one terminal. One at a time, so that input
+/// is handled between two of them.
+pub fn Names.read(mut n: Names, mut rex: brex.rex.Control, session: str, now: u64)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    Names.take_news(mut n, mut rex, now)
+
+    if !n.drawn { return }
+    let block_id = n.unasked.pop() ?? return
+    Names.ask(mut n, mut rex, session, block_id)?
+    // News that arrived between the answers wakes nothing, so note that it is waiting.
+    Names.take_news(mut n, mut rex, now)
+}
+
+priv fn Names.take_news(mut n: Names, mut rex: brex.rex.Control, now: u64) {
+    if !rex.has_news() { return }
+    if n.taken_at is .Some(at) && now < at + GAP_NS {
+        n.due = .Some(at + GAP_NS)
+        return
+    }
+    for item in rex.take_news() {
+        let at = Names.find(n, item.block_id) ?? continue
+        match item.news {
+            .Title(reply) => {
+                n.terminals[at].facts.title = clean(reply.title)
+                n.terminals[at].facts.owner = reply.owner.clone()
+            }
+            .Processes { foreground, ancestors } => {
+                n.terminals[at].facts.foreground = foreground.clone()
+                n.terminals[at].facts.ancestors = ancestors.clone()
+            }
+        }
+    }
+    n.taken_at = .Some(now)
+    n.due = .None
+}
+
+/// Asks what runs in a terminal and what it is titled. A terminal Rex refuses to tell about
+/// keeps what is known.
+priv fn Names.ask(mut n: Names, mut rex: brex.rex.Control, session: str, block_id: str)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let at = Names.find(n, block_id) ?? return
+    n.terminals[at].asked = true
+    n.terminals[at].facts = asked_facts(mut rex, session, block_id)? ?? return
+}
+
+/// What Rex says about a terminal now, or none when it refuses, as for one just closed.
+priv fn asked_facts(mut rex: brex.rex.Control, session: str, block_id: str) -> Option<Facts>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    try {
+        let title = rex.title(session, block_id)?
+        let processes = rex.processes(session, block_id)?
+        .Some(Facts {
+            title: clean(title.title),
+            owner: title.owner.clone(),
+            foreground: processes.foreground.clone(),
+            ancestors: processes.ancestors ?? [],
+            home: processes.home.clone(),
+        })
+    } catch {
+        brex.rex.Error.Refused { .. } => .None,
+        e => fail e,
+    }
+}
+
+/// How long the loop may wait before there is a name to ask for or news to take.
+pub fn Names.wait_ms(n: Names, now: u64) -> Option<u64> {
+    if n.drawn && !n.unasked.is_empty() { return .Some(0u64) }
+    let at = n.due ?? return .None
+    if at <= now { return .Some(0u64) }
+    .Some((at - now + NS_PER_MS - 1u64) / NS_PER_MS)
+}
+
+priv fn shell(pid: u64) -> brex.rex.Process {
+    brex.rex.Process { pid, name: "zsh", argv0: .Some("-zsh"), cwd: .Some("/home/u") }
+}
+
+priv fn editor() -> brex.rex.Process {
+    brex.rex.Process { pid: 20u64, name: "nvim", argv0: .Some("/usr/bin/nvim"), cwd: .Some("/home/u/code/app") }
+}
+
+priv fn editing(title: str, owner: Option<brex.rex.Owner>) -> Facts {
+    Facts { title: title.clone(), owner: owner.clone(), foreground: .Some(editor()), ancestors: [shell(10u64)], home: "/home/u" }
+}
+
+test "a user's label wins over the title, the program and the number" {
+    let none: Option<brex.rex.Owner> = .None
+    assert choose(.Some("notes"), .Some(editing("title", none)), 3u64) == TabName.Text("notes")
+}
+
+test "a title wins over the program, and the program over the number" {
+    let none: Option<brex.rex.Owner> = .None
+    assert choose(.None, .Some(editing("π - fix the login - app", none)), 3u64) == TabName.Text("π - fix the login - app")
+    assert choose(.None, .Some(editing("", none)), 3u64) == TabName.Program { program: "nvim", folder: .Some("~/code/app") }
+    let nothing: Option<Facts> = .None
+    assert choose(.None, nothing, 3u64) == TabName.Text("3")
+    assert choose(.None, .Some(Facts {}), 3u64) == TabName.Text("3")
+}
+
+test "a program is named by its script, else its first argument, else its name, without path or dash" {
+    let home: Option<str> = .Some("~")
+    let at_prompt = Facts { foreground: .Some(shell(10u64)), home: "/home/u" }
+    assert choose(.None, .Some(at_prompt), 1u64) == TabName.Program { program: "zsh", folder: home }
+    let script = Facts { foreground: .Some(brex.rex.Process { name: "node", argv0: .Some("node"), script: .Some("/usr/lib/pi/cli.js"), cwd: .Some("/home/uma") }), home: "/home/u" }
+    assert choose(.None, .Some(script), 1u64).text() == "cli.js /home/uma"
+    let bare = Facts { foreground: .Some(brex.rex.Process { name: "top" }) }
+    assert choose(.None, .Some(bare), 1u64).text() == "top"
+}
+
+test "a title left behind by a program that ended doesn't name the tab" {
+    let ended: Option<brex.rex.Owner> = .Some(brex.rex.Owner { pid: 30u64, name: "vim" })
+    assert choose(.None, .Some(editing("old", ended)), 1u64).text() == "nvim ~/code/app"
+    // The process ID was reused by another program.
+    let reused: Option<brex.rex.Owner> = .Some(brex.rex.Owner { pid: 20u64, name: "vim" })
+    assert choose(.None, .Some(editing("old", reused)), 1u64).text() == "nvim ~/code/app"
+    let running: Option<brex.rex.Owner> = .Some(brex.rex.Owner { pid: 20u64, name: "nvim" })
+    assert choose(.None, .Some(editing("file", running)), 1u64).text() == "file"
+    let started_it: Option<brex.rex.Owner> = .Some(brex.rex.Owner { pid: 10u64, name: "zsh" })
+    assert choose(.None, .Some(editing("shell's", started_it)), 1u64).text() == "shell's"
+}
+
+test "control characters and line breaks are left out, and a long title is cut" {
+    assert clean("a\u{1b}[1m\nb\rc\td\u{7f}e\u{85}f\u{2028}g π") == "a[1mbcdefg π"
+    let long = ""
+    for _ in 0..1000u64 { long.push("é") }
+    assert clean(long).len() == TITLE_MAX * 2u64
+}

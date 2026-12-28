@@ -70,9 +70,9 @@ priv fn session_name(session_label: str, view: brex.rex.SessionView) -> str {
 }
 
 /// The title for the window, if the view has a focused block.
-priv fn title_text(session_label: str, view: brex.rex.SessionView, program_title: Option<str>) -> Option<str> {
+priv fn title_text(session_label: str, view: brex.rex.SessionView, tab_name: str) -> Option<str> {
     let focused = brex.layout.focus(view) ?? return .None
-    .Some(brex.layout.title(program_title, session_name(session_label, view), focused))
+    .Some(brex.layout.title(tab_name, session_name(session_label, view), focused))
 }
 
 /// The session we follow: where to connect, its label, its view, and the title shown.
@@ -123,15 +123,9 @@ priv fn update_name(state: SessionState, mut win: ui.Window, mut contents: brex.
 /// Updates the session name and OS title.
 priv fn update_title(mut state: SessionState, mut win: ui.Window, mut contents: brex.contents.Contents)
     needs { ui.WindowHost } {
-    let program_title: Option<str> = match contents.with_splits(|mut splits: brex.splits.Splits| {
-        brex.splits.Splits.program_title(splits)
-    }) {
-        .Some(title) => .Some(title.clone()),
-        .None => .None,
-    }
     update_name(state, mut win, mut contents)
 
-    let text = match title_text(state.label, state.view, program_title) {
+    let text = match title_text(state.label, state.view, contents.active_name(state.view)) {
         .Some(text) => text,
         .None => return,
     }
@@ -366,6 +360,7 @@ priv fn read_output(mut win: ui.Window, mut rex: brex.rex.Control, mut contents:
     fails { brex.rex.Error } {
     let output = contents.read_output(mut rex, mut win, FRAME_NS)?
     if output.drained { watches.rearm() }
+    contents.read_names(mut rex, state.session, state.view, std.sys.Clock.now())?
     update_title(mut state, mut win, mut contents)
     output
 }
@@ -2076,7 +2071,7 @@ test "a non-terminal tab opens at the opening size and titles itself with its ta
             .Gone => assert false,
         }
         assert c.next_id == 1u64
-        assert brex.window.title_text("dev", state.view, .None) is .Some(text) && text == "work — dev · tab 1/1 · block 1/1"
+        assert brex.window.title_text("dev", state.view, "work") is .Some(text) && text == "work — dev · tab 1/1 · block 1/1"
     }
 }
 
@@ -2381,11 +2376,9 @@ test "a whole pass cancels a scrollbar drag in a block whose load was refused" {
 
 priv fn fail_test_view() -> SessionView { view_of(0, "", brex.layout.TERMINAL, []) }
 
-test "the title uses the program title, else the tab label, and the session label when unnamed" {
+test "the title names the tab and its places, and the session label when the view has none" {
     let view = view_of(1, "b1", brex.layout.TERMINAL, ["b1"])
-    assert brex.window.title_text("fallback", view, .None) is .Some(text) && text == "work — dev · tab 1/1 · block 1/1"
-
-    let program: Option<str> = .Some("vim")
+    let program = "vim"
     assert brex.window.title_text("fallback", view, program) is .Some(text) && text == "vim — dev · tab 1/1 · block 1/1"
 
     let changed = view_of(2, "b1", brex.layout.TERMINAL, ["b1", "b2"])
@@ -2403,7 +2396,7 @@ test "the title uses the program title, else the tab label, and the session labe
             layers: .Some([Layer { blocks: .Some([Block { block_id: .Some("b1"), creator_name: brex.layout.TERMINAL }]) }]),
         }]),
     }
-    assert brex.window.title_text("fallback", unnamed, .None) is .Some(text) && text == "work — fallback · tab 1/1 · block 1/1"
+    assert brex.window.title_text("fallback", unnamed, "work") is .Some(text) && text == "work — fallback · tab 1/1 · block 1/1"
 }
 
 @derive(std.Json) priv struct SeenResize {
@@ -2829,13 +2822,23 @@ test "the session name follows the title, the program, and a switched session" {
         assert brex.contents.Contents.needs_draw(live.contents)
 
         test_clear_redraws(mut live, mut win, "b1")
-        let _ = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b1", |mut t: brex.terminal.Terminal| test_set_program_title(mut t, "vim")))
+        let (rex, rex_peer) = test_replies([ok(1, "{\"title\":\"vim\"}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move rex_peer)
+        defer rex.close()
+        // The user's label, `work`, would name the tab before its title does.
+        let windows = live.state.view.windows ?? []
+        windows[0u64].label = ""
+        live.state.view.windows = .Some(move windows)
+        let _ = brex.contents.Contents.follow(mut live.contents, live.state.view, mut win, (300.0, 160.0), 0u64)
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+        brex.contents.Contents.draw(mut live.contents, mut win, mut scene)
+        live.contents.read_names(mut rex, "s", live.state.view, 1u64)?
         brex.window.update_title(mut live.state, mut win, mut live.contents)
         assert live.state.shown == "vim — dev · tab 1/1 · block 1/1"
         let program_drawn = bar_drawn(live.contents.tabs_bar)
         assert program_drawn.texts.contains("dev")
         assert program_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, dev_w, brex.tabbar.HEIGHT).name_w
-        assert !brex.contents.Contents.needs_draw(live.contents)
 
         let switched = SessionView {
             revision: 2u64,
@@ -6601,10 +6604,10 @@ test "an open picker over a session keeps reading terminal output" {
             .Some(screen) => assert brex.session_picker.OpenPicker.state(screen).text == "a",
             .None => assert false,
         }
-        let title = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b1", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.program_title(t)))
-        match title {
-            .Some(.Some(value)) => assert value == "from output",
-            _ => assert false,
+        let shown = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b1", |mut t: brex.terminal.Terminal| test_row_text(t, 0)))
+        match shown {
+            .Some(row) => assert row.starts_with("hello from the terminal"),
+            .None => assert false,
         }
         assert live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b1", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.needs_redraw(t))) == .Some(true)
     }
