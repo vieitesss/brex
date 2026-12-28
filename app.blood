@@ -110,7 +110,7 @@ priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Contro
         enter_full_picker(mut shell.picker, mut win, mut rex, .None, brex.session_picker.LeftSession.Keep, shell.input.size().1)?
     }
     shell.visible = true
-    let previous: Option<str> = .None
+    let visits: Vec<str> = []
 
     loop {
         match move next {
@@ -118,16 +118,37 @@ priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Contro
             .Picker => {
                 next = run_picker(mut win, mut rex, mut poll, mut shell.picker, mut shell.input, mut scene, mut watches)?
             }
-            .Session { session_id, session_label, view, window_seen, from, pending, created_at } => {
+            .Session { session_id, session_label, view, window_seen, from, pending, created_at, after_end } => {
+                visits = record_visit(visits, session_id)
                 remember(places.last_file, session_id)
                 let left = session_id.clone()
-                next = run_session_next(session_id, session_label, places.socket, mut win, mut rex, view,
-                    mut shortcuts, mut poll, window_seen, from, previous, created_at,
+                let step = run_session_next(session_id, session_label, places.socket, mut win, mut rex, view,
+                    mut shortcuts, mut poll, window_seen, from, visits, after_end, created_at,
                     mut shell, mut scene, move pending)?
-                previous = .Some(left)
+                if step.ended { visits = forget_visit(visits, left) }
+                next = step.next
             }
         }
     }
+}
+
+/// Adds a shown session at the end of the visit order, keeping each session once.
+priv fn record_visit(visits: Vec<str>, session_id: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for visit in visits {
+        if visit != session_id { kept.push(visit.clone()) }
+    }
+    kept.push(session_id.clone())
+    kept
+}
+
+/// Removes a session that ended from the visit order, even if Rex still has a detached block.
+priv fn forget_visit(visits: Vec<str>, session_id: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for visit in visits {
+        if visit != session_id { kept.push(visit.clone()) }
+    }
+    kept
 }
 
 /// Saves the last session. A failure only costs the next start its session, so it is reported
@@ -147,13 +168,13 @@ priv fn first_shown(places: Places, mut rex: brex.rex.Control, wanted: Wanted, w
         .Named { session, window } => {
             let id = session_named(mut rex, session)?
             let view = view_for_window(mut rex, id, window)?
-            WindowNext.Session { session_id: id, session_label: session.clone(), view, window_seen, from: .Named, pending: [], created_at: .None }
+            WindowNext.Session { session_id: id, session_label: session.clone(), view, window_seen, from: .Named, pending: [], created_at: .None, after_end: false }
         }
         .Last => {
             let last = last_session(places.last_file, mut rex)? ?? return WindowNext.Picker
             match brex.session_picker.open_session(last.session_id, last.label, .None, mut rex)? {
                 .Opened { session_id, label, view } =>
-                    WindowNext.Session { session_id, session_label: label, view, window_seen, from: .Picker, pending: [], created_at: .None },
+                    WindowNext.Session { session_id, session_label: label, view, window_seen, from: .Picker, pending: [], created_at: .None, after_end: false },
                 .Refused { .. } => WindowNext.Picker, // it ended between the list and the attach
             }
         }
@@ -355,6 +376,23 @@ test "the next session is remembered and keeps the window size, while keys typed
         assert c.next_id == 16u64
         assert brex.session_picker.OpenPicker.state(shell.picker).text == "x"
     }
+}
+
+test "visit order keeps each session once, latest last, and drops one that ended" {
+    let visits: Vec<str> = []
+    visits = brex.window.record_visit(visits, "a")
+    visits = brex.window.record_visit(visits, "b")
+    visits = brex.window.record_visit(visits, "c")
+    assert std.text.join(visits, ",") == "a,b,c"
+
+    visits = brex.window.record_visit(visits, "a")
+    assert std.text.join(visits, ",") == "b,c,a"
+
+    visits = brex.window.forget_visit(visits, "c")
+    assert std.text.join(visits, ",") == "b,a"
+
+    visits = brex.window.record_visit(visits, "d")
+    assert std.text.join(visits, ",") == "b,a,d"
 }
 
 test "a named session that doesn't exist is an error" {
