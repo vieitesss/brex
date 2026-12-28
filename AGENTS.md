@@ -12,9 +12,9 @@ version on `PATH`.
 Find code by symbol. `blood map FILE` outlines a file, and `blood show SYMBOL`
 prints one symbol's source, as in `blood show Splits.draw`. `blood show --sig`
 prints only the signature, and `--callers` lists callers with file and line. A
-big file's map is long, 33 KB for `window.blood`, so narrow it: `--names` lists
-only the names, and `--kind fn` keeps only functions. Read a range of lines only
-for what these don't show.
+big file's map is long, so narrow it: `blood map --names --kind fn FILE`
+lists only function names. Read a range of lines only for what these don't
+show.
 
 Before reporting a change, check its diff against `CODING_STANDARDS.md`.
 
