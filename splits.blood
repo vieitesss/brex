@@ -143,10 +143,10 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
     let block = brex.terminal.Terminal.block(t)
     if slot_index(s.slots, block) is .Some(ix) {
         if content_is_terminal(s.slots[ix].content) {
-            let .Some((slot, last)) = detach_slot(mut s, ix) else {
+            let slot = detach_slot(mut s, ix) catch { std.NotFound { .. } => {
                 brex.terminal.Terminal.close(move t)
                 return
-            }
+            } }
             let Slot { shown, content, told_focus, drained } = move slot
             match move content {
                 .Terminal(.None) => {
@@ -156,7 +156,7 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
                     let slot = Slot {
                         shown, content: .Terminal(.Some(move t)), told_focus: wanted, drained,
                     }
-                    restore_slot(mut s, ix, last, move slot)
+                    restore_slot(mut s, ix, move slot)
                     mark_streams_changed(mut s)
                     adopt_pending(mut s)
                     return
@@ -165,11 +165,11 @@ pub fn Splits.add(mut s: Splits, mut win: ui.Window, move t: brex.terminal.Termi
                     let slot = Slot {
                         shown, content: .Terminal(.Some(move existing)), told_focus, drained,
                     }
-                    restore_slot(mut s, ix, last, move slot)
+                    restore_slot(mut s, ix, move slot)
                 }
                 .Label => {
                     let slot = Slot { shown, content: .Label, told_focus, drained }
-                    restore_slot(mut s, ix, last, move slot)
+                    restore_slot(mut s, ix, move slot)
                 }
             }
         }
@@ -277,22 +277,23 @@ priv fn Splits.with_terminal<R>(mut s: Splits, block: str, visit: (mut brex.term
     with_slot(mut s, ix, visit)
 }
 
-/// Removes one slot by swapping it with the last, returning it and that last index.
-priv fn detach_slot(mut s: Splits, ix: u64) -> Option<(Slot, u64)> {
+/// Removes one slot by swapping it with the last, returning it.
+priv fn detach_slot(mut s: Splits, ix: u64) -> Slot fails { std.NotFound } {
     let last = s.slots.len_linear() - 1u64
     s.slots.swap(ix, last)
-    let slot = s.slots.pop_linear() catch { _ => { assert false; return .None } }
-    .Some((slot, last))
+    s.slots.pop_linear()?
 }
 
-priv fn restore_slot(mut s: Splits, ix: u64, last: u64, move slot: Slot) {
+/// Puts a detached slot back at `ix`.
+priv fn restore_slot(mut s: Splits, ix: u64, move slot: Slot) {
+    let last = s.slots.len_linear()
     s.slots.push_linear(move slot)
     s.slots.swap(ix, last)
 }
 
 /// Runs `visit` on the terminal attached to one slot, if it has one.
 priv fn with_slot<R>(mut s: Splits, ix: u64, visit: (mut brex.terminal.Terminal) -> R) -> Option<R> {
-    let .Some((slot, last)) = detach_slot(mut s, ix) else { return .None }
+    let slot = detach_slot(mut s, ix) catch { std.NotFound { .. } => { return .None } }
     let Slot { shown, content, told_focus, drained } = move slot
     let out = match move content {
         .Terminal(.Some(t)) => {
@@ -300,17 +301,17 @@ priv fn with_slot<R>(mut s: Splits, ix: u64, visit: (mut brex.terminal.Terminal)
             let slot = Slot {
                 shown, content: .Terminal(.Some(move t)), told_focus, drained,
             }
-            restore_slot(mut s, ix, last, move slot)
+            restore_slot(mut s, ix, move slot)
             .Some(out)
         }
         .Terminal(.None) => {
             let slot = Slot { shown, content: .Terminal(.None), told_focus, drained }
-            restore_slot(mut s, ix, last, move slot)
+            restore_slot(mut s, ix, move slot)
             .None
         }
         .Label => {
             let slot = Slot { shown, content: .Label, told_focus, drained }
-            restore_slot(mut s, ix, last, move slot)
+            restore_slot(mut s, ix, move slot)
             .None
         }
     }
@@ -482,19 +483,20 @@ pub fn Splits.begin_events(mut s: Splits) {
     each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.begin_events(mut t))
 }
 
-/// Loads older lines, fits, and sends keys for every live non-ended terminal.
-pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, reported: bool, now: u64) -> Vec<LoadRefusal>
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+/// Runs `visit` on every live non-ended terminal and collects its load refusals.
+priv fn each_load(mut s: Splits,
+    visit: (mut brex.terminal.Terminal) -> Result<brex.terminal.LoadResult, brex.rex.Error>) -> Vec<LoadRefusal>
+    fails { brex.rex.Error } {
     let refusals: Vec<LoadRefusal> = []
+
     for i in 0u64..s.slots.len_linear() {
         let live_ended = match s.slots[i].content {
             .Terminal(.Some(t)) => brex.terminal.Terminal.ended(t),
             _ => false,
         }
+
         if !live_ended && content_is_live(s.slots[i].content) {
-            let result = with_slot(mut s, i, |mut t: brex.terminal.Terminal| {
-                try brex.terminal.Terminal.load_and_type(mut t, mut rex, reported, now)
-            })
+            let result = with_slot(mut s, i, visit)
             match result {
                 .Some(result) => match result? {
                     .Done => {}
@@ -507,7 +509,24 @@ pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, reported: 
             }
         }
     }
+
     refusals
+}
+
+/// Loads older lines, fits, and sends keys for every live non-ended terminal.
+pub fn Splits.load_and_type(mut s: Splits, mut rex: brex.rex.Control, reported: bool, now: u64) -> Vec<LoadRefusal>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    each_load(mut s, |mut t: brex.terminal.Terminal| {
+        try brex.terminal.Terminal.load_and_type(mut t, mut rex, reported, now)
+    })?
+}
+
+/// Sends queued keys for every live non-ended terminal without loading or fitting.
+pub fn Splits.type_queued(mut s: Splits, mut rex: brex.rex.Control) -> Vec<LoadRefusal>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    each_load(mut s, |mut t: brex.terminal.Terminal| {
+        try brex.terminal.Terminal.type_queued(mut t, mut rex)
+    })?
 }
 
 /// The program title of the focused block when it is a live terminal.
@@ -2938,3 +2957,25 @@ test "frames prepare and present every terminal and moving a block redraws only 
     }
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn test_splits_begin_events_no_heap(mut s: brex.splits.Splits) {
+    brex.splits.Splits.begin_events(mut s)
+}
+
+test "visiting terminals does not copy slot state" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let (peer_a, peer_b) = test_splits_two(mut s, mut win, rect_a, rect_b)?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move peer_b)
+
+        test_splits_begin_events_no_heap(mut s)
+    }
+}
