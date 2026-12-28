@@ -4,6 +4,7 @@ namespace brex.splits
 priv const LINE_FAINT: f32 = 0.20
 priv const LINE_FOCUS: f32 = 0.65
 priv const LABEL_TINT: f32 = 0.85
+priv const POINTER_OUTSIDE: f32 = -1.0
 
 priv enum Content {
     Label,
@@ -117,6 +118,7 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
             terminal: block.terminal,
             focused: block.focused,
             rect: block.rect,
+            floating: block.floating,
         }
         let slot = Slot { shown: slot_shown, content: carried.content, told_focus: carried.told_focus, drained: carried.drained }
         next.push_linear(move slot)
@@ -329,12 +331,24 @@ pub fn Splits.draw<Msg>(s: Splits, mut v: ui.View<Msg>) {
     let faint = ui.Color.over_srgb(bg, fg, LINE_FAINT)
     let strong = ui.Color.over_srgb(bg, fg, LINE_FOCUS)
     let frame: Option<ui.Color> = if s.slots.len() > 1u64 { .Some(strong) } else { .None }
+    let focused_mark: Option<ui.Color> = match frame {
+        .Some(color) => .Some(color),
+        .None => .Some(faint),
+    }
 
     v.stack("brex_splits", ui.Box { style: area_style, ..ui.Box.fill() }, { mut v =>
         draw_lines(s, faint, mut v)
-        for i in 0u64..s.slots.len_linear() {
-            let mark: Option<ui.Color> = if s.slots[i].shown.focused { frame } else { .None }
-            draw_slot(s.slots[i], i, block_style, label_style, mark, mut v)
+        for n in 0u64..s.slots.len_linear() {
+            let i = s.slots.len_linear() - 1u64 - n
+            let slot = s.slots[i]
+            let mark: Option<ui.Color> = if slot.shown.focused {
+                if frame is .Some(_) || slot.shown.floating { focused_mark } else { .None }
+            } else if slot.shown.floating {
+                .Some(faint)
+            } else {
+                .None
+            }
+            draw_slot(slot, i, block_style, label_style, mark, mut v)
         }
     })
 }
@@ -560,12 +574,12 @@ priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEv
             .Some(ix) => {
                 let block = s.slots[ix].shown.block_id.clone()
                 brex.splits.Splits.capture_pointer(mut s, block)
-                clear_other_hover(mut s, ix, px, py)
+                clear_other_hover(mut s, ix)
                 send_pointer(mut s, ix, mut win, event, pointer, now)
             }
             .None => {
                 s.pointer_block = .None
-                clear_other_hover(mut s, s.slots.len_linear(), px, py)
+                clear_other_hover(mut s, s.slots.len_linear())
             }
         }
         return
@@ -588,10 +602,10 @@ priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEv
 
     match pointer_block_index(s, px, py) {
         .Some(ix) => {
-            clear_other_hover(mut s, ix, px, py)
+            clear_other_hover(mut s, ix)
             send_pointer(mut s, ix, mut win, event, pointer, now)
         }
-        .None => clear_other_hover(mut s, s.slots.len_linear(), px, py),
+        .None => clear_other_hover(mut s, s.slots.len_linear()),
     }
 }
 
@@ -615,17 +629,18 @@ priv fn send_pointer(mut s: Splits, ix: u64, mut win: ui.Window, event: ui.engin
     })
 }
 
-priv fn clear_other_hover(mut s: Splits, keep: u64, px: f32, py: f32) {
+priv fn clear_other_hover(mut s: Splits, keep: u64) {
     for i in 0u64..s.slots.len_linear() {
         if i == keep { continue }
 
         let _ = with_slot(mut s, i, |mut t: brex.terminal.Terminal| {
-            if brex.terminal.Terminal.pointer_to_bar(mut t, ui.engine.EV_MOVE, px, py) {}
+            if brex.terminal.Terminal.pointer_to_bar(mut t, ui.engine.EV_MOVE, POINTER_OUTSIDE, POINTER_OUTSIDE) {}
         })
     }
 }
 
 priv fn block_index(slots: Vec<Slot>, x: f32, y: f32) -> Option<u64> {
+    // Slots stay in Shown's front-to-back order, so the first match is the block on top.
     for i in 0u64..slots.len_linear() {
         if inside(slots[i].shown.rect, x, y) { return .Some(i) }
     }
@@ -774,8 +789,52 @@ priv fn test_splits_block(id: str, label: str, terminal: bool, focused: bool, re
     }
 }
 
+priv fn test_splits_floating_block(id: str, label: str, terminal: bool, focused: bool, rect: brex.terminal.Rect) -> brex.layout.ShownBlock {
+    brex.layout.ShownBlock {
+        block_id: id.clone(),
+        label: label.clone(),
+        terminal,
+        focused,
+        rect,
+        floating: true,
+    }
+}
+
 priv fn test_splits_shown(move blocks: Vec<brex.layout.ShownBlock>) -> brex.layout.Shown {
     brex.layout.Shown { blocks, lines: [] }
+}
+
+priv fn test_splits_layer(kind: str, bounds: Vec<f32>, block_id: str, terminal: bool) -> brex.rex.Layer {
+    let creator: str = if terminal { brex.layout.TERMINAL.clone() } else { "other.app" }
+    let block = brex.rex.Block {
+        block_id: .Some(block_id.clone()),
+        label: block_id.clone(),
+        creator_name: creator.clone(),
+    }
+    brex.rex.Layer {
+        layer_id: .Some(block_id.clone()),
+        kind: kind.clone(),
+        state: "normal",
+        bounds: bounds.clone(),
+        blocks: .Some([block]),
+        layout: .Some(brex.rex.Layout { rect: [0.0, 0.0, 1.0, 1.0], block_id: .Some(block_id.clone()) }),
+    }
+}
+
+priv fn test_splits_view(focus: str, layers: Vec<brex.rex.Layer>) -> brex.rex.SessionView {
+    let focused: Option<str> = if focus == "" { .None } else { .Some(focus.clone()) }
+    brex.rex.SessionView {
+        revision: 1u64,
+        session_id: .Some("s"),
+        label: "dev",
+        active_window_id: .Some("w1"),
+        windows: .Some([brex.rex.Window {
+            window_id: "w1",
+            label: "work",
+            focused_block_id: focused,
+            layers: .Some(layers.clone()),
+        }]),
+    }
 }
 
 priv fn test_splits_slot_rect(s: brex.splits.Splits, block: str) -> Option<brex.terminal.Rect> {
@@ -2178,6 +2237,203 @@ priv fn test_splits_line_sum(fb: ui.engine.FrameBuffers, y: f32) -> f32 {
         }
     }
     -1.0
+}
+
+test "floating blocks draw over the tiled block with their own line and focus frame" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let tiled_rect = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let float_rect = test_splits_rect(60.0, 50.0, 120.0, 80.0)
+        let initial = brex.layout.Shown {
+            blocks: [
+                test_splits_floating_block("f", "float", false, false, float_rect),
+                test_splits_block("a", "tiled", false, true, tiled_rect),
+            ],
+            lines: [],
+        }
+        assert s.update(mut win, initial, 0u64).len() == 0u64
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        let faint = ui.Color.over_srgb(bg, fg, 0.20)
+        assert test_splits_border_at(fb, 60.0, 50.0, 120.0, 80.0, faint) is .Some(_)
+
+        let tiled_at = 0u64
+        let float_at = 0u64
+        let seen_tiled = false
+        let seen_float = false
+        for i in 0u64..fb.runs.len() {
+            let text = test_splits_run_text(scene, fb, i)
+            if text.contains("tiled") {
+                seen_tiled = true
+                tiled_at = i
+            }
+            if text.contains("float") {
+                seen_float = true
+                float_at = i
+            }
+        }
+        assert seen_tiled && seen_float
+        assert float_at > tiled_at
+
+        let focused = brex.layout.Shown {
+            blocks: [
+                test_splits_floating_block("f", "float", false, true, float_rect),
+                test_splits_block("a", "tiled", false, false, tiled_rect),
+            ],
+            lines: [],
+        }
+        assert s.update(mut win, focused, 0u64).len() == 0u64
+        let scene_focused = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene_focused.close()
+        let fb_focused = test_splits_frame(s, mut win, mut scene_focused)
+        let (fg2, bg2) = brex.splits.Splits.colors(s)
+        let strong = ui.Color.over_srgb(bg2, fg2, 0.65)
+        assert test_splits_border_at(fb_focused, 60.0, 50.0, 120.0, 80.0, strong) is .Some(_)
+        assert test_splits_border_at(fb_focused, 0.0, 24.0, 300.0, 136.0, strong) is .None
+    }
+}
+
+test "pointer events on overlapping floating layers reach the front block" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", true)
+        let middle = test_splits_layer("floating", [0.5, 0.0, 0.5, 1.0], "g", true)
+        let front = test_splits_layer("floating", [0.25, 0.25, 0.5, 0.5], "f", true)
+        let view = test_splits_view("a", [tiled, middle, front])
+        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let shown = brex.layout.shown(view, board)
+        let opening = s.update(mut win, shown, 0u64)
+        assert opening.len() == 3u64 && opening[0] == "f" && opening[1] == "g" && opening[2] == "a"
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("g", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("f", (4, 12))?, 0u64)
+
+        let mouse = "\u{1b}[?1002h\u{1b}[?1006h"
+        test_splits_feed(mut s, "a", mouse)
+        test_splits_feed(mut s, "g", mouse)
+        test_splits_feed(mut s, "f", mouse)
+
+        assert test_splits_at(s, 100.0, 80.0, "f")
+        assert test_splits_at(s, 180.0, 80.0, "f")
+        assert test_splits_at(s, 250.0, 80.0, "g")
+        assert test_splits_at(s, 50.0, 80.0, "a")
+        assert brex.splits.Splits.unfocused_block_at(s, 100.0, 80.0) == .Some("f")
+
+        let over_f: (f32, f32) = (100.0, 80.0)
+        assert test_splits_unsent(s, "f") == ""
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, over_f.0, over_f.1), over_f, 0u64)
+        let f_down = test_splits_unsent(s, "f")
+        assert f_down != "" && test_splits_unsent(s, "g") == "" && test_splits_unsent(s, "a") == ""
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, over_f.0, over_f.1), over_f, 0u64)
+        let f_up = test_splits_unsent(s, "f")
+        assert f_up != f_down
+        s.feed_event(mut win, test_splits_scroll_event(0, 640), over_f, 0u64)
+        let f_wheel = test_splits_unsent(s, "f")
+        assert f_wheel != f_up
+
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, over_f.0, over_f.1), over_f, 0u64)
+        let f_drag = test_splits_unsent(s, "f")
+        let over_a: (f32, f32) = (50.0, 80.0)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_MOVE, over_a.0, over_a.1), over_a, 0u64)
+        let f_moved = test_splits_unsent(s, "f")
+        assert f_moved != f_drag && test_splits_unsent(s, "a") == ""
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, over_a.0, over_a.1), over_a, 0u64)
+        let f_released = test_splits_unsent(s, "f")
+        assert f_released != f_moved && test_splits_unsent(s, "a") == ""
+
+        let g_before = test_splits_unsent(s, "g")
+        let over_g: (f32, f32) = (250.0, 80.0)
+        s.feed_event(mut win, test_splits_scroll_event(0, 640), over_g, 0u64)
+        assert test_splits_unsent(s, "g") != g_before
+        assert test_splits_unsent(s, "f") == f_released
+        assert test_splits_unsent(s, "a") == ""
+
+        let a_before = test_splits_unsent(s, "a")
+        s.feed_event(mut win, test_splits_scroll_event(0, 640), over_a, 0u64)
+        assert test_splits_unsent(s, "a") != a_before
+        assert test_splits_unsent(s, "f") == f_released
+    }
+}
+
+test "a floating block takes the pointer over the tiled block's scrollbar" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", true)
+        let floating = test_splits_layer("floating", [0.75, 0.0, 0.25, 1.0], "f", true)
+        let view = test_splits_view("a", [tiled, floating])
+        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("f", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+        test_splits_feed(mut s, "f", "\u{1b}[?1000h\u{1b}[?1006h")
+
+        let (gx, gy) = test_splits_bar_grab(s, "a")
+        assert gx >= 225.0
+        assert test_splits_at(s, gx, gy, "f")
+
+        let over: (f32, f32) = (gx, gy)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, gx, gy), over, 0u64)
+        assert test_splits_unsent(s, "f") != ""
+        assert test_splits_unsent(s, "a") == ""
+        assert !test_splits_bar_active(s, "a")
+        assert !test_splits_bar_captured(s, "a")
+        assert !test_splits_bar_dragging(s, "a")
+        let down = test_splits_unsent(s, "f")
+        s.feed_event(mut win, test_splits_scroll_event(0, 640), over, 0u64)
+        assert test_splits_unsent(s, "f") != down
+        assert !test_splits_bar_captured(s, "a")
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_UP, gx, gy), over, 0u64)
+    }
+}
+
+test "each floating block opens a terminal at its own size" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "n", false)
+        let left = test_splits_layer("floating", [0.0, 0.0, 0.4, 1.0], "f", true)
+        let right = test_splits_layer("floating", [0.4, 0.1, 0.6, 0.5], "g", true)
+        let view = test_splits_view("n", [tiled, left, right])
+        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let opening = s.update(mut win, brex.layout.shown(view, board), 0u64)
+        assert opening.len() == 2u64 && opening[0] == "g" && opening[1] == "f"
+        s.add(mut win, test_terminal("f", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("g", (8, 20))?, 0u64)
+
+        let (cols_f, rows_f) = test_splits_grid(s, "f")
+        let (cols_g, rows_g) = test_splits_grid(s, "g")
+        assert cols_f != cols_g || rows_f != rows_g
+
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+        let refusals = s.load_and_type(mut rex, true, 0u64)?
+        assert refusals.len() == 0u64
+        let resize_g = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_g.contains("\"block_id\":\"g\"") && resize_g.contains("\"columns\":${cols_g},\"rows\":${rows_g}")
+        let resize_f = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize_f.contains("\"block_id\":\"f\"") && resize_f.contains("\"columns\":${cols_f},\"rows\":${rows_f}")
+    }
 }
 
 test "a wide terminal is clipped to its own rectangle" {
