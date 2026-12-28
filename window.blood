@@ -596,6 +596,7 @@ priv fn overlay_take(mut live: Live, mut win: ui.Window, mut input: Input, mut s
     let .Some(opened) = found else { return .None }
     let picker = opened
     while input.next() is .Some(event) {
+        // A picker choice switches sessions inside overlay_event, so send held-back sizes first.
         if !(event.decoded is .Size) {
             brex.splits.Splits.flush_sizes(mut live.splits, mut rex, now)?
         }
@@ -619,6 +620,14 @@ priv fn overlay_take(mut live: Live, mut win: ui.Window, mut input: Input, mut s
     .None
 }
 
+/// Sends held-back terminal sizes before an action can switch to another session.
+priv fn flush_before_switch(mut live: Live, mut rex: brex.rex.Control, action: str, now: u64)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    if action == brex.actions.SESSION_SELECT {
+        brex.splits.Splits.flush_sizes(mut live.splits, mut rex, now)?
+    }
+}
+
 priv fn run_queued(mut live: Live, mut win: ui.Window, mut input: Input,
     mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control,
     move queued: Vec<brex.rex.ClientAction>, now: u64,
@@ -628,9 +637,7 @@ priv fn run_queued(mut live: Live, mut win: ui.Window, mut input: Input,
     let at = 0u64
     while at < queued.len() {
         let step = queued[at].clone()
-        if step.action == brex.actions.SESSION_SELECT {
-            brex.splits.Splits.flush_sizes(mut live.splits, mut rex, now)?
-        }
+        flush_before_switch(mut live, mut rex, step.action, now)?
         let effect = brex.actions.perform(mut rex, live.state.session, live.state.view,
             shortcuts, step.action, step.args)?
         match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, move effect, now, open)? {
@@ -851,6 +858,7 @@ priv fn run_session(move state: SessionState, mut win: ui.Window, mut rex: brex.
         }
     }
     overlay = std.mem.replace(mut live.overlay, .None)
+    // A switch or a closed window leaves the session while it keeps running in Rex.
     if outcome is .Switch || outcome is .Closed {
         brex.splits.Splits.flush_sizes(mut live.splits, mut rex, std.sys.Clock.now())?
     }
@@ -1320,9 +1328,7 @@ priv fn service_rex(
         let pending = rex.take_performs()
         if pending.is_empty() { return .Continue }
         for request in pending {
-            if request.action == brex.actions.SESSION_SELECT {
-                brex.splits.Splits.flush_sizes(mut live.splits, mut rex, now)?
-            }
+            flush_before_switch(mut live, mut rex, request.action, now)?
             let effect = brex.actions.serve_perform(mut rex, live.state.session, live.state.view, shortcuts, request)?
             match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open)? {
                 .Continue => {}
@@ -1384,9 +1390,7 @@ fn drive_events(
                     .Continue => {}
                     outcome => return outcome,
                 }
-                if action == brex.actions.SESSION_SELECT {
-                    brex.splits.Splits.flush_sizes(mut live.splits, mut rex, now)?
-                }
+                flush_before_switch(mut live, mut rex, action, now)?
                 brex.actions.perform_bound(mut rex, live.state.session,
                     live.state.view, shortcuts, action, args, key, prefix)?
             }
