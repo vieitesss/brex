@@ -13,8 +13,9 @@ the feature. `$d` is `.agents/skills/verify-brex/scripts/drive`, run from the re
 ## Driving conventions
 
 - `$d key` takes `wtype` arguments. Release modifiers in the same command.
-- Coordinates are window points in the 1000x700 window. Tab bar: y 12, `+` at x 984. Picker rows:
-  y 60, 88, 116, and so on by 28.
+- Coordinates are output points on the hidden screen, which starts at 1000x700 (the same as
+  window points while the window fills it). Tab bar: y 12, `+` 16 points in from the right edge.
+  Picker rows: y 60, 88, 116, and so on by 28.
 - `$d title` is the quickest check: `PROGRAM — SESSION · tab N/M · block N/M`. In the picker with no
   session open it is `brex`.
 - The commands wait briefly for the window. If a result looks one step behind, ask again before
@@ -30,8 +31,8 @@ the feature. `$d` is `.agents/skills/verify-brex/scripts/drive`, run from the re
 ## Feature entry contract
 
 Each file has an H1 title, one paragraph on what the user sees, and four H2 sections in this order:
-`Sub-features`, `How to get to it (user POV)`, `Driving it with drive`, `Gotchas`. Keep implementation
-details out.
+`Sub-features`, `How to get to it (user POV)`, `Driving it with drive`, `Gotchas`. A `Can't reach`
+section may follow when something can't be driven. Keep implementation details out.
 
 ## Features
 
@@ -41,5 +42,5 @@ details out.
 - [Terminal](./terminal.md): typing, scrolling, the scrollbar, copy and paste.
 - [Opening](./opening.md): the last session, flags, errors, and Rex not running.
 
-Not mapped yet: resizing the window (the mouse assumes 1000x700), resizing blocks, sending keys,
-`session.select`, and other clients calling `client.perform`.
+Not mapped yet: resizing the window, resizing blocks, sending keys, `session.select`, and other
+clients calling `client.perform`.

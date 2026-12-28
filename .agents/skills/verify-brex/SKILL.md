@@ -8,9 +8,9 @@ description: Drives the real brex app (a Rex client for Linux) to prove behavior
 brex is a desktop app that shows Rex sessions: `brex` opens its app window on the last session, and
 `brex -s NAME -w TAB` on a named one. The words used here are in `GLOSSARY.md`.
 
-`scripts/drive` runs everything: a hidden 1000x700 `sway`, a virtual mouse, and a **private Rex
-server** with its own home, config and state. The user works in their own Rex server, so never run
-plain `rex` or `brex` for a check. Use `drive rex` and `drive cli`.
+`scripts/drive` runs everything: a hidden `sway` (1000x700 at start), a virtual mouse, and a
+**private Rex server** with its own home, config and state. The user works in their own Rex
+server, so never run plain `rex` or `brex` for a check. Use `drive rex` and `drive cli`.
 
     d=.agents/skills/verify-brex/scripts/drive    # from the repo root
     $d help                                       # all commands
@@ -50,6 +50,14 @@ Read the matching file in [features/](features/README.md) and follow it. The bas
     $d view alpha                                       # the same facts, from Rex
     $d capture alpha                                    # the terminal's text, from Rex
     $d shot NAME                                        # screenshot; read the PNG
+
+`$d click` and `$d pointer move` use the output's current size, so resizing the hidden output
+with `swaymsg output ...` needs no scaling. `$d title`, `$d app-id` and `$d doctor` also find
+the window while it is floating.
+
+`$d timing OTHER_BREX` times opening the window for this run's build and `OTHER_BREX`, alternating
+10 counted runs each after one warm-up, and prints median, min and max. It uses the run's private
+server and sway, leaves no window open, and takes under a minute.
 
 brex binds only ctrl+shift+t, ctrl+shift+w and ctrl+shift+s. The other keys come from
 `scripts/init.lua`, a stand-in for the user's Rex config. For a new binding, edit the running copy at
