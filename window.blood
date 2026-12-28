@@ -241,6 +241,19 @@ priv fn listed(blocks: Vec<str>, block: str) -> bool {
     false
 }
 
+priv fn forget_refused(mut live: Live, revision: u64) {
+    live.refused = []
+    live.followed = .Some(revision)
+}
+
+priv fn relayout(mut live: Live, mut win: ui.Window, size: (f32, f32), now: u64)
+    -> (u64, Vec<str>) needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let shown = brex.layout.shown(live.state.view, pane_rect(size))
+    let blocks = shown.blocks.len()
+    let missing = live.splits.update(mut win, shown, now)
+    (blocks, missing)
+}
+
 /// Follows the view: ends when it has no blocks, opens blocks new to the active tab, keeps the
 /// rest, and watches the new descriptors. A refused block stays empty until the view changes;
 /// rereading a changed view tries again.
@@ -253,19 +266,15 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
         .Some(seen) => seen != revision,
         .None => true,
     }
-    if changed {
-        live.refused = []
-        live.followed = .Some(revision)
-    }
+    if changed { forget_refused(mut live, revision) }
 
     let again = true
     while again {
         if brex.layout.total_blocks(live.state.view) == 0u64 { return .Gone }
 
-        let shown = brex.layout.shown(live.state.view, pane_rect(input.size()))
-        let only_one = shown.blocks.len() == 1u64
         let now = std.sys.Clock.now()
-        let missing = live.splits.update(mut win, shown, now)
+        let (shown_count, missing) = relayout(mut live, mut win, input.size(), now)
+        let only_one = shown_count == 1u64
         again = false
         for block in missing {
             if listed(live.refused, block) { continue }
@@ -274,8 +283,7 @@ priv fn follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Contro
                 .Retry(seen) => {
                     live.state.view = seen
                     let seen_revision = live.state.view.revision
-                    live.refused = []
-                    live.followed = .Some(seen_revision)
+                    forget_refused(mut live, seen_revision)
                     again = true
                     break
                 }
@@ -506,8 +514,7 @@ fn plain_picker_escape(event: ui.engine.HostEvent) -> bool {
 /// Sizes the blocks behind an open picker with the window and the tab bar.
 priv fn place_splits_behind_picker(mut live: Live, mut win: ui.Window, size: (f32, f32), now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
-    let shown = brex.layout.shown(live.state.view, pane_rect(size))
-    let _ = live.splits.update(mut win, shown, now)
+    let _ = relayout(mut live, mut win, size, now)
     if brex.tabbar.State.resize(mut live.state.tabs_bar, size.0) {
         brex.splits.Splits.request_redraw(mut live.splits)
     }
@@ -515,14 +522,14 @@ priv fn place_splits_behind_picker(mut live: Live, mut win: ui.Window, size: (f3
 
 /// Resizes each block's drawing when the picker over it closes.
 priv fn give_scene_to_splits(mut live: Live, mut scene: ui.Scene<Nothing>, size: (f32, f32))
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    needs { ui.WindowHost } {
     resize_scene(mut scene, size.0, size.1)
     brex.splits.Splits.redraw_drawings(mut live.splits)
 }
 
 /// Closes the picker over a session, dropping it, clearing its shortcut, and giving the scene back.
 priv fn close_picker(mut live: Live, mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, size: (f32, f32))
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    needs { ui.WindowHost } {
     let _ = std.mem.replace(mut live.overlay, .None)
     shortcuts.clear_picker()
     give_scene_to_splits(mut live, mut scene, size)
@@ -796,8 +803,7 @@ priv fn run_session(session_label: str, path: str, mut win: ui.Window, mut rex: 
     match preopened {
         .Some(t) => {
             let now = std.sys.Clock.now()
-            let placed = brex.layout.shown(live.state.view, pane_rect(window))
-            let _ = live.splits.update(mut win, placed, now)
+            let _ = relayout(mut live, mut win, window, now)
             live.splits.add(mut win, move t, now)
         }
         .None => {}
@@ -851,7 +857,7 @@ priv fn follow_and_service(
 /// `.None` when the open overlay was taken away.
 priv fn draw_pass(mut live: Live, mut win: ui.Window, mut scene: ui.Scene<Nothing>,
     mut drawn_at: u64, window: (f32, f32)) -> Option<Drawn>
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    needs { ui.WindowHost, std.sys.Clock } {
     let now = std.sys.Clock.now()
 
     let changed = brex.splits.Splits.needs_redraw(live.splits) || win.has_pending_submit()
@@ -1014,7 +1020,7 @@ priv fn draw_screen(splits: brex.splits.Splits, bar: brex.tabbar.State, screen: 
 }
 
 fn draw(mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut splits: brex.splits.Splits,
-    tabs_bar: brex.tabbar.State) needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    tabs_bar: brex.tabbar.State) needs { ui.WindowHost } {
     brex.splits.Splits.prepare_frames(mut splits, mut win)
     scene.invalidate()
     let (fg, bg) = brex.splits.Splits.colors(splits)
@@ -1098,12 +1104,10 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
         if event.raw.kind == ui.engine.EV_QUIT { return Taken.Closed }
 
         if event.decoded is .Size { width, height } {
-            let shown = brex.layout.shown(live.state.view, pane_rect((width, height)))
-            let _ = live.splits.update(mut win, shown, now)
-            resize_scene(mut scene, width, height)
+            let _ = relayout(mut live, mut win, (width, height), now)
+            give_scene_to_splits(mut live, mut scene, (width, height))
             let _ = brex.tabbar.State.resize(mut live.state.tabs_bar, width)
             brex.splits.Splits.request_redraw(mut live.splits)
-            brex.splits.Splits.redraw_drawings(mut live.splits)
             continue
         }
 
@@ -1154,7 +1158,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
 
 /// Feeds keys released by an abandoned half-typed sequence back to the terminal.
 priv fn feed_released(mut input: Input, mut win: ui.Window, mut splits: brex.splits.Splits,
-    released: Vec<ui.engine.HostEvent>, now: u64) needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    released: Vec<ui.engine.HostEvent>, now: u64) needs { ui.WindowHost } {
     if released.is_empty() { return }
     for event in released {
         brex.splits.Splits.feed_event(mut splits, mut win, event, input.pointer, now)
@@ -2215,7 +2219,7 @@ priv fn pass_two_terminals(first_id: str, second_id: str)
 }
 
 priv fn test_clear_splits_redraw(mut live: brex.window.Live, mut win: ui.Window, block: str)
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    needs { ui.WindowHost } {
     brex.splits.Splits.prepare_frames(mut live.splits, mut win)
     let _ = test_splits_with_terminal(mut live.splits, block, |mut t: brex.terminal.Terminal| test_clear_redraw(mut t))
 }
