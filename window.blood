@@ -505,13 +505,6 @@ priv fn enter_full_picker(mut picker: brex.session_picker.OpenPicker, mut win: u
     let _ = win.set_title("brex")
 }
 
-priv enum OverlayTaken {
-    Stop,
-    Continue,
-    Closed,
-    Switch(SwitchTarget),
-}
-
 fn plain_picker_escape(event: ui.engine.HostEvent) -> bool {
     if event.kind != ui.engine.EV_KEY || event.a != ui.engine.HOST_KEY_ESCAPE { return false }
     let chord = (event.mods & (brex.keys.BIT_CTRL | brex.keys.BIT_ALT | brex.keys.BIT_SUPER)) != 0u32
@@ -578,30 +571,30 @@ priv fn overlay_event(mut live: Live, mut win: ui.Window, mut input: Input, mut 
 }
 
 priv fn overlay_take(mut live: Live, mut win: ui.Window, mut input: Input, mut shortcuts: brex.actions.Shortcuts,
-    mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control, now: u64) -> OverlayTaken
+    mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control, now: u64) -> Option<SessionOutcome>
     needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let found = std.mem.replace(mut live.overlay, .None)
-    let .Some(opened) = found else { return OverlayTaken.Stop }
+    let .Some(opened) = found else { return .None }
     let picker = opened
     while input.next() is .Some(event) {
         match overlay_event(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, mut picker, event, now)? {
             .None | .Refused => {}
             .Close => {
                 close_picker(mut live, mut shortcuts, mut scene, input.size())
-                return OverlayTaken.Continue
+                return .Some(.Continue)
             }
             .Closed => {
                 shortcuts.clear_picker()
-                return OverlayTaken.Closed
+                return .Some(.Closed)
             }
             .Opened { session_id, label, view } => {
                 shortcuts.clear_picker()
-                return OverlayTaken.Switch(SwitchTarget { session_id, label, view, pending: [] })
+                return .Some(.Switch(SwitchTarget { session_id, label, view, pending: [] }))
             }
         }
     }
     live.overlay = .Some(move picker)
-    OverlayTaken.Stop
+    .None
 }
 
 priv fn run_queued(mut live: Live, mut win: ui.Window, mut input: Input,
@@ -1352,10 +1345,9 @@ fn drive_events(
 
         if live.overlay is .Some(_) {
             match overlay_take(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, now)? {
-                .Closed => return .Closed,
-                .Switch(target) => return .Switch(target),
-                .Continue => continue,
-                .Stop => return .Continue,
+                .None => return .Continue,
+                .Some(.Continue) => continue,
+                .Some(outcome) => return outcome,
             }
         }
 
@@ -3195,6 +3187,34 @@ test "the picker arms a fresh Rex wake every time it starts" {
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
         let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)?
         assert watches.wakes.len() == 1u64
+    }
+}
+
+test "the full picker draws before its first event" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let win = ui.Window.open(320.0, 240.0, "picker first draw", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        defer win.close()
+
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let screen = brex.session_picker.OpenPicker.new()
+        assert !screen.needs_draw()
+        let input = brex.window.Input.new((320.0, 240.0))
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 320.0, 240.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let watches = brex.window.Watches { wakes: [] }
+        defer watches.clear()
+
+        assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches)?
+        let text = ui.Id.root().child("brex_picker").child("brex_picker_input").child("brex_picker_text")
+        assert scene.rect_of(text) is .Some
     }
 }
 
