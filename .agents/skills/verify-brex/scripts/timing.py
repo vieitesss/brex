@@ -33,12 +33,12 @@ def on_term(signum, frame):
 
 
 @contextmanager
-def sigterm_ignored():
-    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def sigterm_deferred():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 class WindowEvents:
@@ -83,7 +83,7 @@ class WindowEvents:
         return line
 
     def close(self):
-        with sigterm_ignored():
+        with sigterm_deferred():
             self.proc.terminate()
             try:
                 self.proc.wait(timeout=WAIT_CLOSE_S)
@@ -111,7 +111,7 @@ def group_alive(group):
 
 def stop(proc):
     group = proc.pid
-    with sigterm_ignored():
+    with sigterm_deferred():
         try:
             os.killpg(group, signal.SIGTERM)
         except ProcessLookupError:
@@ -181,15 +181,25 @@ def main():
     builds = [("this", sys.argv[1]), ("other", sys.argv[2])]
     env = dict(os.environ)
     env.pop("DISPLAY", None)
-    events = None
     results = {label: [] for label, _ in builds}
     try:
         events = WindowEvents(env)
-        for round_index in range(WARMUP + ROUNDS):
-            for label, binary in builds:
-                elapsed = measure(label, binary, env, events)
-                if round_index >= WARMUP:
-                    results[label].append(elapsed)
+        try:
+            for round_index in range(WARMUP + ROUNDS):
+                for label, binary in builds:
+                    elapsed = measure(label, binary, env, events)
+                    if round_index >= WARMUP:
+                        results[label].append(elapsed)
+        finally:
+            events.close()
+
+        for label, binary in builds:
+            values = results[label]
+            print(
+                f"{label} {binary}  median {statistics.median(values):.0f} ms, "
+                f"min {min(values):.0f}, max {max(values):.0f}"
+            )
+        return 0
     except Stopped as stopped:
         print(
             f"timing: stopped by {signal.Signals(stopped.signum).name}",
@@ -199,17 +209,6 @@ def main():
     except (TimingError, TimeoutError, RuntimeError) as error:
         print(f"timing: {error}", file=sys.stderr)
         return 1
-    finally:
-        if events is not None:
-            events.close()
-
-    for label, binary in builds:
-        values = results[label]
-        print(
-            f"{label} {binary}  median {statistics.median(values):.0f} ms, "
-            f"min {min(values):.0f}, max {max(values):.0f}"
-        )
-    return 0
 
 
 if __name__ == "__main__":
