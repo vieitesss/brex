@@ -8304,3 +8304,78 @@ test "a focus change during the quiet time still reaches the terminal" {
         assert test_splits_unsent(live.contents.splits, "b") == "\u{1b}[I"
     }
 }
+
+/// Opens block "b" against a server that answers with `replies`, and says how the attempt ended.
+priv fn attempt_on(replies: Vec<str>) -> str
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+    fails { brex.rex.Error } {
+    let (c, server) = test_replies(replies)?
+    defer std.sys.Net.close_quiet(move server)
+    defer c.close()
+
+    let win = ui.Window.headless(.Dark)
+    defer win.close()
+    let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+
+    match brex.window.attempt_open("/nope", "s", mut win, mut c, "b", faces, brex.theme.builtin(), 12.0) {
+        .Opened(t) => { t.close(); "opened" }
+        .Retry(seen) => "retry at revision ${seen.revision}",
+        .Unavailable => "unavailable",
+        .Gone => "gone",
+        .Failed(err) => match err {
+            brex.rex.Error.Refused { code, message: _ } => "refused: $code",
+            _ => "failed",
+        },
+    }
+}
+
+/// What Rex answers when the block has no title and the ticket to open it is refused with `code`.
+priv fn refused_ticket(code: str) -> Vec<str> {
+    [ok(1, "{\"title\":\"\"}"), failed(2, code, "no")]
+}
+
+priv fn answer_view(move replies: Vec<str>, view: SessionView) -> Vec<str> {
+    replies.push(ok(3, std.json.encode(view)))
+    replies
+}
+
+test "a refused block that the view no longer has is tried again with the new view" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        for code in ["not_found", "conflict"] {
+            let newer = view_of(2u64, "other", brex.layout.TERMINAL, ["other"])
+            assert attempt_on(answer_view(refused_ticket(code), newer))? == "retry at revision 2"
+        }
+    }
+}
+
+test "a refused block that the view still has is unavailable" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let same = view_of(2u64, "b", brex.layout.TERMINAL, ["b"])
+        assert attempt_on(answer_view(refused_ticket("conflict"), same))? == "unavailable"
+    }
+}
+
+test "a block whose session is gone says the session is gone" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        assert attempt_on(refused_ticket("session_not_found"))? == "gone"
+
+        // The session ended between the refusal and the reread.
+        let replies = refused_ticket("not_found")
+        replies.push(failed(3, "session_not_found", "gone"))
+        assert attempt_on(replies)? == "gone"
+    }
+}
+
+test "any other error opening a block fails with it" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        assert attempt_on(refused_ticket("internal"))? == "refused: internal"
+
+        // A ticket reply that says nothing is an error that is no refusal.
+        assert attempt_on([ok(1, "{\"title\":\"\"}"), ok(2, "{}")])? == "failed"
+
+        // The reread after a refusal fails too.
+        let replies = refused_ticket("not_found")
+        replies.push(failed(3, "internal", "no"))
+        assert attempt_on(replies)? == "refused: internal"
+    }
+}
