@@ -1,0 +1,235 @@
+/// The tab bar and the blocks under it: what the app window shows of its session.
+namespace brex.contents
+
+/// The area the blocks fill: the window below the tab bar, in window points.
+pub fn pane_rect(window: (f32, f32)) -> brex.terminal.Rect {
+    let (width, height) = window
+    brex.terminal.Rect {
+        x: 0.0,
+        y: brex.tabbar.HEIGHT,
+        width,
+        height: brex.tabbar.pane_height(height),
+    }
+}
+
+/// The tab bar and the blocks the active tab shows.
+pub struct Contents {
+    priv tabs_bar: brex.tabbar.State = brex.tabbar.State.new(),
+    priv splits: brex.splits.Splits = brex.splits.Splits.new(),
+    priv tabs_dirty: bool = false,
+}
+
+pub fn Contents.new() -> Contents {
+    Contents {}
+}
+
+/// Closes every terminal shown in the blocks.
+pub fn Contents.close(move c: Contents) needs { std.sys.Net, std.sys.Random } {
+    let Contents { splits, .. } = move c
+    brex.splits.Splits.close(move splits)
+}
+
+/// Lends the blocks to `visit`, so a single block call stays inside `Contents`.
+pub fn Contents.with_splits<R: ?Discard>(mut c: Contents, visit: (mut brex.splits.Splits) -> R) -> R {
+    visit(mut c.splits)
+}
+
+/// Lends the tab bar to `visit`.
+pub fn Contents.with_bar<R: ?Discard>(mut c: Contents, visit: (mut brex.tabbar.State) -> R) -> R {
+    visit(mut c.tabs_bar)
+}
+
+/// Attaches a terminal the window opened for a shown terminal block.
+pub fn Contents.add(mut c: Contents, mut win: ui.Window, move t: brex.terminal.Terminal, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    brex.splits.Splits.add(mut c.splits, mut win, move t, now)
+}
+
+/// Loads older lines, fits, and sends keys for every live non-ended terminal.
+pub fn Contents.load_and_type(mut c: Contents, mut rex: brex.rex.Control, reported: bool, now: u64)
+    -> Vec<brex.splits.LoadRefusal>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    brex.splits.Splits.load_and_type(mut c.splits, mut rex, reported, now)?
+}
+
+/// Sends queued keys for every live non-ended terminal without loading or fitting.
+pub fn Contents.type_queued(mut c: Contents, mut rex: brex.rex.Control) -> Vec<brex.splits.LoadRefusal>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    brex.splits.Splits.type_queued(mut c.splits, mut rex)?
+}
+
+/// Reads every live terminal within one shared time limit.
+pub fn Contents.read_output(mut c: Contents, mut rex: brex.rex.Control, mut win: ui.Window,
+    limit_ns: u64) -> brex.splits.Output
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { brex.rex.Error } {
+    brex.splits.Splits.read_output(mut c.splits, mut rex, mut win, limit_ns)?
+}
+
+/// Sends every block's held-back size before the app leaves the session.
+pub fn Contents.flush_sizes(mut c: Contents, mut rex: brex.rex.Control, now: u64)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    brex.splits.Splits.flush_sizes(mut c.splits, mut rex, now)?
+}
+
+/// Lays out the active tab's blocks for the window size, updates the tabs from the view, and
+/// returns how many blocks show and which terminals to open.
+pub fn Contents.follow(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
+    window: (f32, f32), now: u64) -> (u64, Vec<str>)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let (shown_count, missing) = relayout(mut c, view, mut win, window, now)
+    if brex.tabbar.State.update(mut c.tabs_bar, view) {
+        c.tabs_dirty = true
+    }
+    (shown_count, missing)
+}
+
+/// Takes the session's new name and measured width, asking for a draw when the bar changes.
+pub fn Contents.set_name(mut c: Contents, name: str, text_w: f32) {
+    if brex.tabbar.State.set_name(mut c.tabs_bar, name, text_w) {
+        c.tabs_dirty = true
+    }
+}
+
+/// Takes a new window size: lays out the blocks and resizes the bar, asking for a draw when
+/// either changed. The caller resizes the scene and redraws the block drawings when visible.
+pub fn Contents.resize(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
+    window: (f32, f32), now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let _ = relayout(mut c, view, mut win, window, now)
+    if brex.tabbar.State.resize(mut c.tabs_bar, window.0) {
+        c.tabs_dirty = true
+    }
+}
+
+/// Asks for a frame after a change that no block or tab update reported.
+pub fn Contents.ask_draw(mut c: Contents) {
+    c.tabs_dirty = true
+}
+
+/// Whether the bar or any block needs a frame drawn.
+pub fn Contents.needs_draw(c: Contents) -> bool {
+    c.tabs_dirty || brex.splits.Splits.needs_redraw(c.splits)
+}
+
+/// The block stream version and descriptors to watch, when streams changed since `seen`.
+pub fn Contents.streams(c: Contents, rex: brex.rex.Control, seen: Option<u64>) -> Option<(u64, Vec<i32>)> {
+    let version = brex.splits.Splits.streams_version(c.splits)
+    match seen {
+        .Some(seen_version) => if seen_version == version { return .None },
+        .None => {}
+    }
+    .Some((version, brex.splits.Splits.descriptors(c.splits, rex)))
+}
+
+/// How long the loop may wait on the blocks: none while the picker holds unsent keys, else the
+/// shortest wait any terminal asks for.
+pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.LoopWait, now: u64,
+    idle_ms: u64) -> u64 {
+    if picker_open {
+        if brex.splits.Splits.has_unsent_keys(c.splits) { 0u64 } else { idle_ms }
+    } else {
+        brex.splits.Splits.loop_wait(c.splits, wait, now)
+    }
+}
+
+priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
+    window: (f32, f32), now: u64) -> (u64, Vec<str>)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let shown = brex.layout.shown(view, pane_rect(window))
+    let shown_count = shown.blocks.len()
+    let missing = brex.splits.Splits.update(mut c.splits, mut win, shown, now)
+    (shown_count, missing)
+}
+
+@derive(Copy)
+priv struct Screen {
+    fg: ui.Color,
+    bg: ui.Color,
+}
+
+priv fn draw_screen<Msg: std.Clone + std.Storable>(splits: brex.splits.Splits, bar: brex.tabbar.State,
+    screen: Screen, mut v: ui.View<Msg>) {
+    v.col("brex_screen", ui.Box.fill()) { mut v =>
+        brex.tabbar.draw(bar, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
+        brex.splits.Splits.draw(splits, mut v)
+    }
+}
+
+/// Draws the bar and the blocks and clears their need to draw.
+pub fn Contents.draw<Msg: std.Clone + std.Storable>(mut c: Contents, mut win: ui.Window,
+    mut scene: ui.Scene<Msg>) needs { ui.WindowHost } {
+    brex.splits.Splits.prepare_frames(mut c.splits, mut win)
+    scene.invalidate()
+    let (fg, bg) = brex.splits.Splits.colors(c.splits)
+
+    let screen = Screen { fg, bg }
+    let kind = scene.step_host_with(screen, mut win, |screen: Screen, mut v: ui.View<Msg>| {
+        draw_screen(c.splits, c.tabs_bar, screen, mut v)
+    })
+
+    let _ = win.present(mut scene, kind, scene.wants_frame())
+    brex.splits.Splits.presented(mut c.splits)
+    c.tabs_dirty = false
+}
+
+namespace brex.rex
+
+test "a tab change, a name change and a resize ask for a draw, and drawing clears it" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-draw", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = tabs_view(1u64, "w1", ["w1", "w2"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        let renamed = tabs_view_labels(2u64, "w1", ["w1", "w2"], ["renamed", "tab 2"])
+        let _ = brex.contents.Contents.follow(mut contents, renamed, mut win, (300.0, 160.0), 0u64)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        brex.contents.Contents.set_name(mut contents, "dev", 30.0)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        brex.contents.Contents.resize(mut contents, view, mut win, (420.0, 200.0), 0u64)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+    }
+}
+
+test "the same name, view and size again do not ask for a draw" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-same", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = tabs_view(1u64, "w1", ["w1", "w2"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.set_name(mut contents, "dev", 30.0)
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        brex.contents.Contents.set_name(mut contents, "dev", 30.0)
+        assert !brex.contents.Contents.needs_draw(contents)
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        assert !brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        assert !brex.contents.Contents.needs_draw(contents)
+    }
+}
