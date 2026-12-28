@@ -68,14 +68,16 @@ The commit hook checks the working tree, not only what is staged.
 
 brex uses a [fork of Blood](https://github.com/vieitesss/blood) (`linux-text-fixes`) for Linux text
 fixes: missing characters come from other installed fonts, fixed-width ones first for terminal text,
-and text draws at every size with bitmap fonts. To move to a new Blood release, rebase its commits
-onto the new tag, push, change the pinned commit in `package.blood`, then run `blood pkg lock`. brex
+right-to-left words keep their order, and text draws at every size with bitmap fonts. To move to a
+new Blood release, rebase its commits onto the new tag, push, change the pinned commit in
+`package.blood`, then run `blood pkg lock`. brex
 returns to the official packages once Blood has these fixes.
 
 `tools/blood-release` says whether the newest Blood release has them: it draws text with that release's own
-code. It needs Terminess Nerd Font Mono, a Chinese font and a fixed-width font with `✻`, such as Adwaita
-Mono. When it reports every fix, set the release in `mise.toml`, make the dependencies in `package.blood`
-`.Blood` again, run `blood pkg lock` and `mise run check`, then delete the tool and these two paragraphs.
+code. It needs Terminess Nerd Font Mono, a Chinese font, an Arabic font and a fixed-width font with `✻`
+and `⎿`, such as Adwaita Mono. When it reports every fix, set the release in `mise.toml`, make the
+dependencies in `package.blood` `.Blood` again, run `blood pkg lock` and `mise run check`, then delete
+the tool and these two paragraphs.
 
 To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.1.0`.
 
