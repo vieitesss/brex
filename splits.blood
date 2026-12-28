@@ -2261,7 +2261,45 @@ test "a wide terminal is clipped to its own rectangle" {
     }
 }
 
-test "separator lines follow the focused block and one block has no mark" {
+priv fn test_splits_near(a: f32, b: f32) -> bool { (a - b).abs() < 0.02 }
+
+priv fn test_splits_premul_matches(got: simd<f16, 4>, color: ui.Color) -> bool {
+    let g: [f16; 4] = std.simd.f16x4.to_array(got)
+    let a = color.a
+    test_splits_near(g[0u64].to_f32(), color.r * a)
+        && test_splits_near(g[1u64].to_f32(), color.g * a)
+        && test_splits_near(g[2u64].to_f32(), color.b * a)
+        && test_splits_near(g[3u64].to_f32(), a)
+}
+
+priv fn test_splits_border_at(fb: ui.engine.FrameBuffers, x: f32, y: f32, w: f32, h: f32, color: ui.Color) -> Option<u64> {
+    for i in 0u64..fb.quads.len() {
+        let q = fb.quads[i]
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        let bw = std.simd.f16x4.to_array(q.border)[0u64].to_f32()
+        if bw == 1.0
+            && (r[0u64] - x).abs() < 0.01 && (r[1u64] - y).abs() < 0.01
+            && (r[2u64] - w).abs() < 0.01 && (r[3u64] - h).abs() < 0.01
+            && test_splits_premul_matches(q.second_ink, color) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn test_splits_bar_at(fb: ui.engine.FrameBuffers, x: f32) -> Option<u64> {
+    for i in 0u64..fb.quads.len() {
+        let q = fb.quads[i]
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        let f: [f16; 4] = std.simd.f16x4.to_array(q.fill)
+        if (r[0u64] - x).abs() < 0.01 && (r[2u64] - 6.0).abs() < 0.01 && f[3u64].to_f32() > 0.0 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "separator lines stay faint and only the focused block has a strong frame" {
     provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         defer win.close()
@@ -2289,7 +2327,14 @@ test "separator lines follow the focused block and one block has no mark" {
         let fb_a = test_splits_frame(s, mut win, mut scene)
         let top_a = test_splits_line_sum(fb_a, 69.0)
         let bottom_a = test_splits_line_sum(fb_a, 115.0)
-        assert top_a > bottom_a && top_a > 0.0 && bottom_a > 0.0
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        let faint = ui.Color.over_srgb(bg, fg, 0.20)
+        let strong = ui.Color.over_srgb(bg, fg, 0.65)
+        assert test_splits_near(top_a, faint.r + faint.g + faint.b)
+        assert test_splits_near(bottom_a, top_a)
+        assert test_splits_border_at(fb_a, 0.0, 24.0, 300.0, 45.0, strong) is .Some(_)
+        assert test_splits_border_at(fb_a, 0.0, 70.0, 300.0, 45.0, strong) is .None
+        assert test_splits_border_at(fb_a, 0.0, 116.0, 300.0, 44.0, strong) is .None
 
         let shown_c = brex.layout.Shown {
             blocks: [
@@ -2305,7 +2350,10 @@ test "separator lines follow the focused block and one block has no mark" {
         let fb_c = test_splits_frame(s, mut win, mut scene_c)
         let top_c = test_splits_line_sum(fb_c, 69.0)
         let bottom_c = test_splits_line_sum(fb_c, 115.0)
-        assert bottom_c > top_c && top_c > 0.0 && bottom_c > 0.0
+        assert test_splits_near(top_c, top_a) && test_splits_near(bottom_c, top_a)
+        assert test_splits_border_at(fb_c, 0.0, 116.0, 300.0, 44.0, strong) is .Some(_)
+        assert test_splits_border_at(fb_c, 0.0, 24.0, 300.0, 45.0, strong) is .None
+        assert test_splits_border_at(fb_c, 0.0, 70.0, 300.0, 45.0, strong) is .None
 
         let one = test_splits_shown([test_splits_block("only", "only", false, true, test_splits_rect(0.0, 24.0, 300.0, 136.0))])
         assert s.update(mut win, one, 0u64).len() == 0u64
@@ -2313,6 +2361,42 @@ test "separator lines follow the focused block and one block has no mark" {
         defer scene_one.close()
         let fb_one = test_splits_frame(s, mut win, mut scene_one)
         assert test_splits_line_sum(fb_one, 69.0) < 0.0 && test_splits_line_sum(fb_one, 115.0) < 0.0
+        assert test_splits_border_at(fb_one, 0.0, 24.0, 300.0, 136.0, strong) is .None
+    }
+}
+
+test "a focused terminal frame is drawn under its scrollbar" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
+        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
+        let initial = test_splits_shown([
+            test_splits_block("a", "a", true, true, rect_a),
+            test_splits_block("b", "b", true, false, rect_b),
+        ])
+        assert s.update(mut win, initial, 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed_shown(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+        s.prepare_frames(mut win)
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        let strong = ui.Color.over_srgb(bg, fg, 0.65)
+        let frame = test_splits_border_at(fb, 0.0, 24.0, 150.0, 136.0, strong)
+        let bar = test_splits_bar_at(fb, 140.0)
+        match (frame, bar) {
+            (.Some(frame_at), .Some(bar_at)) => assert frame_at < bar_at,
+            (_, _) => assert false,
+        }
+        assert test_splits_border_at(fb, 151.0, 24.0, 149.0, 136.0, strong) is .None
     }
 }
 
