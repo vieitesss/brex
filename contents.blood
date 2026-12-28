@@ -1,0 +1,569 @@
+/// The tab bar and the blocks under it: what the app window shows of its session.
+namespace brex.contents
+
+/// The area the blocks of a new `Contents` fill, for the window code that runs before there is one.
+pub fn pane_rect(window: (f32, f32)) -> brex.terminal.Rect {
+    area_below(brex.tabbar.State.new(), window)
+}
+
+/// The window below the tab bar, in window points.
+priv fn area_below(bar: brex.tabbar.State, window: (f32, f32)) -> brex.terminal.Rect {
+    let (width, height) = window
+    brex.terminal.Rect {
+        x: 0.0,
+        y: bar.height,
+        width,
+        height: brex.tabbar.pane_height(height, bar.height),
+    }
+}
+
+/// The tab bar and the blocks the active tab shows.
+pub struct Contents {
+    priv tabs_bar: brex.tabbar.State = brex.tabbar.State.new(),
+    priv splits: brex.splits.Splits = brex.splits.Splits.new(),
+    priv tabs_dirty: bool = false,
+    priv pointer: (f32, f32),
+}
+
+/// What the loop must do with an event `Contents.take` saw.
+pub enum Heard {
+    /// Nothing more: the event was dealt with.
+    Done,
+    /// Read it on: it is not the pointer's or the wheel's, or something covers the blocks.
+    Pass,
+    SelectTab(str),
+    NewTab,
+    Pick,
+    /// A press on a block without the focus: focus it, then `feed` it the press.
+    FocusBlock(str),
+}
+
+/// Who a pointer event belongs to.
+priv enum Owner {
+    /// The tab bar, with what a press on it hit.
+    Bar(Option<brex.tabbar.Clicked>),
+    /// A move over the bar while a scrollbar holds the pointer: not the text under it.
+    Scrollbar,
+    /// A block: its scrollbar takes what is on it or dragged from it, its text the rest.
+    Block,
+}
+
+pub fn Contents.new() -> Contents {
+    Contents { pointer: (0.0, 0.0) }
+}
+
+/// Closes every terminal shown in the blocks.
+pub fn Contents.close(move c: Contents) needs { std.sys.Net, std.sys.Random } {
+    let Contents { splits, .. } = move c
+    brex.splits.Splits.close(move splits)
+}
+
+/// Lends the blocks to `visit`, so a single block call stays inside `Contents`.
+pub fn Contents.with_splits<R: ?Discard>(mut c: Contents, visit: (mut brex.splits.Splits) -> R) -> R {
+    visit(mut c.splits)
+}
+
+/// Attaches a terminal the window opened for a shown terminal block.
+pub fn Contents.add(mut c: Contents, mut win: ui.Window, move t: brex.terminal.Terminal, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    brex.splits.Splits.add(mut c.splits, mut win, move t, now)
+}
+
+/// Loads older lines, fits, and sends keys for every live non-ended terminal.
+pub fn Contents.load_and_type(mut c: Contents, mut rex: brex.rex.Control, reported: bool, now: u64)
+    -> Vec<brex.splits.LoadRefusal>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    brex.splits.Splits.load_and_type(mut c.splits, mut rex, reported, now)?
+}
+
+/// Sends queued keys for every live non-ended terminal without loading or fitting.
+pub fn Contents.type_queued(mut c: Contents, mut rex: brex.rex.Control) -> Vec<brex.splits.LoadRefusal>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    brex.splits.Splits.type_queued(mut c.splits, mut rex)?
+}
+
+/// Reads every live terminal within one shared time limit.
+pub fn Contents.read_output(mut c: Contents, mut rex: brex.rex.Control, mut win: ui.Window,
+    limit_ns: u64) -> brex.splits.Output
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { brex.rex.Error } {
+    brex.splits.Splits.read_output(mut c.splits, mut rex, mut win, limit_ns)?
+}
+
+/// Sends every block's held-back size before the app leaves the session.
+pub fn Contents.flush_sizes(mut c: Contents, mut rex: brex.rex.Control, now: u64)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    brex.splits.Splits.flush_sizes(mut c.splits, mut rex, now)?
+}
+
+/// Lays out the active tab's blocks for the window size, updates the tabs from the view, and
+/// returns how many blocks show and which terminals to open.
+pub fn Contents.follow(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
+    window: (f32, f32), now: u64) -> (u64, Vec<str>)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let (shown_count, missing) = relayout(mut c, view, mut win, window, now)
+    if brex.tabbar.State.update(mut c.tabs_bar, view) {
+        c.tabs_dirty = true
+    }
+    (shown_count, missing)
+}
+
+/// Takes the session's new name and measured width, asking for a draw when the bar changes.
+pub fn Contents.set_name(mut c: Contents, name: str, text_w: f32) {
+    if brex.tabbar.State.set_name(mut c.tabs_bar, name, text_w) {
+        c.tabs_dirty = true
+    }
+}
+
+/// Takes a new window size: lays out the blocks and resizes the bar, asking for a draw when
+/// either changed. Unless something covers them, every block draws again for the caller's
+/// resized scene; a covered block's drawing waits until the cover goes.
+pub fn Contents.resize(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
+    window: (f32, f32), covered: bool, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let _ = relayout(mut c, view, mut win, window, now)
+    if brex.tabbar.State.resize(mut c.tabs_bar, window.0) {
+        c.tabs_dirty = true
+    }
+    if covered { return }
+
+    brex.splits.Splits.redraw_drawings(mut c.splits)
+    c.tabs_dirty = true
+}
+
+/// Takes the app window's focus changes and, unless something covers the blocks, the pointer and
+/// the wheel.
+pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Event, covered: bool,
+    now: u64) -> Heard needs { ui.WindowHost } {
+    if event.raw.kind == ui.engine.EV_BLUR {
+        brex.splits.Splits.set_focus(mut c.splits, mut win, false, now)
+    }
+    if event.raw.kind == ui.engine.EV_FOCUS {
+        brex.splits.Splits.set_focus(mut c.splits, mut win, true, now)
+    }
+    if covered { return .Pass }
+
+    match event.decoded {
+        .Position { x, y } => {
+            c.pointer = (x, y)
+            handle_pointer(mut c, mut win, event.raw, now)
+        }
+        .Wheel(wheel) => {
+            handle_wheel(mut c, mut win, event.raw, wheel, now)
+            .Done
+        }
+        _ => .Pass,
+    }
+}
+
+/// Gives a key, or a press replayed once its block has the focus, to the blocks at the pointer.
+pub fn Contents.feed(mut c: Contents, mut win: ui.Window, event: ui.engine.HostEvent, now: u64)
+    needs { ui.WindowHost } {
+    brex.splits.Splits.feed_event(mut c.splits, mut win, event, c.pointer, now)
+}
+
+/// Whether the bar or any block needs a frame drawn.
+pub fn Contents.needs_draw(c: Contents) -> bool {
+    c.tabs_dirty || brex.splits.Splits.needs_redraw(c.splits)
+}
+
+/// The block stream version and descriptors to watch, when streams changed since `seen`.
+pub fn Contents.streams(c: Contents, rex: brex.rex.Control, seen: Option<u64>) -> Option<(u64, Vec<i32>)> {
+    let version = brex.splits.Splits.streams_version(c.splits)
+    match seen {
+        .Some(seen_version) => if seen_version == version { return .None },
+        .None => {}
+    }
+    .Some((version, brex.splits.Splits.descriptors(c.splits, rex)))
+}
+
+/// How long the loop may wait on the blocks: none while the picker holds unsent keys, else the
+/// shortest wait any terminal asks for.
+pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.LoopWait, now: u64,
+    idle_ms: u64) -> u64 {
+    if picker_open {
+        if brex.splits.Splits.has_unsent_keys(c.splits) { 0u64 } else { idle_ms }
+    } else {
+        brex.splits.Splits.loop_wait(c.splits, wait, now)
+    }
+}
+
+priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
+    window: (f32, f32), now: u64) -> (u64, Vec<str>)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let shown = brex.layout.shown(view, area_below(c.tabs_bar, window))
+    let shown_count = shown.blocks.len()
+    let missing = brex.splits.Splits.update(mut c.splits, mut win, shown, now)
+    (shown_count, missing)
+}
+
+/// The one place that decides who owns a press, the moves after it and the release. The bar
+/// sees every event, to keep its hover.
+priv fn owner(mut c: Contents, kind: u32, button: ui.Button) -> Owner {
+    let (x, y) = c.pointer
+    match brex.tabbar.State.pointer_event(mut c.tabs_bar, kind, button, x, y) {
+        .Swallowed => .Bar(.None),
+        .Pressed { redraw, clicked } => {
+            if redraw { c.tabs_dirty = true }
+            .Bar(clicked)
+        }
+        .Moved { redraw } => {
+            if redraw { c.tabs_dirty = true }
+            let over_bar = kind == ui.engine.EV_MOVE && brex.tabbar.over(y, c.tabs_bar.height)
+            if over_bar && brex.splits.Splits.scrollbar_holds_pointer(c.splits) {
+                .Scrollbar
+            } else {
+                .Block
+            }
+        }
+    }
+}
+
+priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.HostEvent, now: u64)
+    -> Heard needs { ui.WindowHost } {
+    let button = ui.engine.button_from_mods(event.mods)
+    match owner(mut c, event.kind, button) {
+        .Bar(clicked) => match clicked {
+            .Some(brex.tabbar.Clicked.Tab(window_id)) => .SelectTab(window_id),
+            .Some(brex.tabbar.Clicked.Plus) => .NewTab,
+            .Some(brex.tabbar.Clicked.Name) => .Pick,
+            .None => .Done,
+        },
+        .Scrollbar => {
+            brex.splits.Splits.move_scrollbar(mut c.splits, c.pointer)
+            .Done
+        }
+        .Block => {
+            if event.kind == ui.engine.EV_DOWN {
+                let (x, y) = c.pointer
+                match brex.splits.Splits.unfocused_block_at(c.splits, x, y) {
+                    .Some(block) => return .FocusBlock(block.clone()),
+                    .None => {}
+                }
+            }
+            Contents.feed(mut c, mut win, event, now)
+            .Done
+        }
+    }
+}
+
+/// Scrolls the tab strip when the pointer is over the bar, and the block under it otherwise.
+priv fn handle_wheel(mut c: Contents, mut win: ui.Window, event: ui.engine.HostEvent,
+    wheel: brex.input.Wheel, now: u64) needs { ui.WindowHost } {
+    if !brex.tabbar.over(c.pointer.1, c.tabs_bar.height) {
+        Contents.feed(mut c, mut win, event, now)
+        return
+    }
+    if brex.tabbar.State.wheel(mut c.tabs_bar, wheel) { c.tabs_dirty = true }
+}
+
+@derive(Copy)
+priv struct Screen {
+    fg: ui.Color,
+    bg: ui.Color,
+}
+
+priv fn draw_screen<Msg: std.Clone + std.Storable>(splits: brex.splits.Splits, bar: brex.tabbar.State,
+    screen: Screen, mut v: ui.View<Msg>) {
+    v.col("brex_screen", ui.Box.fill()) { mut v =>
+        brex.tabbar.draw(bar, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
+        brex.splits.Splits.draw(splits, bar.height, mut v)
+    }
+}
+
+/// Draws the bar and the blocks and clears their need to draw.
+pub fn Contents.draw<Msg: std.Clone + std.Storable>(mut c: Contents, mut win: ui.Window,
+    mut scene: ui.Scene<Msg>) needs { ui.WindowHost } {
+    brex.splits.Splits.prepare_frames(mut c.splits, mut win)
+    scene.invalidate()
+    let (fg, bg) = brex.splits.Splits.colors(c.splits)
+
+    let screen = Screen { fg, bg }
+    let kind = scene.step_host_with(screen, mut win, |screen: Screen, mut v: ui.View<Msg>| {
+        draw_screen(c.splits, c.tabs_bar, screen, mut v)
+    })
+
+    let _ = win.present(mut scene, kind, scene.wants_frame())
+    brex.splits.Splits.presented(mut c.splits)
+    c.tabs_dirty = false
+}
+
+/// Swaps the bar inside `c` with `bar`, so a test can set one up or read it back.
+priv fn test_swap_bar(mut c: Contents, mut bar: brex.tabbar.State) {
+    let held = std.mem.replace(mut c.tabs_bar, bar.clone())
+    let _ = std.mem.replace(mut bar, move held)
+}
+
+/// Sets the bar's height, which nothing changes while brex runs yet.
+priv fn test_set_bar_height(mut c: Contents, height: f32) {
+    c.tabs_bar.height = height
+}
+
+/// Sizes the bar alone, leaving the blocks and the need to draw as they were.
+priv fn test_resize_bar(mut c: Contents, width: f32) {
+    let _ = brex.tabbar.State.resize(mut c.tabs_bar, width)
+}
+
+namespace brex.rex
+
+// `Contents` seals its fields to its namespace, and the window's tests live in this one.
+priv fn test_swap_bar(mut c: brex.contents.Contents, mut bar: brex.tabbar.State) {
+    brex.contents.test_swap_bar(mut c, mut bar)
+}
+
+priv fn test_set_bar_height(mut c: brex.contents.Contents, height: f32) {
+    brex.contents.test_set_bar_height(mut c, height)
+}
+
+priv fn test_resize_bar(mut c: brex.contents.Contents, width: f32) {
+    brex.contents.test_resize_bar(mut c, width)
+}
+
+/// Contents showing one focused terminal block, `t`'s, in a window of `window` points.
+priv fn contents_showing(mut win: ui.Window, move t: brex.terminal.Terminal, window: (f32, f32))
+    -> brex.contents.Contents needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let block = t.block()
+    let view = view_of(1u64, block, brex.layout.TERMINAL, [block.clone()])
+    let contents = brex.contents.Contents.new()
+    let _ = brex.contents.Contents.follow(mut contents, view, mut win, window, 0u64)
+    brex.contents.Contents.add(mut contents, mut win, move t, 0u64)
+    contents
+}
+
+test "a tab change, a name change and a resize ask for a draw, and drawing clears it" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-draw", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = tabs_view(1u64, "w1", ["w1", "w2"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        let renamed = tabs_view_labels(2u64, "w1", ["w1", "w2"], ["renamed", "tab 2"])
+        let _ = brex.contents.Contents.follow(mut contents, renamed, mut win, (300.0, 160.0), 0u64)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        brex.contents.Contents.set_name(mut contents, "dev", 30.0)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        brex.contents.Contents.resize(mut contents, view, mut win, (420.0, 200.0), false, 0u64)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+    }
+}
+
+test "the same name, view and size again do not ask for a draw" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-same", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = tabs_view(1u64, "w1", ["w1", "w2"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.set_name(mut contents, "dev", 30.0)
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), false, 0u64)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        brex.contents.Contents.set_name(mut contents, "dev", 30.0)
+        assert !brex.contents.Contents.needs_draw(contents)
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        assert !brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), true, 0u64)
+        assert !brex.contents.Contents.needs_draw(contents)
+    }
+}
+
+test "a new size places the blocks, and they draw again at once unless covered" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-resize", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let contents = contents_showing(mut win, test_terminal("b", (8, 20))?, (300.0, 160.0))
+        defer contents.close()
+        let view = view_of(1u64, "b", brex.layout.TERMINAL, ["b"])
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), false, 0u64)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), true, 0u64)
+        assert !brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), false, 0u64)
+        assert brex.contents.Contents.needs_draw(contents)
+
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 200.0), true, 0u64)
+        let .Some(placed) = brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+            test_splits_with_terminal(mut s, "b", |mut t: brex.terminal.Terminal| test_bar_metrics(t))
+        }) else { assert false; return }
+        assert placed.window_h == brex.tabbar.pane_height(200.0, brex.tabbar.HEIGHT)
+    }
+}
+
+test "the blocks, a press on the bar and the drawing all follow another bar height" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-height", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = split_view(1u64, "a", "vertical", ["a", "b"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.add(mut contents, mut win, test_terminal("a", (4, 12))?, 0u64)
+        brex.contents.Contents.set_name(mut contents, "dev", 30.0)
+
+        test_set_bar_height(mut contents, 40.0)
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), false, 0u64)
+
+        let .Some(placed) = brex.contents.Contents.with_splits(mut contents,
+            |mut s: brex.splits.Splits| test_splits_slot_rect(s, "a")) else { assert false; return }
+        assert placed.y == 40.0 && placed.height == 60.0
+
+        let on_bar = brex.input.decode(pointer_event(ui.engine.EV_DOWN, 10.0, 30.0))
+        assert brex.contents.Contents.take(mut contents, mut win, on_bar, false, 0u64) is .Pick
+
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        let fb = ui.engine.FrameBuffers.new()
+        fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+        ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+        // The upper block, the line between them, the lower block.
+        let _ = test_splits_solid_at(fb, 0.0, 40.0, 300.0, 60.0)
+        let _ = test_splits_solid_at(fb, 0.0, 100.0, 300.0, 1.0)
+        let _ = test_splits_solid_at(fb, 0.0, 101.0, 300.0, 59.0)
+    }
+}
+
+test "blur and focus reach the blocks whether or not something covers them" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-focus", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let t = test_terminal("b", (8, 20))?
+        test_feed(mut t, "\u{1b}[?1004h")
+        let contents = contents_showing(mut win, move t, (300.0, 160.0))
+        defer contents.close()
+        let blur = brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let focus = brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+
+        for covered in [false, true] {
+            assert brex.contents.Contents.take(mut contents, mut win, blur, covered, 0u64) is .Pass
+            let blurred = brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+                test_splits_unsent(s, "b")
+            })
+            assert blurred.ends_with("\u{1b}[O")
+
+            assert brex.contents.Contents.take(mut contents, mut win, focus, covered, 0u64) is .Pass
+            let focused = brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+                test_splits_unsent(s, "b")
+            })
+            assert focused.ends_with("\u{1b}[I")
+        }
+    }
+}
+
+test "a scrollbar drag goes on over the bar, and nothing covered reaches it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let window: (f32, f32) = (300.0, 120.0)
+        let win = ui.Window.open(window.0, window.1, "contents-drag", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let t = test_terminal("b", (4, 12))?
+        for n in 0..20 { test_feed(mut t, "line $n\r\n") }
+        test_open_older(mut t)
+        t.place(brex.contents.pane_rect(window))
+        let g = test_bar_metrics(t)
+        let x = g.zone_left() + 1.0
+        let start_y = brex.tabbar.HEIGHT + g.thumb_top() + 2.0
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        let contents = contents_showing(mut win, move t, window)
+        defer contents.close()
+
+        let down = brex.input.decode(pointer_event(ui.engine.EV_DOWN, x, start_y))
+        let onto_bar = brex.input.decode(pointer_event(ui.engine.EV_MOVE, x, bar_y))
+        let release = brex.input.decode(pointer_event(ui.engine.EV_UP, x, bar_y))
+        assert brex.contents.Contents.take(mut contents, mut win, down, false, 0u64) is .Done
+        assert brex.contents.Contents.take(mut contents, mut win, onto_bar, false, 0u64) is .Done
+        assert brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+            test_splits_bar_dragging(s, "b")
+        })
+
+        assert brex.contents.Contents.take(mut contents, mut win, onto_bar, true, 0u64) is .Pass
+        assert brex.contents.Contents.take(mut contents, mut win, release, true, 0u64) is .Pass
+        assert brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+            test_splits_bar_dragging(s, "b")
+        })
+
+        assert brex.contents.Contents.take(mut contents, mut win, release, false, 0u64) is .Done
+        assert !brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+            test_splits_bar_captured(s, "b")
+        })
+    }
+}
+
+test "only a scrollbar press swallows moves over the tab bar" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "moves", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let t = test_terminal("b", (8, 20))?
+        test_feed(mut t, "\u{1b}[?1002h\u{1b}[?1003h\u{1b}[?1006h")
+        let contents = contents_showing(mut win, move t, (300.0, 160.0))
+        defer contents.close()
+
+        let down = brex.input.decode(pointer_event(ui.engine.EV_DOWN, 30.0, 60.0))
+        let _ = brex.contents.Contents.take(mut contents, mut win, down, false, 0u64)
+        brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+            test_splits_feed_shown(mut s, "b", "\u{1b}[?1002l\u{1b}[?1003l")
+            test_splits_feed_shown(mut s, "b", "\u{1b}[?1003h\u{1b}[?1006h")
+        })
+        let bar_y = brex.tabbar.HEIGHT / 2.0
+        let onto_bar = brex.input.decode(pointer_event(ui.engine.EV_MOVE, 75.0, bar_y))
+        let _ = brex.contents.Contents.take(mut contents, mut win, onto_bar, false, 0u64)
+        let text = brex.contents.Contents.with_splits(mut contents, |mut s: brex.splits.Splits| {
+            test_splits_unsent(s, "b")
+        })
+        assert text.starts_with("\u{1b}[<0;")
+        assert text.contains("\u{1b}[<35;")
+    }
+}
+
+test "a wheel before any move scrolls the bar, and a covered move leaves the pointer where it was" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-wheel", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let ids = ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"]
+        let view = tabs_view(1u64, "w1", ids)
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), false, 0u64)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+
+        let wheel = brex.input.decode(scroll_event(0, -640))
+        assert brex.contents.Contents.take(mut contents, mut win, wheel, false, 0u64) is .Done
+        assert brex.contents.Contents.needs_draw(contents)
+
+        let below = brex.input.decode(pointer_event(ui.engine.EV_MOVE, 50.0, 100.0))
+        let _ = brex.contents.Contents.take(mut contents, mut win, below, false, 0u64)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+
+        let onto_bar = brex.input.decode(pointer_event(ui.engine.EV_MOVE, 50.0, brex.tabbar.HEIGHT / 2.0))
+        assert brex.contents.Contents.take(mut contents, mut win, onto_bar, true, 0u64) is .Pass
+        let _ = brex.contents.Contents.take(mut contents, mut win, wheel, false, 0u64)
+        assert !brex.contents.Contents.needs_draw(contents)
+    }
+}
