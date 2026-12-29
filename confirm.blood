@@ -1,5 +1,11 @@
-/// Asking before something is closed.
+/// Asking before something is closed: when brex asks, about what, and the panel that asks.
+///
+/// The panel has the session picker's look: what would close, the programs that would end, and
+/// the buttons "Cancel" and "Close".
 namespace brex.confirm
+
+/// How many programs the question names before it counts the rest.
+priv const NAMED: u64 = 3
 
 /// When brex asks before it closes a block or a tab.
 @derive(Copy, Eq)
@@ -8,4 +14,362 @@ pub enum ConfirmClose {
     /// When a program other than the shell runs in what would close.
     Automatic,
     Always,
+}
+
+/// What a close takes away.
+@derive(Eq)
+pub enum Target {
+    Block(str),
+    /// The tab of this window, with every block in it.
+    Tab(str),
+}
+
+/// Whether what `target` names is still in `view`.
+pub fn Target.exists(target: Target, view: brex.rex.SessionView) -> bool {
+    match target {
+        .Block(id) => (view.windows ?? []).any { w => brex.layout.locate(w, id) is .Some(_) },
+        .Tab(id) => (view.windows ?? []).any { w => w.window_id == id },
+    }
+}
+
+/// The terminals `target` would close.
+pub fn Target.terminals(target: Target, view: brex.rex.SessionView) -> Vec<str> {
+    match target {
+        .Block(id) => brex.layout.terminal_ids(view).filter { terminal => terminal == id },
+        .Tab(id) => {
+            for window in view.windows ?? [] {
+                if window.window_id == id { return brex.layout.window_terminals(window) }
+            }
+            []
+        }
+    }
+}
+
+/// One of the question's two buttons.
+@derive(Copy, Eq)
+pub enum Choice { Cancel, Close }
+
+/// The question brex is asking before a close.
+pub struct Question {
+    pub target: Target,
+    /// The programs that would end, those the panel counts included.
+    priv programs: Vec<str>,
+    priv chosen: Choice = .Close,
+    /// Whether it has changed since it was drawn.
+    pub dirty: bool = true,
+    priv drawn_in: Option<brex.theme.Colors> = .None,
+}
+
+pub fn Question.new(move target: Target, move programs: Vec<str>) -> Question {
+    Question { target, programs }
+}
+
+/// Whether the question or the colors changed since it was last drawn.
+pub fn Question.stale(q: Question, colors: brex.theme.Colors) -> bool {
+    q.dirty || q.drawn_in is .Some(last) && last != colors
+}
+
+/// Notes that it is on screen in `colors`.
+pub fn Question.drawn(mut q: Question, colors: brex.theme.Colors) {
+    q.dirty = false
+    q.drawn_in = .Some(colors.clone())
+}
+
+/// Takes one event from the app window, of `window` points. Returns the answer, once given.
+pub fn Question.feed(mut q: Question, event: brex.input.Event, density: brex.look.Density,
+    window: (f32, f32)) -> Option<Choice> {
+    if event.raw.kind == ui.engine.EV_KEY { return feed_key(mut q, event.raw) }
+
+    if event.raw.kind != ui.engine.EV_DOWN || !(ui.engine.button_from_mods(event.raw.mods) is .Left) { return .None }
+    let .Position { x, y } = event.decoded else { return .None }
+
+    let at = place(q, density, window)
+    if at.close.contains(x, y) { return .Some(.Close) }
+    if at.cancel.contains(x, y) || !at.panel.contains(x, y) { return .Some(.Cancel) }
+    .None
+}
+
+/// Enter presses the chosen button, Escape cancels, and the arrows and Tab move between them.
+priv fn feed_key(mut q: Question, event: ui.engine.HostEvent) -> Option<Choice> {
+    let chord = (event.mods & (brex.keys.BIT_CTRL | brex.keys.BIT_ALT | brex.keys.BIT_SUPER)) != 0u32
+    if chord { return .None }
+
+    let key = event.a
+    if key == ui.engine.HOST_KEY_ESCAPE { return .Some(.Cancel) }
+    if key == ui.engine.HOST_KEY_ENTER { return .Some(q.chosen) }
+
+    let chosen: Choice = if key == ui.engine.HOST_KEY_LEFT {
+        .Cancel
+    } else if key == ui.engine.HOST_KEY_RIGHT {
+        .Close
+    } else if key == ui.engine.HOST_KEY_TAB {
+        match q.chosen { .Cancel => .Close, .Close => .Cancel }
+    } else {
+        return .None
+    }
+    if chosen != q.chosen {
+        q.chosen = chosen
+        q.dirty = true
+    }
+    .None
+}
+
+/// Where the panel and its parts are, for drawing them and for clicks on them.
+@derive(Copy)
+priv struct Place {
+    panel: ui.Rect,
+    cancel: ui.Rect,
+    close: ui.Rect,
+    /// How many programs have a line of their own, and how many the line after them counts.
+    named: u64,
+    more: u64,
+}
+
+/// Places the panel under where the tab bar goes, moving it up in a window too low for it, and
+/// naming fewer programs in one too low even so.
+priv fn place(q: Question, density: brex.look.Density, window: (f32, f32)) -> Place {
+    let sizes = brex.look.picker(density)
+    // The borders, the margin over and under, the title, the buttons and the room over them.
+    let chrome = brex.look.BORDER * 2.0 + sizes.field_margin * 3.0 + sizes.line_h + sizes.row_h
+    let room = std.num.max(0.0, window.1 - chrome)
+    let fits = (room / sizes.line_h).to_u64()
+
+    let total = q.programs.len()
+    let named = std.num.min(total, NAMED)
+    let lines = named + if total > named { 1u64 } else { 0u64 }
+    if lines > fits {
+        named = if fits == 0u64 { 0u64 } else { std.num.min(named, fits - 1u64) }
+        lines = std.num.min(fits, named + 1u64)
+    }
+    let more = if lines > named { total - named } else { 0u64 }
+
+    let height = chrome + lines.to_f32() * sizes.line_h
+    let width = std.num.max(0.0, std.num.min(sizes.question_w, window.0 - brex.picker.SIDE_GAP * 2.0))
+    let x = std.num.max(0.0, std.f32.trunc((window.0 - width) / 2.0))
+    let below_bar = brex.look.sizes(density).bar_h + sizes.drop
+    let y = std.num.max(0.0, std.num.min(below_bar, window.1 - height))
+
+    let button_y = y + height - brex.look.BORDER - sizes.field_margin - sizes.row_h
+    let close_x = x + width - brex.look.BORDER - sizes.field_margin - sizes.button_w
+    let cancel_x = close_x - sizes.field_margin - sizes.button_w
+    Place {
+        panel: ui.Rect.new(x, y, width, height),
+        cancel: ui.Rect.new(cancel_x, button_y, sizes.button_w, sizes.row_h),
+        close: ui.Rect.new(close_x, button_y, sizes.button_w, sizes.row_h),
+        named,
+        more,
+    }
+}
+
+/// Draws the panel over the dimmed session.
+pub fn draw<Msg>(q: Question, density: brex.look.Density, window: (f32, f32), colors: brex.theme.Colors,
+    mut v: ui.View<Msg>) {
+    let sizes = brex.look.picker(density)
+    let at = place(q, density, window)
+    let p = brex.picker.palette(colors.clone())
+    let st = brex.picker.styles(p, brex.terminal.FONT_SIZE, mut v)
+    let (backdrop_style, panel_style) = brex.picker.frame_styles(true, p, mut v)
+    let button_style = v.style(ui.Style { border: .Some(p.line), border_w: brex.look.BORDER, ..ui.Style.plain() })
+
+    v.col("brex_confirm", ui.Box { style: backdrop_style, ..ui.Box.fill() }, { mut v =>
+        brex.picker.draw_scrim(density, window, colors.clone(), mut v)
+        v.spacer("brex_confirm_above", ui.Sizing.Fill, ui.Sizing.Fixed { pt: at.panel.y })
+        v.row("brex_confirm_line", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: at.panel.h } }, { mut v =>
+            v.spacer("brex_confirm_left", ui.Sizing.Fixed { pt: at.panel.x }, ui.Sizing.Fixed { pt: at.panel.h })
+            v.col("brex_confirm_panel", ui.Box {
+                style: panel_style,
+                w: ui.Sizing.Fixed { pt: at.panel.w },
+                h: ui.Sizing.Fixed { pt: at.panel.h },
+                pad: ui.Insets.all(brex.look.BORDER),
+            }, { mut v =>
+                let inner_w = at.panel.w - brex.look.BORDER * 2.0
+                let line = ui.Box {
+                    w: ui.Sizing.Fill,
+                    h: ui.Sizing.Fixed { pt: sizes.line_h },
+                    align: ui.Align.Center,
+                    pad: ui.Insets.xy(sizes.field_margin, 0.0),
+                }
+                let text_w = inner_w - sizes.field_margin * 2.0
+                v.spacer("brex_confirm_top", ui.Sizing.Fill, ui.Sizing.Fixed { pt: sizes.field_margin })
+
+                v.row("brex_confirm_title_line", line, { mut v =>
+                    let title = match q.target { .Block(_) => "Close split?", .Tab(_) => "Close tab?" }
+                    v.text("brex_confirm_title", title, st.name)
+                })
+                for ix in 0..at.named {
+                    v.row_ix(ix, line, { mut v =>
+                        let name = brex.picker.fit_label(mut v, q.programs[ix], text_w, st.font)
+                        v.text("brex_confirm_program", name, st.quiet)
+                    })
+                }
+                if at.more > 0u64 {
+                    v.row("brex_confirm_more_line", line, { mut v =>
+                        v.text("brex_confirm_more", "and ${at.more} more", st.quiet)
+                    })
+                }
+
+                v.spacer("brex_confirm_gap", ui.Sizing.Fill, ui.Sizing.Fixed { pt: sizes.field_margin })
+                v.row("brex_confirm_buttons", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: sizes.row_h } }, { mut v =>
+                    let left = at.cancel.x - at.panel.x - brex.look.BORDER
+                    v.spacer("brex_confirm_before", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: sizes.row_h })
+                    let cancel = if q.chosen is .Cancel { st.chosen } else { button_style }
+                    v.row("brex_confirm_cancel", button_box(sizes, cancel), { mut v => label("Cancel", st, mut v) })
+                    v.spacer("brex_confirm_between", ui.Sizing.Fixed { pt: sizes.field_margin }, ui.Sizing.Fixed { pt: sizes.row_h })
+                    let close = if q.chosen is .Close { st.chosen } else { button_style }
+                    v.row("brex_confirm_close", button_box(sizes, close), { mut v => label("Close", st, mut v) })
+                })
+            })
+        })
+    })
+}
+
+priv fn button_box(sizes: brex.look.Picker, style: ui.StyleId) -> ui.Box {
+    ui.Box {
+        style,
+        w: ui.Sizing.Fixed { pt: sizes.button_w },
+        h: ui.Sizing.Fixed { pt: sizes.row_h },
+        align: ui.Align.Center,
+    }
+}
+
+/// A button's text, in its middle.
+priv fn label<Msg>(text: str, st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    v.spacer("brex_confirm_label_left", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
+    v.text("brex_confirm_label", text, st.text)
+    v.spacer("brex_confirm_label_right", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
+}
+
+priv fn key(named: i32) -> brex.input.Event {
+    brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: named, b: 0, t_ns: 0u64 })
+}
+
+priv fn press_on(rect: ui.Rect) -> brex.input.Event {
+    let x = brex.input.fixed(rect.x + rect.w / 2.0)
+    let y = brex.input.fixed(rect.y + rect.h / 2.0)
+    brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: x, b: y, t_ns: 0u64 })
+}
+
+priv const WINDOW: (f32, f32) = (600.0, 400.0)
+
+priv fn asking(move programs: Vec<str>) -> Question { Question.new(.Block("b"), move programs) }
+
+priv fn answered(keys: [i32]) -> Option<Choice> {
+    let q = asking([])
+    let answer: Option<Choice> = .None
+    for named in keys { answer = Question.feed(mut q, key(named), .Compact, WINDOW) }
+    answer
+}
+
+test "Close is chosen at first, Enter presses the chosen button and Escape cancels" {
+    assert answered([ui.engine.HOST_KEY_ENTER]) == .Some(.Close)
+    assert answered([ui.engine.HOST_KEY_ESCAPE]) == .Some(.Cancel)
+    assert answered([ui.engine.HOST_KEY_SPACE]) is .None
+}
+
+test "left, right and Tab move between the buttons" {
+    let left = ui.engine.HOST_KEY_LEFT
+    let right = ui.engine.HOST_KEY_RIGHT
+    let tab = ui.engine.HOST_KEY_TAB
+    let enter = ui.engine.HOST_KEY_ENTER
+
+    assert answered([left, enter]) == .Some(.Cancel)
+    assert answered([left, left, right, enter]) == .Some(.Close)
+    assert answered([tab, enter]) == .Some(.Cancel)
+    assert answered([tab, tab, enter]) == .Some(.Close)
+}
+
+test "a click answers on a button and outside the panel, and nowhere else" {
+    for density in [brex.look.Density.Compact, .Comfortable] {
+        let at = place(asking(["vim"]), density, WINDOW)
+        let q = asking(["vim"])
+
+        assert Question.feed(mut q, press_on(at.close), density, WINDOW) == .Some(.Close)
+        assert Question.feed(mut q, press_on(at.cancel), density, WINDOW) == .Some(.Cancel)
+        assert Question.feed(mut q, press_on(ui.Rect.new(2.0, 2.0, 2.0, 2.0)), density, WINDOW) == .Some(.Cancel)
+        assert Question.feed(mut q, press_on(ui.Rect.new(at.panel.x + 4.0, at.panel.y + 4.0, 2.0, 2.0)), density, WINDOW) is .None
+    }
+}
+
+priv fn colors() -> brex.theme.Colors {
+    brex.theme.Colors { terminal: ui.terminal.Theme.dark(), kind: .Dark, accent: .None }
+}
+
+priv struct DrawApp {}
+@derive(Copy) priv enum DrawMsg { Never }
+
+priv struct Drawn {
+    texts: Vec<str>,
+    cancel: Option<ui.Rect>,
+    close: Option<ui.Rect>,
+    panel: Option<ui.Rect>,
+}
+
+priv fn drawn(q: Question, density: brex.look.Density, window: (f32, f32)) -> Drawn needs { ui.WindowHost } {
+    let win = ui.Window.open(window.0, window.1, "confirm-draw", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    defer win.close()
+    let scene = ui.Scene.open<DrawMsg>(512u64, window.0, window.1)
+    defer scene.close()
+    let _ = scene.step_host_text_with(DrawApp {}, mut win, win.host_text(), {
+        |_app: DrawApp, mut v: ui.View<DrawMsg>| brex.confirm.draw(q, density, window, colors(), mut v)
+    })
+
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let texts: Vec<str> = []
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    for run in fb.runs {
+        let from = run.byte_off.to_u64()
+        texts.push(std.text.from_utf8_lossy(bytes[from..from + run.byte_len.to_u64()]))
+    }
+
+    let panel = ui.Id.root().child("brex_confirm").child("brex_confirm_line").child("brex_confirm_panel")
+    let buttons = panel.child("brex_confirm_buttons")
+    Drawn {
+        texts,
+        cancel: scene.rect_of(buttons.child("brex_confirm_cancel")),
+        close: scene.rect_of(buttons.child("brex_confirm_close")),
+        panel: scene.rect_of(panel),
+    }
+}
+
+test "the panel says what closes, names three programs and counts the rest" {
+    provide { ui.WindowHost } {
+        let five = drawn(asking(["vim", "htop", "cargo", "node", "make"]), .Compact, WINDOW)
+        for text in ["Close split?", "vim", "htop", "cargo", "and 2 more", "Cancel", "Close"] {
+            assert five.texts.contains(text)
+        }
+        assert !five.texts.contains("node")
+
+        let tab = drawn(Question.new(.Tab("w"), []), .Compact, WINDOW)
+        assert tab.texts.len() == 3u64 && tab.texts.contains("Close tab?")
+    }
+}
+
+priv fn same(got: Option<ui.Rect>, want: ui.Rect) -> bool {
+    let .Some(r) = got else { return false }
+    r.x == want.x && r.y == want.y && r.w == want.w && r.h == want.h
+}
+
+test "the buttons are drawn where a click on them lands" {
+    provide { ui.WindowHost } {
+        for density in [brex.look.Density.Compact, .Comfortable] {
+            let q = asking(["vim", "htop"])
+            let at = place(q, density, WINDOW)
+            let shown = drawn(q, density, WINDOW)
+
+            assert same(shown.panel, at.panel)
+            assert same(shown.cancel, at.cancel)
+            assert same(shown.close, at.close)
+        }
+    }
+}
+
+test "a low window keeps the buttons in view by naming fewer programs" {
+    let q = asking(["vim", "htop", "cargo", "node"])
+    for density in [brex.look.Density.Compact, .Comfortable] {
+        let at = place(q, density, (240.0, 150.0))
+        assert at.panel.y >= 0.0 && at.panel.y + at.panel.h <= 150.0
+        assert at.named < 3u64 && at.named + at.more == 4u64
+    }
 }

@@ -2,6 +2,7 @@
 namespace brex.window
 
 pub const FRAME_NS: u64 = 8_000_000
+priv const NS_PER_MS: u64 = 1_000_000
 priv const MAX_WAIT_MS: u64 = 1_000
 priv const CREATED_EMPTY_NS: u64 = 2_000_000_000
 /// A key typed as one session ends can reach the next before the user notices. Wait about the
@@ -366,9 +367,7 @@ priv fn close_picker(mut live: brex.live.Live, mut shortcuts: brex.actions.Short
     let _ = std.mem.replace(mut live.overlay, .None)
     shortcuts.clear_picker()
     resize_scene(mut scene, size.0, size.1)
-    live.contents.with_splits(|mut splits: brex.splits.Splits| {
-        brex.splits.Splits.redraw_drawings(mut splits)
-    })
+    brex.contents.Contents.uncover(mut live.contents)
 }
 
 priv fn overlay_event(mut live: brex.live.Live, mut win: ui.Window, input: Input, mut shortcuts: brex.actions.Shortcuts,
@@ -679,6 +678,7 @@ priv fn run_session(move state: brex.live.SessionState, mut win: ui.Window, mut 
 priv fn arrange_session(mut contents: brex.contents.Contents, settings: brex.settings.Settings,
     view: brex.rex.SessionView, mut win: ui.Window, window: (f32, f32), covered: bool, now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    brex.contents.Contents.set_confirm_close(mut contents, settings.confirm_close)
     brex.contents.Contents.set_tab_names(mut contents, settings.tab_names, view)
     brex.contents.Contents.set_look(mut contents, settings.look, view, mut win, window, covered, now)
 }
@@ -719,6 +719,27 @@ priv fn follow_and_service(
     changed: bool,
 }
 
+/// Draws the session with the question over it, if a frame of the blocks is `due` or the question
+/// or the colors changed. Returns whether it drew.
+priv fn draw_question(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Scene<Nothing>,
+    colors: brex.theme.Colors, window: (f32, f32), due: bool) -> bool needs { ui.WindowHost } {
+    let found = std.mem.replace(mut live.question, .None)
+    let .Some(asked) = found else { return false }
+    let question = asked
+
+    let draws = due || question.stale(colors.clone())
+    if draws {
+        let density = brex.contents.Contents.density(live.contents)
+        brex.contents.Contents.draw_under(mut live.contents, colors.clone(), mut win, mut scene, { |mut v: ui.View<Nothing>|
+            brex.confirm.draw(question, density, window, colors.clone(), mut v)
+        })
+        question.drawn(colors)
+    }
+
+    live.question = .Some(move question)
+    draws
+}
+
 /// Draws the picker overlay when open, otherwise the terminal frame. Returns the wait inputs, or
 /// `.None` when the open overlay was taken away.
 priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Scene<Nothing>,
@@ -735,6 +756,14 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
         live.overlay = .Some(move picker)
         changed = false
         drawn_at = now
+    } else if live.question is .Some(_) {
+        // The bar is drawn again when the question goes; until then only the blocks ask.
+        changed = brex.contents.Contents.blocks_need_draw(live.contents) || win.has_pending_submit()
+        let due = changed && now - drawn_at >= FRAME_NS
+        if draw_question(mut live, mut win, mut scene, colors, window, due) {
+            drawn_at = now
+            changed = false
+        }
     } else if changed && now - drawn_at >= FRAME_NS {
         brex.contents.Contents.draw(mut live.contents, colors, mut win, mut scene)
         drawn_at = now
@@ -745,6 +774,10 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
 
 /// How long the next pass waits for input.
 priv fn wait_ms(live: brex.live.Live, drained: bool, changed: bool, now: u64) -> u64 {
+    // Under the question nothing blinks, scrolls or hovers: only output asks for another pass.
+    if live.overlay is .None && live.question is .Some(_) {
+        return if !drained { 0u64 } else if changed { FRAME_NS / NS_PER_MS } else { MAX_WAIT_MS }
+    }
     brex.contents.Contents.wait_ms(live.contents, live.overlay is .Some(_),
         brex.terminal.LoopWait { drained, changed }, now, MAX_WAIT_MS)
 }
@@ -1109,6 +1142,13 @@ priv fn apply_effect(
         .Select { session_id, label, view } => {
             .Switch(SwitchTarget { session_id, label, view, pending: [] })
         }
+        .Close(target) => match brex.contents.Contents.question(live.contents, live.state.view, target.clone()) {
+            .Some(question) => {
+                live.question = .Some(move question)
+                .Continue
+            }
+            .None => close_now(mut live, mut win, mut rex, input, move target, open)?,
+        }
     }
 }
 
@@ -1174,7 +1214,7 @@ priv fn service_rex(
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let released = refresh_shortcuts(mut shortcuts, mut rex)?
-    if live.overlay is .None {
+    if live.overlay is .None && live.question is .None {
         feed_released(mut win, mut live.contents, released, now)
     }
     loop {
@@ -1189,6 +1229,52 @@ priv fn service_rex(
             }
         }
     }
+}
+
+priv fn close_now(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex.rex.Control, input: Input,
+    move target: brex.confirm.Target,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt) -> SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    brex.actions.close(mut rex, live.state.session, target)?
+    live.reread_view(mut win, mut rex, input, open)?
+}
+
+/// Gives the input to the question until it is answered, and closes what it asked about on
+/// "Close". Returns what that leads to, or none once the input runs out.
+priv fn question_take(mut live: brex.live.Live, mut win: ui.Window, mut input: Input,
+    mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control, now: u64,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt) -> Option<SessionOutcome>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    let found = std.mem.replace(mut live.question, .None)
+    let .Some(asked) = found else { return .None }
+    let question = asked
+
+    while input.next() is .Some(event) {
+        if event.raw.kind == ui.engine.EV_QUIT { return .Some(.Closed) }
+        let size = input.size()
+        if event.decoded is .Size { .. } {
+            brex.contents.Contents.resize(mut live.contents, live.state.view, mut win, size, true, now)
+            resize_scene(mut scene, size.0, size.1)
+            question.dirty = true
+            continue
+        }
+
+        // Covered, `Contents` takes only the focus: every other event is the question's.
+        let _ = brex.contents.Contents.take(mut live.contents, mut win, event, true, now)
+        let density = brex.contents.Contents.density(live.contents)
+        let choice = question.feed(event, density, size) ?? continue
+
+        brex.contents.Contents.uncover(mut live.contents)
+        return match choice {
+            .Cancel => .Some(.Continue),
+            .Close => .Some(close_now(mut live, mut win, mut rex, input, question.target.clone(), open)?),
+        }
+    }
+
+    live.question = .Some(move question)
+    .None
 }
 
 /// Runs the buffered host events, performing shortcuts and following the view between them.
@@ -1210,6 +1296,14 @@ fn drive_events(
         match service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, now, open)? {
             .Continue => {}
             outcome => return outcome,
+        }
+
+        if live.overlay is .None && live.question is .Some(_) {
+            match question_take(mut live, mut win, mut input, mut scene, mut rex, now, open)? {
+                .None => return .Continue,
+                .Some(.Continue) => continue,
+                .Some(outcome) => return outcome,
+            }
         }
 
         if live.overlay is .Some(_) {
@@ -1552,13 +1646,13 @@ test "closing the last tab opens nothing and ends the session" {
         defer live.contents.close()
 
         let effect = brex.actions.perform(mut c, "s", live.state.view, shortcuts, "client.tab.close", .None)?
-        assert effect is .View
+        assert effect is .Close(_)
         let scene = ui.Scene.open<brex.window.Nothing>(512, 800.0, 600.0)
         defer scene.close()
         let ended = brex.window.apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, effect, 0u64,
             test_open)?
         assert ended is .Emptied
-        expect_sent(server, "session.close_window", "{\"session_id\":\"s\",\"undoable\":true}")
+        expect_sent(server, "session.close_window", "{\"session_id\":\"s\",\"window_id\":\"w1\",\"undoable\":true}")
         expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
         assert c.next_id == 3u64
     }
@@ -2475,6 +2569,217 @@ test "a click on a header's button does its action for that block, after the key
 
         expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
         expect_sent(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b2\",\"undoable\":true}")
+    }
+}
+
+priv fn close_shortcuts() -> brex.actions.Shortcuts {
+    let bindings: Vec<brex.keys.Binding> = [
+        brex.keys.Binding { keys: ["ctrl+shift+w"], action: "pane.close" },
+        brex.keys.Binding { keys: ["ctrl+shift+q"], action: "client.tab.close" },
+    ]
+    brex.actions.Shortcuts.from_bindings(move bindings)
+}
+
+priv fn ctrl_shift(letter: u8) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: raw_ctrl() | HOST_SHIFT, a: 0, b: letter.to_i32(), t_ns: 0u64 }
+}
+
+priv fn named_key(named: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: named, b: 0, t_ns: 0u64 }
+}
+
+priv fn side_by_side(move view: SessionView) -> brex.live.SessionState {
+    brex.live.SessionState { path: "/work", session: "s", label: "dev", view, shown: "" }
+}
+
+test "with confirm_close, a close by keys asks first, holds the keys back and closes what it asked about" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = side_by_side(split_view(1u64, "b1", "horizontal", ["b1", "b2"]))
+        let (c, server) = test_replies([
+            ok(1, test_reply(split_view(2u64, "b2", "horizontal", ["b1", "b2"]))),
+            ok(2, "{\"revision\":3}"),
+            ok(3, test_reply(test_view(3u64, "b2", brex.layout.TERMINAL, ["b2"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let shortcuts = close_shortcuts()
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
+        let live = live_of_two(mut win, move state, move first, move second, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+        brex.contents.Contents.set_confirm_close(mut live.contents, .Always)
+
+        input.script([ctrl_shift('w'), text_host('a'), pointer_event(ui.engine.EV_DOWN, 150.0, 80.0)])
+        let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+
+        assert live.question is .Some(_)
+        assert c.next_id == 1u64
+        assert test_splits_unsent(live.contents.splits, "b1") == ""
+
+        // The focus moves on while brex asks.
+        let _ = live.reread_view(mut win, mut c, input, test_open)?
+        input.script([named_key(ui.engine.HOST_KEY_ENTER)])
+        let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+
+        assert live.question is .None
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+        expect_sent(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"undoable\":true}")
+        expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+    }
+}
+
+test "Escape and a click outside cancel the question, and keys reach the terminal again" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        for cancel in [named_key(ui.engine.HOST_KEY_ESCAPE), pointer_event(ui.engine.EV_DOWN, 2.0, 150.0)] {
+            let input = brex.window.Input.new((300.0, 160.0))
+            let state = side_by_side(split_view(1u64, "b1", "horizontal", ["b1", "b2"]))
+            let (c, server) = test_replies([ok(1, "{\"bytes_written\":1}")])?
+            defer std.sys.Net.close_quiet(move server)
+            defer c.close()
+
+            let win = ui.Window.headless(.Dark)
+            let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+            let shortcuts = close_shortcuts()
+            let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+            defer std.sys.Net.close_quiet(move first_peer)
+            defer std.sys.Net.close_quiet(move second_peer)
+            let live = live_of_two(mut win, move state, move first, move second, (300.0, 160.0))
+            defer win.close()
+            defer live.contents.close()
+            brex.contents.Contents.set_confirm_close(mut live.contents, .Always)
+
+            input.script([ctrl_shift('w'), cancel, text_host('a')])
+            let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+            let _ = live.send_typed(mut win, mut c, input, 0u64, test_open)?
+
+            assert live.question is .None
+            expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
+        }
+    }
+}
+
+test "a header's close button asks, and so does closing a tab, which closes the tab it asked about" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = side_by_side(split_view(1u64, "b1", "horizontal", ["b1", "b2"]))
+        let (c, server) = test_replies([
+            ok(1, "{\"revision\":2}"),
+            ok(2, test_reply(split_view(2u64, "b1", "horizontal", ["b1", "b2"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let shortcuts = close_shortcuts()
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
+        let live = live_of_two(mut win, move state, move first, move second, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+        brex.contents.Contents.set_confirm_close(mut live.contents, .Always)
+
+        let header = live.contents.with_splits(|mut s: brex.splits.Splits| test_splits_header_rect(s, "b2"))
+        let x = header.x + header.width - 12.0
+        let y = header.y + 9.5
+        input.script([pointer_event(ui.engine.EV_DOWN, x, y), pointer_event(ui.engine.EV_UP, x, y)])
+        let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+        assert live.question is .Some(_)
+        assert c.next_id == 1u64
+
+        input.script([named_key(ui.engine.HOST_KEY_ESCAPE), ctrl_shift('q')])
+        let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+        assert live.question is .Some(_)
+        assert c.next_id == 1u64
+
+        input.script([named_key(ui.engine.HOST_KEY_ENTER)])
+        let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+        expect_sent(server, "session.close_window", "{\"session_id\":\"s\",\"window_id\":\"w1\",\"undoable\":true}")
+    }
+}
+
+test "the question goes when what it asks about ends" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = side_by_side(split_view(1u64, "b1", "horizontal", ["b1", "b2"]))
+        let (c, server) = test_replies([
+            ok(1, test_reply(test_view(2u64, "b1", brex.layout.TERMINAL, ["b1"]))),
+            ok(2, test_reply(test_view(3u64, "b2", brex.layout.TERMINAL, ["b2"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
+        let live = live_of_two(mut win, move state, move first, move second, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+        brex.contents.Contents.set_confirm_close(mut live.contents, .Always)
+        live.question = brex.contents.Contents.question(live.contents, live.state.view, .Block("b1"))
+
+        // Its neighbour ends: the question stays.
+        let _ = live.reread_view(mut win, mut c, input, test_open)?
+        assert live.question is .Some(_)
+
+        let _ = live.reread_view(mut win, mut c, input, test_open)?
+        assert live.question is .None
+        assert brex.contents.Contents.needs_draw(live.contents)
+    }
+}
+
+test "under the question the programs' output keeps arriving, keys stay back and an idle loop sleeps" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+
+        let state = side_by_side(test_view(1u64, "b1", brex.layout.TERMINAL, ["b1"]))
+        let (t, peer) = pass_terminal("b1", (24, 80))?
+        defer std.sys.Net.close_quiet(move peer)
+        test_clear_redraw(mut t)
+        let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT,
+            "snapshot\u{1b}_rex1;7;{\"type\":\"theme\"}\u{1b}\\\u{1b}]2;from output\u{7}hello from the terminal\r\n", .None)
+
+        let win = ui.Window.open(300.0, 160.0, "question output", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let letter: u8 = 'a'
+        assert win.post_event(ui.engine.EV_TEXT, 0u32, 0, letter.to_i32())
+        let scene = ui.Scene.open<brex.window.Nothing>(512u64, 300.0, 160.0)
+        defer scene.close()
+        let input = brex.window.Input.new((300.0, 160.0))
+        let shortcuts = close_shortcuts()
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer live.contents.close()
+        brex.contents.Contents.set_confirm_close(mut live.contents, .Always)
+        live.question = brex.contents.Contents.question(live.contents, live.state.view, .Block("b1"))
+        std.sys.Net.send(peer, frame)?
+        let drawn_at = 0u64
+
+        let outcome = brex.window.session_pass(mut live, mut win, mut c, mut poll, mut shortcuts,
+            mut scene, test_colors(), mut input, mut drawn_at, [], gone_open)?
+
+        assert outcome is .Continue
+        assert live.question is .Some(_)
+        let shown = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b1", |mut t: brex.terminal.Terminal| test_row_text(t, 0)))
+        let .Some(row) = shown else { assert false; return }
+        assert row.starts_with("hello from the terminal")
+        assert test_splits_unsent(live.contents.splits, "b1") == ""
+        assert drawn_at > 0u64
+        let panel = ui.Id.root().child("brex_window").child("brex_confirm")
+        assert scene.rect_of(panel) is .Some
+        assert brex.window.wait_ms(live, true, false, std.sys.Clock.now()) == brex.window.MAX_WAIT_MS
+        assert brex.window.wait_ms(live, false, false, std.sys.Clock.now()) == 0u64
     }
 }
 
