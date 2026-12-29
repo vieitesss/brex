@@ -43,6 +43,12 @@ priv const SCROLL_STEP_NS: u64 = 250_000_000
 /// little late still draws 30 a second.
 priv const DOT_FRAME_NS: u64 = 30_000_000
 priv const NS_PER_MS: u64 = 1_000_000
+/// Time each of the two hops of a tab's icon takes.
+priv const HOP_NS: u64 = 350_000_000
+/// How many points each hop rises.
+priv const HOP_RISES: [f32; 2] = [3.0, 1.5]
+/// Time from one pair of hops to the next.
+priv const HOP_EVERY_NS: u64 = 4_000_000_000
 /// How long tabs take to slide to their new places.
 priv const SLIDE_NS: u64 = 150_000_000
 
@@ -156,6 +162,10 @@ pub struct State {
     tabs_named: Vec<brex.names.Named> = [],
     /// The time the working dots are drawn at.
     dots_at: u64 = 0u64,
+    /// The tabs whose mark says they wait or failed, each with when that mark appeared.
+    hops: Vec<(str, u64)> = [],
+    /// The time the icons' hops are drawn at; 0 draws every icon at rest.
+    hop_at: u64 = 0u64,
     slide: Option<Slide> = .None,
 }
 
@@ -306,11 +316,26 @@ priv fn State.hover(s: State) -> Target {
 }
 
 /// Sets what each tab is called and what runs in it, saying whether drawing is needed. It
-/// moves nothing: tabs share the width whatever they are called.
-pub fn State.set_tab_names(mut s: State, tabs: Vec<brex.names.Named>) -> bool {
+/// moves nothing: tabs share the width whatever they are called. A mark that makes an icon hop
+/// and wasn't there before appears `now`.
+pub fn State.set_tab_names(mut s: State, tabs: Vec<brex.names.Named>, now: u64 = 0u64) -> bool {
     if s.tabs_named == tabs { return false }
     s.tabs_named = tabs.clone()
+
+    let hops: Vec<(str, u64)> = []
+    for named in tabs {
+        if named.status != .Some(.Blocked) && named.status != .Some(.Error) { continue }
+        hops.push((named.window_id.clone(), State.marked_at(s, named.window_id) ?? now))
+    }
+    s.hops = move hops
     true
+}
+
+/// How far above its rest the tab's icon is drawn.
+priv fn State.lift(s: State, tab: brex.layout.Tab) -> f32 {
+    if tab.active { return 0.0 }
+    let since = State.marked_at(s, tab.window_id) ?? return 0.0
+    hop_height(since, s.hop_at)
 }
 
 /// What a tab shows: its label and no program until it is named.
@@ -397,10 +422,12 @@ priv fn State.slide_from(mut s: State, was: Shot, now: u64) {
     s.slide = .Some(Slide { time: brex.motion.timeline(now, SLIDE_NS), from: was.drawn.clone(), front })
 }
 
-/// Shows every tab in its place at once, saying whether any was on its way.
+/// Shows every tab in its place and every icon at rest at once, saying whether any tab was on
+/// its way. Icons that hop go on from the next tick.
 pub fn State.end_slide(mut s: State) -> bool {
     let sliding = s.slide is .Some(_)
     s.slide = .None
+    s.hop_at = 0u64
     sliding
 }
 
@@ -483,13 +510,73 @@ pub fn State.end_drag(mut s: State, now: u64, animations: bool) -> bool {
 }
 
 /// Lets time pass: moves sliding tabs on, scrolls the strip under a tab held near one of its ends,
-/// and moves the working dots, also while `dots_elsewhere` shows some outside the strip. Returns
-/// whether the bar needs drawing.
-pub fn State.tick(mut s: State, now: u64, dots_elsewhere: bool = false) -> bool {
+/// moves the working dots, also while `dots_elsewhere` shows some outside the strip, and moves
+/// the hopping icons when `look` animates. Returns whether the bar needs drawing.
+pub fn State.tick(mut s: State, now: u64, dots_elsewhere: bool = false, look: brex.look.Look = brex.look.Look {}) -> bool {
     let slid = State.move_slide(mut s, now)
     let moved = State.move_dots(mut s, now, dots_elsewhere)
     let scrolled = State.scroll_held(mut s, now)
-    slid || moved || scrolled
+    let hopped = look.animations && State.move_hops(mut s, now)
+    slid || moved || scrolled || hopped
+}
+
+/// When the mark of the tab's hopping icon appeared, if it has one.
+priv fn State.marked_at(s: State, window_id: str) -> Option<u64> {
+    for (id, at) in s.hops {
+        if id == window_id { return .Some(at) }
+    }
+    .None
+}
+
+/// When the icons that hop on the visible part of the strip appeared to need it: the active tab's
+/// rests.
+priv fn State.hoppers(s: State) -> Vec<u64> {
+    let m = State.metrics(s)
+    let out: Vec<u64> = []
+    for place in m.first..s.tabs.len() {
+        if (place - m.first).to_f32() * m.tab_w + s.sizes.tab_pad >= m.visible_w { break }
+        let tab = s.tabs[place]
+        if tab.active { continue }
+        if State.marked_at(s, tab.window_id) is .Some(since) { out.push(since) }
+    }
+    out
+}
+
+/// When the next frame of a hop is due, while some icon hops: a frame after the one drawn during
+/// a pair of hops, at once if an icon is still drawn in the air after one, else at the next pair.
+priv fn State.hop_due(s: State, now: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for since in State.hoppers(s) {
+        let into = (now - since) % HOP_EVERY_NS
+        let pair = now - into
+        let at = if into < 2u64 * HOP_NS {
+            std.num.min(s.hop_at + brex.motion.FRAME_NS, pair + 2u64 * HOP_NS)
+        } else if hop_height(since, s.hop_at) > 0.0 {
+            now
+        } else {
+            pair + HOP_EVERY_NS
+        }
+        due = sooner(due, .Some(at))
+    }
+    due
+}
+
+priv fn State.move_hops(mut s: State, now: u64) -> bool {
+    let due = State.hop_due(s, now) ?? return false
+    if now < due { return false }
+    s.hop_at = now
+    true
+}
+
+/// How many points above its rest an icon whose mark appeared at `since` is at `at`: in each of
+/// its two hops up and down like a thrown ball.
+priv fn hop_height(since: u64, at: u64) -> f32 {
+    if at < since { return 0.0 }
+    let into = (at - since) % HOP_EVERY_NS
+    let hop = into / HOP_NS
+    if hop >= 2u64 { return 0.0 }
+    let t = (into % HOP_NS).to_f32() / HOP_NS.to_f32()
+    HOP_RISES[hop] * 4.0 * t * (1.0 - t)
 }
 
 priv fn State.move_dots(mut s: State, now: u64, elsewhere: bool) -> bool {
@@ -521,13 +608,22 @@ priv fn State.scroll_held(mut s: State, now: u64) -> bool {
     moved
 }
 
-/// How long the loop may wait before the strip has to scroll again or the working dots have to
-/// move, when either is going on. `dots_elsewhere` says whether dots show outside the strip.
-pub fn State.wait_ms(s: State, now: u64, dots_elsewhere: bool = false) -> Option<u64> {
+/// How long the loop may wait before the strip has to scroll again, or the working dots or a
+/// hopping icon have to move, when any is going on. `dots_elsewhere` says whether dots show
+/// outside the strip.
+pub fn State.wait_ms(s: State, now: u64, dots_elsewhere: bool = false,
+    look: brex.look.Look = brex.look.Look {}) -> Option<u64> {
     let dots = State.dots_wait_ms(s, now, dots_elsewhere)
-    let scroll = State.scroll_wait_ms(s, now)
-    let waited = scroll ?? return dots
-    .Some(std.num.min(waited, dots ?? waited))
+    let hop: Option<u64> = if !look.animations { .None }
+        else if State.hop_due(s, now) is .Some(at) { .Some(ms_until(at, now)) }
+        else { .None }
+    sooner(State.scroll_wait_ms(s, now), sooner(dots, hop))
+}
+
+/// The shorter of two waits, where `.None` asks for none.
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let first = a ?? return b
+    .Some(std.num.min(first, b ?? first))
 }
 
 priv fn State.scroll_wait_ms(s: State, now: u64) -> Option<u64> {
@@ -998,7 +1094,7 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
                         } else {
                             .Plain
                         }
-                        draw_tab(State.named(state, tab), state.pictures, m.strip_x + span.x, look, sizes, span.w, styles, colors, p, mut v)
+                        draw_tab(State.named(state, tab), state.pictures, m.strip_x + span.x, look, sizes, span.w, State.lift(state, tab), styles, colors, p, mut v)
                         v.spacer("brex_tab_space", ui.Sizing.Fixed { pt: sizes.tab_gap }, ui.Sizing.Fill)
                     }
                 })
@@ -1010,7 +1106,7 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
                 v.spacer("brex_tab_before", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fill)
                 v.row("brex_tab_dragged", ui.Box { w: ui.Sizing.Fixed { pt: m.tab_w }, h: ui.Sizing.Fill }, { mut v =>
                     // It looks like the active one, whose fill hides the tabs under it.
-                    draw_tab(State.named(state, state.tabs[home]), state.pictures, m.strip_x + left, .Active, sizes, m.tab_w, styles, colors, p, mut v)
+                    draw_tab(State.named(state, state.tabs[home]), state.pictures, m.strip_x + left, .Active, sizes, m.tab_w, State.lift(state, state.tabs[home]), styles, colors, p, mut v)
                 })
             })
         }
@@ -1018,9 +1114,9 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
 }
 
 /// Draws one tab in a slot `slot_w` wide that starts `slot_x` points into the window: its program's icon, its name, and its status mark at
-/// the end, in the room that is kept for it.
+/// the end, in the room that is kept for it. The icon is drawn `lift` points above its rest.
 priv fn draw_tab<Msg>(named: brex.names.Named, pictures: brex.pictures.Shown, slot_x: f32, look: Look, sizes: brex.look.Sizes, slot_w: f32,
-    styles: TabStyles, colors: brex.theme.Colors, p: Palette, mut v: ui.View<Msg>) {
+    lift: f32, styles: TabStyles, colors: brex.theme.Colors, p: Palette, mut v: ui.View<Msg>) {
     let width = std.num.max(0.0, slot_w - sizes.tab_gap)
     let (style, names) = match look {
         .Active => (styles.active, styles.active_names),
@@ -1046,7 +1142,11 @@ priv fn draw_tab<Msg>(named: brex.names.Named, pictures: brex.pictures.Shown, sl
             let at = slot_x + sizes.tab_pad
             v.spacer("brex_tab_icon_lead", ui.Sizing.Fixed { pt: std.f32.ceil(at) - at }, ui.Sizing.Fill)
         }
-        brex.icons.draw(named.programs, picture, sizes.badge, p.fg, p.bg, colors, mut v)
+        v.col("brex_tab_hop", ui.Box { w: ui.Sizing.Fixed { pt: sizes.badge }, h: ui.Sizing.Fill }, { mut v =>
+            let above = (sizes.tab_h - sizes.badge) / 2.0 - lift
+            v.spacer("brex_tab_icon_top", ui.Sizing.Fill, ui.Sizing.Fixed { pt: above })
+            brex.icons.draw(named.programs, picture, sizes.badge, p.fg, p.bg, colors, mut v)
+        })
         v.spacer("brex_tab_icon_gap", ui.Sizing.Fixed { pt: sizes.badge_gap }, ui.Sizing.Fill)
 
         let status_room = sizes.badge_gap + sizes.status
@@ -2510,7 +2610,7 @@ priv fn drawn(state: State, width: f32, colors: brex.theme.Colors) -> Drawn need
         let tab = strip.index(place).child("brex_tab")
         let .Some(r) = scene.rect_of(tab) else { continue }
         out.tabs.push(r)
-        if scene.rect_of(tab.child("brex_icon")) is .Some(icon) { out.icons.push(icon) }
+        if scene.rect_of(tab.child("brex_tab_hop").child("brex_icon")) is .Some(icon) { out.icons.push(icon) }
         if scene.rect_of(tab.child("brex_tab_label")) is .Some(label) { out.labels.push(label) }
     }
     out
@@ -2782,6 +2882,150 @@ test "a late tick draws the dots where the clock says, however many frames were 
         for (i, opacity) in [(0u64, 1.0f32), (1u64, 0.5), (2u64, 0.3333)] {
             assert same_ink(quads[i].1, ui.Color { a: opacity, ..accent })
         }
+    }
+}
+
+/// A bar of `marks.len() + 1` tabs, `w0` active with no mark and each other one marked as
+/// `marks` says, at the start.
+priv fn hopping(density: brex.look.Density, marks: [brex.names.Mark]) -> State {
+    let ids = ["w0", "w1", "w2"]
+    let bar = bar_for(view_of_ids(.Some("w0"), ids), 600.0, 0.0)
+    bar.sizes = brex.look.sizes(density)
+    mark_tabs(mut bar, marks, 0u64)
+    bar
+}
+
+/// Marks the tabs after the first as `marks` says, `ms` after the start.
+priv fn mark_tabs(mut s: State, marks: [brex.names.Mark], ms: u64) {
+    let tabs: Vec<brex.names.Named> = [running("w0", "a", "vim")]
+    for i in 0..marks.len() {
+        let tab = running(if i == 0u64 { "w1" } else { "w2" }, "b", "vim")
+        tab.status = .Some(marks[i])
+        tabs.push(move tab)
+    }
+    let _ = State.set_tab_names(mut s, tabs, test_ms(ms))
+}
+
+/// How far above its rest each tab's icon is drawn, `ms` after the start, once the bar has ticked.
+priv fn lifts(mut s: State, ms: u64, animations: bool = true) -> Vec<f32> needs { ui.WindowHost } {
+    let _ = State.tick(mut s, test_ms(ms), false, brex.look.Look { animations })
+    let out = drawn(s, s.width, brex.rex.test_tabbar_colors())
+    let lifts: Vec<f32> = []
+    for i in 0..out.icons.len() {
+        let tab = out.tabs[i]
+        assert out.icons[i].y >= tab.y && out.icons[i].y + out.icons[i].h <= tab.y + tab.h
+        lifts.push(tab.y + (tab.h - s.sizes.badge) / 2.0 - out.icons[i].y)
+    }
+    lifts
+}
+
+test "the icon of a tab that waits or failed hops twice, then rests until 4 s on, inside the tab" {
+    provide { ui.WindowHost } {
+        for density in [brex.look.Density.Comfortable, .Compact] {
+            for mark in [brex.names.Mark.Blocked, .Error] {
+                let bar = hopping(density, [mark])
+                // The start, top and end of each hop, a rest, and the next time round.
+                for (ms, high) in [(0u64, 0.0f32), (175u64, 3.0), (350u64, 0.0), (525u64, 1.5), (700u64, 0.0),
+                    (2_000u64, 0.0), (3_999u64, 0.0), (4_000u64, 0.0), (4_175u64, 3.0), (4_525u64, 1.5)] {
+                    let got = lifts(mut bar, ms)
+                    assert got[0u64] == 0.0 && std.f32.abs(got[1u64] - high) < 0.01
+                }
+            }
+            for mark in [brex.names.Mark.Working { progress: .Some(40u64) }, .Done] {
+                let bar = hopping(density, [mark])
+                assert lifts(mut bar, 175u64)[1u64] == 0.0
+            }
+        }
+    }
+}
+
+/// Whether icons are drawn as high above their rest as `want` says.
+priv fn high(got: Vec<f32>, want: [f32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() {
+        if std.f32.abs(got[i] - want[i]) > 0.01 { return false }
+    }
+    true
+}
+
+test "tabs whose marks came at different times each hop in their own time" {
+    provide { ui.WindowHost } {
+        let bar = hopping(brex.look.DEFAULT, [.Blocked])
+        mark_tabs(mut bar, [.Blocked, .Error], 1_000u64)
+        assert high(lifts(mut bar, 1_175u64), [0.0, 0.0, 3.0])
+        // A tab that goes from waiting to failed keeps its time.
+        mark_tabs(mut bar, [.Error, .Error], 2_000u64)
+        assert high(lifts(mut bar, 4_175u64), [0.0, 3.0, 0.0])
+        assert high(lifts(mut bar, 5_175u64), [0.0, 0.0, 3.0])
+    }
+}
+
+test "the active tab's icon rests, and a mark that goes away midway lands it" {
+    provide { ui.WindowHost } {
+        let bar = hopping(brex.look.DEFAULT, [.Blocked])
+        assert high(lifts(mut bar, 175u64), [0.0, 3.0, 0.0])
+        let _ = State.update(mut bar, view_of_ids(.Some("w1"), ["w0", "w1", "w2"]), test_ms(180u64), false)
+        assert high(lifts(mut bar, 200u64), [0.0, 0.0, 0.0])
+        assert State.wait_ms(bar, test_ms(200u64)) is .None
+
+        // The mark is as old as it was once another tab is the active one.
+        let _ = State.update(mut bar, view_of_ids(.Some("w0"), ["w0", "w1", "w2"]), test_ms(300u64), false)
+        assert high(lifts(mut bar, 4_175u64), [0.0, 3.0, 0.0])
+
+        mark_tabs(mut bar, [.Done], 4_180u64)
+        assert high(lifts(mut bar, 4_200u64), [0.0, 0.0, 0.0])
+        assert State.wait_ms(bar, test_ms(4_200u64)) is .None
+
+        // A mark that comes back starts over.
+        mark_tabs(mut bar, [.Blocked], 5_000u64)
+        assert high(lifts(mut bar, 5_175u64), [0.0, 3.0, 0.0])
+    }
+}
+
+test "hopping icons ask for frames during a hop, and between hops only for the next one" {
+    let bar = hopping(brex.look.DEFAULT, [.Blocked])
+    assert State.wait_ms(bar, test_ms(0u64)) == .Some(0u64)
+    assert State.tick(mut bar, test_ms(0u64))
+    assert State.wait_ms(bar, test_ms(0u64)) == .Some(16u64)
+    assert !State.tick(mut bar, test_ms(15u64))
+    assert State.tick(mut bar, test_ms(16u64))
+
+    // The last frame is the one that lands.
+    assert State.tick(mut bar, test_ms(690u64))
+    assert State.wait_ms(bar, test_ms(690u64)) == .Some(10u64)
+    assert State.tick(mut bar, test_ms(700u64))
+    assert State.wait_ms(bar, test_ms(700u64)) == .Some(3_300u64)
+    assert !State.tick(mut bar, test_ms(2_000u64))
+    assert State.tick(mut bar, test_ms(4_000u64))
+
+    // A late wake-up lands an icon left in the air at once.
+    assert State.tick(mut bar, test_ms(4_175u64))
+    assert State.wait_ms(bar, test_ms(5_000u64)) == .Some(0u64)
+    assert State.tick(mut bar, test_ms(5_000u64))
+    assert State.wait_ms(bar, test_ms(5_000u64)) == .Some(3_000u64)
+}
+
+test "a tab out of view neither hops nor wakes the bar" {
+    let bar = hopping(brex.look.DEFAULT, [.Working { progress: .Some(40u64) }, .Blocked])
+    let _ = State.resize(mut bar, 200.0)
+    let m = State.metrics(bar)
+    assert m.visible_w < 2.0 * m.tab_w
+    assert !State.tick(mut bar, test_ms(175u64))
+    assert State.wait_ms(bar, test_ms(175u64)) is .None
+
+    let _ = State.resize(mut bar, 600.0)
+    assert State.tick(mut bar, test_ms(200u64))
+}
+
+test "with animations off no icon hops, and turning them off lands one midway" {
+    provide { ui.WindowHost } {
+        let bar = hopping(brex.look.DEFAULT, [.Blocked])
+        assert high(lifts(mut bar, 175u64, false), [0.0, 0.0, 0.0])
+        assert State.wait_ms(bar, test_ms(175u64), false, brex.look.Look { animations: false }) is .None
+
+        assert high(lifts(mut bar, 200u64), [0.0, 2.939, 0.0])
+        let _ = State.end_slide(mut bar)
+        assert high(lifts(mut bar, 210u64, false), [0.0, 0.0, 0.0])
     }
 }
 
