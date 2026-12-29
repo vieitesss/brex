@@ -88,6 +88,7 @@ shows in every open brex window within about a second.
 | `split_headers` | `true` shows headers beside other splits, and on hover | `true` |
 | `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"never"` |
 | `last_tab` | `"close_session"` removes a session that runs out of tabs, `"keep_session"` gives it a new one | `"close_session"` |
+| `icons` | a folder of your own PNG icons for programs; a `~` at its start is your home; only the file sets it | `""` |
 
 `"automatic"` asks when a program other than the shell runs in what would close. A shell
 running a script or a `-c` command counts as one too: brex reads that from `/proc`, so it only
@@ -101,6 +102,25 @@ With `"close_session"`, brex removes a session when its last tab closes and open
 in before, or a new one. With `"keep_session"`, the session you are looking at gets a new tab in
 the folder of the tab that closed, or your home, whoever closed it. A new tab that lives under 2
 seconds ends the session as `"close_session"` does, so a broken shell can't open tabs forever.
+
+With `icons`, a tab or split header shows `<name>.png` from that folder in place of brex's drawn
+icon. Make each file square, with a transparent background, at most 2048 pixels a side and 4 MiB.
+The name is the program's without a version number at its end, so `python3.12` is `python.png`.
+These programs use another name:
+
+| Program | File |
+|---|---|
+| `claude` | `claude-code.png` |
+| `nvim` | `neovim.png` |
+| `hx` | `helix.png` |
+| `agy` | `antigravity.png` |
+| `git`, `lazygit` | `git.png` |
+| `gh` | `github.png` |
+| `npm`, `npx`, `node` | `node.png` |
+| any shell | `shell.png` |
+
+A program without a usable file keeps its drawn icon. brex reads each file once: to load a file you
+changed, restart brex.
 
 A tab name you give by hand is used whatever `tab_names` says. brex ignores a key it doesn't know.
 A bad value counts as that key's default, and brex names the line on stderr.

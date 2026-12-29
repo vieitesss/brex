@@ -1,0 +1,256 @@
+/// The programs' icons from the user's folder of PNG files.
+namespace brex.pictures
+
+/// The largest file and picture read as an icon: what is bigger is left alone.
+priv const FILE_MOST: u64 = 4u64 * 1024u64 * 1024u64
+priv const PIXELS_MOST: u64 = 2048u64 * 2048u64
+/// The side a bigger picture is kept at: more than an icon is ever drawn at.
+priv const KEPT_SIDE: u32 = 128u32
+
+/// The images read from the icons folder, and uploaded to the window.
+pub struct Pictures {
+    priv folder: Option<str> = .None,
+    priv files: Vec<File> = [],
+}
+
+/// The file of one name, read once, whether or not it gave a picture.
+priv struct File {
+    name: str,
+    picture: Option<image.Image>,
+    uploads: Vec<(u32, ui.ImageId)> = [], // by their side in pixels
+}
+
+/// The images of some programs' icons, uploaded at one size.
+pub struct Shown {
+    priv images: Vec<(str, ui.ImageId)> = [], // by the file's name
+}
+
+pub fn Pictures.new() -> Pictures { Pictures {} }
+
+pub fn Shown.new() -> Shown { Shown {} }
+
+/// Takes the folder the settings name, and returns whether it is another one. That frees the images
+/// of the one before.
+pub fn Pictures.follow(mut p: Pictures, folder: Option<str>, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    if folder == p.folder { return false }
+    for file in p.files {
+        for (_, image) in file.uploads { win.release_image(image) }
+    }
+    p.files = []
+    p.folder = folder.clone()
+    true
+}
+
+/// The icons of the programs of `terminals`, each terminal's names with the most telling first,
+/// drawn `side` points wide on a display of `scale` pixels a point. What isn't yet read or
+/// uploaded is now.
+pub fn Pictures.show(mut p: Pictures, terminals: Vec<Vec<str>>, side: f32, scale: f32, mut win: ui.Window) -> Shown
+    needs { ui.WindowHost, std.sys.Fs } {
+    let shown = Shown {}
+    let .Some(folder) = p.folder.clone() else { return shown }
+    let pixels = std.f32.round(side * scale).to_u32()
+
+    for programs in terminals {
+        for program in programs {
+            let name = file_name(program)
+            let image = Pictures.upload(mut p, folder, name, pixels, mut win) ?? continue
+            shown.images.push((name, image))
+            break
+        }
+    }
+    shown
+}
+
+/// The image of the first of these names that has one.
+pub fn Shown.of(s: Shown, programs: [str]) -> Option<ui.ImageId> {
+    for program in programs {
+        let name = file_name(program)
+        for (named, image) in s.images {
+            if named == name { return .Some(image) }
+        }
+    }
+    .None
+}
+
+/// The image of the file `name` in `folder`, `pixels` wide.
+priv fn Pictures.upload(mut p: Pictures, folder: str, name: str, pixels: u32, mut win: ui.Window)
+    -> Option<ui.ImageId> needs { ui.WindowHost, std.sys.Fs } {
+    let at = Pictures.file(mut p, folder, name)
+    for (side, image) in p.files[at].uploads {
+        if side == pixels { return .Some(image) }
+    }
+
+    let .Some(picture) = p.files[at].picture else { return .None }
+    // Sized here: the window samples an image without smoothing what it shrinks.
+    let sized = image.resize(picture, pixels, pixels) ?? return .None
+    let image = win.upload_image(sized.pixels.view_of(), pixels.to_u64(), pixels.to_u64())
+    if image.is_none() { return .None }
+    p.files[at].uploads.push((pixels, image))
+    .Some(image)
+}
+
+/// Where the file of `name` is among those read, reading it if it isn't yet.
+priv fn Pictures.file(mut p: Pictures, folder: str, name: str) -> u64 needs { std.sys.Fs } {
+    for at in 0u64..p.files.len() {
+        if p.files[at].name == name { return at }
+    }
+    p.files.push(File { name: name.clone(), picture: read_picture(folder, name) })
+    p.files.len() - 1u64
+}
+
+/// The square picture in `folder`'s PNG file of this name, if there is a usable one.
+priv fn read_picture(folder: str, name: str) -> Option<image.Image> needs { std.sys.Fs } {
+    // A program's name must not lead out of the folder.
+    if name.is_empty() || name.contains("/") { return .None }
+    // `stat` is of a link itself, not of what it points at.
+    let file = std.sys.Fs.resolve("$folder/$name.png") ?? return .None
+    let stat = std.sys.Fs.stat(file) ?? return .None
+    // A pipe would never end.
+    if stat.kind != .File || stat.len > FILE_MOST { return .None }
+
+    let bytes = std.sys.Fs.read(file) ?? return .None
+    let picture = image.decode(bytes.view_of(), image.Caps { max_pixels: PIXELS_MOST }) ?? return .None
+    if picture.w != picture.h { return .None }
+    if picture.w <= KEPT_SIDE { return .Some(move picture) }
+    let kept = image.resize(picture, KEPT_SIDE, KEPT_SIDE) ?? return .None
+    .Some(move kept)
+}
+
+/// The name of the icon's file for a program: its own without a version at the end, unless the
+/// folder knows it by another.
+priv fn file_name(program: str) -> str {
+    if brex.icons.is_shell(program) { return "shell" }
+    match brex.icons.unversioned(program) {
+        "claude" => "claude-code",
+        "nvim" => "neovim",
+        "hx" => "helix",
+        "agy" => "antigravity",
+        "lazygit" => "git",
+        "gh" => "github",
+        "npm" | "npx" => "node",
+        name => name.clone(),
+    }
+}
+
+priv fn test_window() -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(100.0, 100.0, "pictures", .Dark, .Headless { scale: .Scale1x })
+}
+
+test "a program's file is named after it, without its version, or as the table says" {
+    for (program, file) in [("claude", "claude-code"), ("nvim", "neovim"), ("hx", "helix"), ("agy", "antigravity"),
+        ("lazygit", "git"), ("git", "git"), ("gh", "github"), ("npm", "node"), ("npx", "node"), ("node", "node"),
+        ("zsh", "shell"), ("fish", "shell"), ("bash", "shell"), ("python3.12", "python"), ("htop", "htop")] {
+        assert file_name(program) == file
+    }
+}
+
+test "the first of a program's names that has a file gives its image" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/icons")?
+        std.sys.Fs.write("/icons/neovim.png", brex.rex.test_png()?)?
+        let win = test_window()
+        defer win.close()
+        let pictures = Pictures {}
+        let _ = pictures.follow(.Some("/icons"), mut win)
+
+        let shown = pictures.show([["sudo", "nvim"]], 18.0, 1.0, mut win)
+
+        assert shown.of(["sudo", "nvim"]) is .Some(_)
+        assert shown.of(["sudo"]) is .None
+    }
+}
+
+test "a missing, broken, oblong or huge file gives no image" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/icons/folder.png")?
+        std.sys.Fs.write("/icons/broken.png", [137u8, 80u8, 78u8, 71u8, 0u8])?
+        std.sys.Fs.write("/icons/oblong.png", brex.rex.test_png(8u32, 4u32)?)?
+        std.sys.Fs.write("/icons/wide.png", brex.rex.test_png(2049u32, 2049u32)?)?
+        let long = brex.rex.test_png()?
+        for _ in 0u64..FILE_MOST { long.push(0u8) }
+        std.sys.Fs.write("/icons/long.png", long)?
+        std.sys.Fs.write("/outside.png", brex.rex.test_png()?)?
+        let win = test_window()
+        defer win.close()
+        let pictures = Pictures {}
+        let _ = pictures.follow(.Some("/icons"), mut win)
+
+        for program in ["missing", "broken", "oblong", "wide", "long", "folder", "../outside", ""] {
+            let name: str = program.clone()
+            assert pictures.show([[name.clone()]], 18.0, 1.0, mut win).of([name]) is .None
+        }
+    }
+}
+
+test "each file is read once, and sized to the pixels it is drawn on" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/icons")?
+        std.sys.Fs.write("/icons/htop.png", brex.rex.test_png(256u32, 256u32)?)?
+        let win = test_window()
+        defer win.close()
+        let pictures = Pictures {}
+        let _ = pictures.follow(.Some("/icons"), mut win)
+        let first = pictures.show([["htop"]], 18.0, 1.0, mut win).of(["htop"])
+        std.sys.Fs.remove("/icons/htop.png")?
+
+        let again = pictures.show([["htop"]], 18.0, 1.0, mut win).of(["htop"])
+        let doubled = pictures.show([["htop"]], 18.0, 2.0, mut win).of(["htop"])
+
+        assert first is .Some(_) && again == first
+        assert doubled is .Some(_) && doubled != first
+        assert pictures.sizes("htop") == [18u32, 36u32]
+    }
+}
+
+test "a link to a picture gives its image" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("brex-icons")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let target = std.r#test.TempDir.join(dir, "drawing")?
+        std.sys.Fs.write(target, brex.rex.test_png()?)?
+        std.sys.Fs.symlink(target, std.r#test.TempDir.join(dir, "htop.png")?)?
+        let win = test_window()
+        defer win.close()
+        let pictures = Pictures {}
+        let _ = pictures.follow(.Some(std.r#test.TempDir.join(dir, ".")?), mut win)
+
+        assert pictures.show([["htop"]], 18.0, 1.0, mut win).of(["htop"]) is .Some(_)
+    }
+}
+
+test "another folder is read afresh, and none gives no image" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty")?
+        std.sys.Fs.make_dir_all("/icons")?
+        std.sys.Fs.write("/icons/htop.png", brex.rex.test_png()?)?
+        let win = test_window()
+        defer win.close()
+        let pictures = Pictures {}
+
+        for (folder, has) in [(Option.Some("/empty"), false), (Option.Some("/icons"), true), (Option<str>.None, false)] {
+            let _ = pictures.follow(folder, mut win)
+            assert pictures.show([["htop"]], 18.0, 1.0, mut win).of(["htop"]).is_some() == has
+        }
+    }
+}
+
+/// The sides the file `name` was uploaded at, in pixels.
+priv fn Pictures.sizes(p: Pictures, name: str) -> Vec<u32> {
+    let sides: Vec<u32> = []
+    for file in p.files {
+        if file.name != name { continue }
+        for (side, _) in file.uploads { sides.push(side) }
+    }
+    sides
+}
+
+namespace brex.rex
+
+/// A one-color PNG, for the tests that read an icons folder.
+priv fn test_png(width: u32 = 8u32, height: u32 = 8u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0u32..width * height {
+        for channel in [200u8, 100u8, 50u8, 255u8] { pixels.push(channel) }
+    }
+    image.png_encode(image.Image { w: width, h: height, pixels })?
+}

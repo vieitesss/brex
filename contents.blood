@@ -30,6 +30,7 @@ pub struct Contents {
     /// Escape ended a drag, so its repeats and release are not the terminal's either.
     priv escape_taken: bool = false,
     priv names: brex.names.Names = brex.names.Names.new(),
+    priv pictures: brex.pictures.Pictures = brex.pictures.Pictures.new(),
 }
 
 /// What the loop must do with an event `Contents.take` saw.
@@ -463,6 +464,24 @@ priv fn show<Msg: std.Clone + std.Storable>(mut c: Contents, colors: brex.theme.
     brex.splits.Splits.presented(mut c.splits)
 }
 
+/// Takes the folder of the programs' icons.
+pub fn Contents.set_icon_folder(mut c: Contents, folder: Option<str>, mut win: ui.Window) needs { ui.WindowHost } {
+    if c.pictures.follow(folder, mut win) { c.tabs_dirty = true }
+}
+
+/// Loads the images that the tabs and headers are about to show: drawing can't upload one.
+pub fn Contents.load_pictures(mut c: Contents, mut win: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    let scale = brex.terminal.display_scale(win)
+    brex.tabbar.State.load_pictures(mut c.tabs_bar, mut c.pictures, scale, mut win)
+    brex.splits.Splits.load_pictures(mut c.splits, mut c.pictures, scale, mut win)
+}
+
+/// Trades the images read from the icons folder for `kept`: they outlive one session's contents.
+pub fn Contents.swap_pictures(mut c: Contents, mut kept: brex.pictures.Pictures) {
+    let held = std.mem.replace(mut c.pictures, move kept)
+    kept = move held
+}
+
 /// Draws the bar and the blocks with `cover` over them. They draw again once the cover goes.
 pub fn Contents.draw_under<Msg: std.Clone + std.Storable>(mut c: Contents, colors: brex.theme.Colors,
     mut win: ui.Window, mut scene: ui.Scene<Msg>, cover: |mut ui.View<Msg>| -> ()) needs { ui.WindowHost } {
@@ -815,6 +834,66 @@ priv fn inked(ink: ui.terminal.Srgb) -> brex.theme.Colors {
     colors.terminal.ansi[1u64] = ink
     colors.accent = .Some(ui.Color.srgb(ink.r, ink.g, ink.b, 1.0))
     colors
+}
+
+/// Where the last frame drew images.
+priv fn image_rects<Msg>(scene: ui.Scene<Msg>) -> Vec<(f32, f32, f32, f32)> {
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+
+    let rects: Vec<(f32, f32, f32, f32)> = []
+    for image in fb.images {
+        let at: [f32; 4] = std.simd.f32x4.to_array(image.rect)
+        rects.push((at[0u64], at[1u64], at[2u64], at[3u64]))
+    }
+    rects
+}
+
+/// Gives the first tab, `w0`, an agent's program.
+priv fn test_agent_tab(mut c: brex.contents.Contents) {
+    let bar = brex.tabbar.State.new()
+    test_swap_bar(mut c, mut bar)
+    let _ = brex.tabbar.State.set_tab_names(mut bar, [brex.names.Named {
+        window_id: "w0", name: brex.names.TabName.Text("notes"), programs: ["claude"], status: .None,
+    }])
+    test_swap_bar(mut c, mut bar)
+}
+
+test "a tab shows its program's image from the icons folder, and the drawn icon once the setting goes" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/icons")?
+        std.sys.Fs.write("/icons/claude-code.png", test_png()?)?
+        let win = ui.Window.open(400.0, 160.0, "contents-tab-image", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let contents = contents_with_tabs(mut win, ["w0", "w1", "w2"])?
+        defer contents.close()
+        test_agent_tab(mut contents)
+        // A name and a share of the bar that aren't whole points must not move the image off them.
+        let bar = brex.tabbar.State.new()
+        test_swap_bar(mut contents, mut bar)
+        let _ = brex.tabbar.State.set_name(mut bar, "dev", 20.3)
+        test_swap_bar(mut contents, mut bar)
+        let icon = ui.Id.root().child("brex_window").child("brex_screen").child("brex_tabbar").child("brex_tab_viewport")
+            .child("brex_tab_strip").index(0u64).child("brex_tab").child("brex_icon")
+
+        brex.contents.Contents.set_icon_folder(mut contents, .Some("/icons"), mut win)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.load_pictures(mut contents, mut win)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        let .Some(square) = scene.rect_of(icon) else { assert false; return }
+        assert (square.w, square.h) == (16.0, 16.0)
+        assert square.x == std.f32.trunc(square.x) && square.y == std.f32.trunc(square.y)
+        assert image_rects(scene) == [(square.x, square.y, square.w, square.h)]
+
+        brex.contents.Contents.set_icon_folder(mut contents, .None, mut win)
+        brex.contents.Contents.load_pictures(mut contents, mut win)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert image_rects(scene).is_empty()
+        assert scene.rect_of(icon.child("brex_icon_glyph")) is .Some(_)
+    }
 }
 
 test "new colors redraw an open tab bar's icons, active border and names" {

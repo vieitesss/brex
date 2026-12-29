@@ -741,6 +741,10 @@ priv fn run_session(move state: brex.live.SessionState, mut win: ui.Window, mut 
     // Registered before the scene, so the scene closes first.
     defer live.close()
 
+    // The images read so far go to this session's contents, and come back however it ends.
+    brex.contents.Contents.swap_pictures(mut live.contents, mut appearance.pictures)
+    defer brex.contents.Contents.swap_pictures(mut live.contents, mut appearance.pictures)
+
     let scene = ui.Scene.open<Nothing>(512, scene_size.0, scene_size.1)
     defer scene.close()
     scene.prefer(.Instant)
@@ -808,6 +812,7 @@ priv fn run_session(move state: brex.live.SessionState, mut win: ui.Window, mut 
 priv fn arrange_session(mut contents: brex.contents.Contents, settings: brex.settings.Settings,
     view: brex.rex.SessionView, mut win: ui.Window, window: (f32, f32), covered: bool, now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    brex.contents.Contents.set_icon_folder(mut contents, settings.icons, mut win)
     brex.contents.Contents.set_confirm_close(mut contents, settings.confirm_close)
     brex.contents.Contents.set_last_tab(mut contents, settings.last_tab)
     brex.contents.Contents.set_tab_names(mut contents, settings.tab_names, view)
@@ -895,8 +900,9 @@ priv fn paneled(live: brex.live.Live) -> bool {
 /// `.None` when the open overlay was taken away.
 priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Scene<Nothing>,
     mut drawn_at: u64, colors: brex.theme.Colors, window: (f32, f32)) -> Option<Drawn>
-    needs { ui.WindowHost, std.sys.Clock } {
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
+    brex.contents.Contents.load_pictures(mut live.contents, mut win)
 
     let changed = brex.contents.Contents.needs_draw(live.contents) || win.has_pending_submit()
     if paneled(live) {
@@ -8487,6 +8493,32 @@ test "the menu shows over the picker alone in the window, and closing it leaves 
         // The 'z' was typed into the menu, not the picker's field.
         let state = screen.screen.state.clone()
         assert state.text == ""
+    }
+}
+
+test "an icons folder named in the settings while a session is open gives its tabs their images" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.Fs.make_dir_all("/icons")?
+        std.sys.Fs.write("/icons/claude-code.png", test_png()?)?
+        std.sys.write_text("/config/settings.toml", "")?
+        let win = ui.Window.open(400.0, 160.0, "icons setting", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let contents = contents_with_tabs(mut win, ["w0"])?
+        defer contents.close()
+        let settings = brex.settings.Current.load(.Some("/config/settings.toml"))
+
+        std.sys.write_text("/config/settings.toml", "icons = \"/icons\"")?
+        assert settings.look(0u64)
+        brex.window.arrange_session(mut contents, settings.settings, test_view(2u64, "b", brex.layout.TERMINAL, ["b"]),
+            mut win, (400.0, 160.0), false, 0u64)
+        test_agent_tab(mut contents)
+        brex.contents.Contents.load_pictures(mut contents, mut win)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+
+        assert image_rects(scene).len() == 1u64
     }
 }
 
