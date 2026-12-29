@@ -152,45 +152,32 @@ priv fn Lookups.is_folder(mut l: Lookups, path: str) -> Option<bool> needs { std
     }
 }
 
-/// Lists `dir` unless it is already known, or known not to be there.
+/// Lists `dir` unless it is already known, or known not to be there. The
+/// folders above it are listed first, so that names that aren't there cost no
+/// reads of their own.
 priv fn Lookups.open(mut l: Lookups, dir: str) needs { std.sys.Fs } {
     if l.folders.contains(dir) { return }
 
     if dir != "/" {
         let (above, name) = split_last(dir)
-        if l.knows_above(above) {
-            l.open(above)
-            let there = match l.folders.get_view(above) {
-                .Some(.Listed(entries)) => match entries.lookup(name) {
-                    .Some(.Dir) | .Some(.Link) => true,
-                    _ => false,
-                },
-                .Some(.Unreadable) => true,
+        l.open(above)
+        let there = match l.folders.get_view(above) {
+            .Some(.Listed(entries)) => match entries.lookup(name) {
+                .Some(.Dir) | .Some(.Link) => true,
                 _ => false,
-            }
-            if !there {
-                l.folders.insert(dir.clone(), .Missing)
-                return
-            }
+            },
+            // It may still be there.
+            .Some(.Unreadable) => true,
+            _ => false,
+        }
+        if !there {
+            l.folders.insert(dir.clone(), .Missing)
+            return
         }
     }
 
     l.reads += 1u64
     l.folders.insert(dir.clone(), list(dir))
-}
-
-/// Whether `dir` or a folder above it was looked into and can rule out what is below.
-priv fn Lookups.knows_above(l: Lookups, dir: str) -> bool {
-    let at = dir.clone()
-    while true {
-        match l.folders.get_view(at) {
-            .Some(.Unreadable) | .None => {}
-            _ => return true,
-        }
-        if at == "/" { break }
-        at = split_last(at).0
-    }
-    false
 }
 
 priv fn list(dir: str) -> Folder needs { std.sys.Fs } {
@@ -529,6 +516,14 @@ priv fn test_disk(paths: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
+/// Changes the permissions of `path`, as `chmod` does.
+priv fn test_mode(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, mode)
+    std.sys.arg(mut chmod, path)
+    let _ = std.sys.Process.run_status(chmod)?
+}
+
 /// Each path found as `path`, `path/` for a folder, then `:line` if it has one.
 priv fn test_found(rows: [str]) -> Vec<str> needs { std.sys.Fs } {
     let lookups = Lookups.new()
@@ -747,11 +742,48 @@ test "a screen of prose reads each folder it needs once" {
 
         let found = find(lines, .Some("/p"), "/home/u", mut lookups)
         assert found.len() == 250u64
-        // /p, /p/src and /dev.
-        assert lookups.reads == 3u64
+        // /, /p, /p/src and /dev.
+        assert lookups.reads == 4u64
 
         let _ = find(lines, .Some("/p"), "/home/u", mut lookups)
-        assert lookups.reads == 3u64
+        assert lookups.reads == 4u64
+    }
+}
+
+test "a screen of names that aren't there costs no disk reads of their own" {
+    provide { std.sys.MemFs } {
+        test_disk(["/home/u/notes"])?
+
+        for (start, home) in [("~", "/home/u"), ("~", "/gone/u"), ("", "/home/u"), ("/home/u", "/home/u")] {
+            let screen: Vec<str> = []
+            for i in 0u64..50u64 {
+                let row = ""
+                for j in 0u64..10u64 { row.push("$start/d${i}_$j/sub/file ") }
+                screen.push(move row)
+            }
+            let lookups = Lookups.new()
+
+            assert find(test_lines(screen), .Some("/p"), home, mut lookups).is_empty()
+            assert lookups.reads <= 5u64
+        }
+    }
+}
+
+test "a folder that can be entered but not listed doesn't hide what is below it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("brex-paths")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/shut/u")?
+        std.sys.write_text("$root/shut/u/a", "")?
+        test_mode("111", "$root/shut")?
+        // So that the folder can be removed again.
+        defer { let _ = try test_mode("755", "$root/shut") }
+        let lookups = Lookups.new()
+
+        let found = find(test_lines(["$root/shut/u/a"]), .None, "/home/u", mut lookups)
+
+        assert found.map(|f: Found| { f.path.clone() }) == ["$root/shut/u/a"]
     }
 }
 
