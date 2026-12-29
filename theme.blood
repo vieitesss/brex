@@ -10,7 +10,7 @@ priv const OLDER_THEME_FILE: str = ".config/omarchy/current/theme/colors.toml"
 priv const GENERATION_FILE: str = ".local/state/omarchy/current/theme.generation"
 priv const OLDER_GENERATION_FILE: str = ".config/omarchy/current/theme.generation"
 
-/// The least time between two looks for a new theme.
+/// The least time between two looks at a file brex follows.
 priv const LOOK_NS: u64 = 1_000_000_000
 
 /// How long a theme file may stay unusable after a change, while Omarchy is still replacing it.
@@ -19,8 +19,20 @@ priv const SETTLE_NS: u64 = 5_000_000_000
 /// How much of the text's color the focus mark takes without an accent.
 priv const FOCUS_MIX: f32 = 0.65
 
+/// How much of the focus mark tints what is active.
+priv const ACTIVE_TINT: f32 = 0.16
+
 /// Above this sum of red, green and blue, a background is light.
 priv const LIGHT_BACKGROUND: u64 = 382
+
+/// Where brex takes its colors from.
+@derive(Copy, Eq)
+pub enum Source {
+    /// Omarchy's current theme, or without one the built-in palette.
+    Omarchy,
+    /// The built-in palette, always.
+    Brex,
+}
 
 @derive(Eq)
 pub struct Colors {
@@ -42,6 +54,11 @@ pub fn Colors.focus_mark(c: Colors, fg: ui.Color, bg: ui.Color) -> ui.Color {
     c.accent ?? ui.Color.over_srgb(bg, fg, FOCUS_MIX)
 }
 
+/// The fill of what is active, such as the open tab, inside a border of the focus mark.
+pub fn Colors.active_fill(c: Colors, fg: ui.Color, bg: ui.Color) -> ui.Color {
+    ui.Color.over_srgb(bg, c.focus_mark(fg, bg), ACTIVE_TINT)
+}
+
 /// One of the terminal's 16 colors.
 pub fn Colors.ansi(c: Colors, slot: u64) -> ui.Color {
     ui.terminal.srgb_to_ui(c.terminal.ansi[slot], 1.0)
@@ -50,6 +67,13 @@ pub fn Colors.ansi(c: Colors, slot: u64) -> ui.Color {
 /// A theme's foreground and background, as brex draws its own chrome with them.
 pub fn fg_bg(theme: ui.terminal.Theme) -> (ui.Color, ui.Color) {
     (ui.terminal.srgb_to_ui(theme.fg, 1.0), ui.terminal.srgb_to_ui(theme.bg, 1.0))
+}
+
+/// Whether a followed file is to be looked at again, at most once a second, noting that it is.
+pub fn due(mut looked_at: Option<u64>, now: u64) -> bool {
+    if looked_at is .Some(at) && now - at < LOOK_NS { return false }
+    looked_at = .Some(now)
+    true
 }
 
 /// The colors brex draws with now, following Omarchy's theme under the home directory.
@@ -72,11 +96,18 @@ pub fn Current.load(home: Option<str>) -> Current needs { std.sys.Fs, std.sys.St
     Current { colors, home: home.clone(), generation }
 }
 
+/// The colors `source` chooses.
+pub fn Current.chosen(c: Current, source: Source) -> Colors {
+    match source {
+        .Omarchy => c.colors.clone(),
+        .Brex => builtin(),
+    }
+}
+
 /// Reads the colors again if the theme changed, looking at most once a second. Returns whether
 /// `colors` changed.
 pub fn Current.look(mut c: Current, now: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    if c.looked_at is .Some(at) && now - at < LOOK_NS { return false }
-    c.looked_at = .Some(now)
+    if !due(mut c.looked_at, now) { return false }
 
     let generation = read_generation(c.home)
     if generation != c.generation {
@@ -357,6 +388,16 @@ priv fn assert_builtin(colors: Colors) {
     assert colors.kind is .Dark
     assert colors.accent is .None
     assert colors.terminal == ui.terminal.Theme.dark()
+}
+
+test "colors set to brex are the built-in palette whatever the theme is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        switch_theme("/home/u", latte(), "1")?
+        let theme = Current.load(.Some("/home/u"))
+
+        assert theme.chosen(.Omarchy).kind is .Light
+        assert_builtin(theme.chosen(.Brex))
+    }
 }
 
 test "with no theme file, or no home, brex has its built-in colors and nothing to report" {

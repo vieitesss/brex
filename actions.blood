@@ -19,6 +19,7 @@ priv const FONT_DECREASE: str = "client.font.decrease"
 priv const FONT_RESET: str = "client.font.reset"
 priv const RELOAD: str = "client.config.reload"
 pub const SESSION_PICK: str = "client.session.pick"
+pub const SETTINGS_OPEN: str = "client.settings.open"
 pub const SESSION_SELECT: str = "session.select"
 priv const FORWARD: str = "client.key.forward"
 
@@ -41,6 +42,7 @@ priv fn client_actions() -> Vec<brex.rex.KeymapAction> {
         brex.rex.KeymapAction { name: RELOAD, kind: "client", title: "Reload Configuration" },
         brex.rex.KeymapAction { name: SESSION_PICK, kind: "client", title: "Switch Session" },
         brex.rex.KeymapAction { name: SESSION_SELECT, kind: "client", title: "Select Session" },
+        brex.rex.KeymapAction { name: SETTINGS_OPEN, kind: "client", title: "Settings" },
     ]
 }
 
@@ -64,6 +66,7 @@ priv fn keymap_request() -> brex.rex.KeymapRequest {
             brex.rex.KeymapLayerBinding { keys: ["ctrl++"], action: FONT_INCREASE },
             brex.rex.KeymapLayerBinding { keys: ["ctrl+-"], action: FONT_DECREASE },
             brex.rex.KeymapLayerBinding { keys: ["ctrl+0"], action: FONT_RESET },
+            brex.rex.KeymapLayerBinding { keys: ["ctrl+,"], action: SETTINGS_OPEN },
         ],
     }
     return brex.rex.KeymapRequest {
@@ -76,7 +79,7 @@ priv fn keymap_request() -> brex.rex.KeymapRequest {
 /// The user's bindings for the actions this window can run.
 pub struct Shortcuts {
     matcher: brex.keys.Matcher,
-    picker: brex.keys.Matcher,
+    covered: brex.keys.Matcher, // the bindings that act while a panel has the keys
     hash: str,
     server_actions: Vec<brex.rex.KeymapActionInfo>,
 }
@@ -120,21 +123,21 @@ priv fn from_keymap(move bindings: Vec<brex.rex.KeymapBinding>,
             mode: binding.mode,
         })
     }
-    let (resolved, picked) = split_picker(move raw)
+    let (resolved, picked) = split_covered(move raw)
     return Shortcuts {
         matcher: brex.keys.Matcher.new(move resolved, available),
-        picker: brex.keys.Matcher.new(move picked, [SESSION_PICK.clone()]),
+        covered: brex.keys.Matcher.new(move picked, [SESSION_PICK.clone(), SETTINGS_OPEN.clone()]),
         hash: hash.clone(),
         server_actions: move actions,
     }
 }
 
-/// Splits out bindings for the picker shortcut so other keys reach the open picker directly.
-priv fn split_picker(move bindings: Vec<brex.keys.Binding>) -> (Vec<brex.keys.Binding>, Vec<brex.keys.Binding>) {
+/// Splits out the bindings that open or close a panel, so other keys reach an open one directly.
+priv fn split_covered(move bindings: Vec<brex.keys.Binding>) -> (Vec<brex.keys.Binding>, Vec<brex.keys.Binding>) {
     let all: Vec<brex.keys.Binding> = []
     let picked: Vec<brex.keys.Binding> = []
     for binding in move bindings {
-        if binding.action == SESSION_PICK {
+        if binding.action == SESSION_PICK || binding.action == SETTINGS_OPEN {
             picked.push(brex.keys.Binding {
                 keys: binding.keys.clone(),
                 action: binding.action.clone(),
@@ -149,10 +152,10 @@ priv fn split_picker(move bindings: Vec<brex.keys.Binding>) -> (Vec<brex.keys.Bi
 
 /// Builds shortcuts from already resolved bindings, keeping only our available actions.
 pub fn Shortcuts.from_bindings(move bindings: Vec<brex.keys.Binding>) -> Shortcuts {
-    let (resolved, picked) = split_picker(move bindings)
+    let (resolved, picked) = split_covered(move bindings)
     return Shortcuts {
         matcher: brex.keys.Matcher.new(move resolved, available_actions()),
-        picker: brex.keys.Matcher.new(move picked, [SESSION_PICK.clone()]),
+        covered: brex.keys.Matcher.new(move picked, [SESSION_PICK.clone(), SETTINGS_OPEN.clone()]),
         hash: "",
         server_actions: [],
     }
@@ -166,15 +169,15 @@ pub fn Shortcuts.same_hash(s: Shortcuts, hash: str) -> bool {
 pub fn Shortcuts.reload(mut s: Shortcuts, mut rex: brex.rex.Control) -> Vec<ui.engine.HostEvent>
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let .Some(fresh) = fetch(mut rex)? else { return [] }
-    let Shortcuts { matcher, picker, hash, server_actions } = move fresh
+    let Shortcuts { matcher, covered, hash, server_actions } = move fresh
 
     let released = s.matcher.take_held()
     let events: Vec<ui.engine.HostEvent> = []
     for event in released { events.push(brex.keys.event_to_platform(event)) }
-    let _ = s.picker.take_held()
+    let _ = s.covered.take_held()
 
     s.matcher = matcher
-    s.picker = picker
+    s.covered = covered
     s.hash = hash
     s.server_actions = server_actions
     events
@@ -185,13 +188,13 @@ pub fn Shortcuts.feed(mut s: Shortcuts, event: ui.engine.HostEvent) -> brex.keys
     return s.matcher.feed(event)
 }
 
-/// Feeds one host event to the picker shortcut matcher while the picker is open.
-pub fn Shortcuts.feed_picker(mut s: Shortcuts, event: ui.engine.HostEvent) -> brex.keys.Outcome {
-    return s.picker.feed(event)
+/// Feeds one host event to the matcher used while a panel has the keys.
+pub fn Shortcuts.feed_covered(mut s: Shortcuts, event: ui.engine.HostEvent) -> brex.keys.Outcome {
+    return s.covered.feed(event)
 }
 
-pub fn Shortcuts.clear_picker(mut s: Shortcuts) {
-    let _ = s.picker.take_held()
+pub fn Shortcuts.clear_covered(mut s: Shortcuts) {
+    let _ = s.covered.take_held()
 }
 
 priv fn Shortcuts.is_block_action(s: Shortcuts, name: str) -> bool {
@@ -216,7 +219,10 @@ pub enum Effect {
     Actions(Vec<brex.rex.ClientAction>),
     Font(FontChange),
     Pick,
+    Settings,
     Select { session_id: str, label: str, view: brex.rex.SessionView },
+    /// A close this client's user wants, which the window may ask about first.
+    Close(brex.confirm.Target),
 }
 
 /// Runs one resolved action, turning a refusal or bad arguments into a line on stderr.
@@ -237,6 +243,51 @@ pub fn perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionVi
     result
 }
 
+/// Does what a block's header asks for that block, as the action does it for the focused one.
+pub fn perform_on(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView, ask: brex.header.Ask)
+    -> Effect needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let action = match ask.button {
+        .Some(.SplitRight) | .Some(.SplitDown) => PANE_SPLIT,
+        .Some(.Zoom) => PANE_ZOOM,
+        .Some(.Close) => PANE_CLOSE,
+        .None => PANE_FOCUS,
+    }
+    let result = try {
+        run_on(mut rex, session, view, ask)?
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
+            complain(action, detail)
+            // The block is probably gone, so look again.
+            Effect.View
+        }
+        e => fail e,
+    }
+    result
+}
+
+priv fn run_on(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView, ask: brex.header.Ask)
+    -> Effect needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    // Closing needs no focus, and leaves it where it is.
+    if ask.button is .Some(.Close) { return Effect.Close(.Block(ask.block.clone())) }
+
+    let focused = match brex.layout.focus(view) {
+        .Some(focused) => focused.block_id == ask.block,
+        .None => false,
+    }
+    // Rex splits and zooms the block that has the focus.
+    if !focused { rex.focus_block(session, ask.block)? }
+
+    let direction: brex.layout.Direction = match ask.button {
+        .Some(.SplitRight) => .Right,
+        .Some(.SplitDown) => .Down,
+        .Some(.Zoom) => return pane_zoom(mut rex, session)?,
+        _ => return if focused { Effect.None } else { Effect.View },
+    }
+    let cwd = cwd_of(mut rex, session, view, ask.block)?
+    return split_pane(mut rex, session, direction, cwd)?
+}
+
 /// Runs a binding's action, forwarding its key when it is `client.key.forward`.
 pub fn perform_bound(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     shortcuts: brex.actions.Shortcuts, action: str, args: Option<std.json.Value>,
@@ -253,6 +304,7 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     fails { brex.rex.Error } {
     if action == FORWARD { return Effect.None }
     if action == SESSION_PICK { return Effect.Pick }
+    if action == SETTINGS_OPEN { return Effect.Settings }
     if action == SESSION_SELECT {
         return select_session(mut rex, session, view, action, args, .None)?
     }
@@ -264,7 +316,7 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     if action == TAB_NEXT { return switch_tab(mut rex, session, true)? }
     if action == TAB_PREVIOUS { return switch_tab(mut rex, session, false)? }
     if action == TAB_GOTO { return tab_goto(mut rex, session, view, action, args)? }
-    if action == TAB_CLOSE { return close_tab(mut rex, session)? }
+    if action == TAB_CLOSE { return close_active_tab(view) }
     if action == PANE_SPLIT { return pane_split(mut rex, session, view, action, args)? }
     if action == PANE_FOCUS { return pane_focus(mut rex, session, action, args)? }
     if action == PANE_RESIZE { return pane_resize(mut rex, session, view, action, args)? }
@@ -272,7 +324,7 @@ priv fn run(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     if action == FONT_DECREASE { return Effect.Font(FontChange.Decrease) }
     if action == FONT_RESET { return Effect.Font(FontChange.Reset) }
     if action == PANE_ZOOM { return pane_zoom(mut rex, session)? }
-    if action == PANE_CLOSE { return pane_close(mut rex, session, view)? }
+    if action == PANE_CLOSE { return close_focused(view) }
     if action == PANE_SEND_KEY { return send_key(action, args) }
     if is_client_action(action) { return Effect.None }
     return server_action(mut rex, session, view, shortcuts, action, args)?
@@ -325,6 +377,38 @@ priv fn server_action(mut rex: brex.rex.Control, session: str, view: brex.rex.Se
     return Effect.Actions(pending)
 }
 
+/// Closes `target`, keeping it so it can be undone. A refusal is a line on stderr.
+pub fn close(mut rex: brex.rex.Control, session: str, target: brex.confirm.Target)
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let action = match target { .Block(_) => PANE_CLOSE, .Tab(_) => TAB_CLOSE }
+    try {
+        match target {
+            .Block(block) => rex.close_block(session, block, true)?,
+            .Tab(window_id) => rex.close_window(session, window_id, true)?,
+        }
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
+            complain(action, detail)
+        }
+        e => fail e,
+    }
+}
+
+priv fn close_active_tab(view: brex.rex.SessionView) -> Effect {
+    match view.active_window_id {
+        .Some(window_id) => Effect.Close(.Tab(window_id.clone())),
+        .None => Effect.None,
+    }
+}
+
+priv fn close_focused(view: brex.rex.SessionView) -> Effect {
+    match brex.layout.focus(view) {
+        .Some(focused) => Effect.Close(.Block(focused.block_id.clone())),
+        .None => Effect.None,
+    }
+}
+
 /// Performs another client's `client.perform` request when we know the action and session.
 pub fn serve_perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     shortcuts: brex.actions.Shortcuts, request: brex.rex.PerformRequest) -> Effect
@@ -343,7 +427,14 @@ pub fn serve_perform(mut rex: brex.rex.Control, session: str, view: brex.rex.Ses
         return Effect.None
     }
 
-    let effect = perform(mut rex, session, view, shortcuts, request.action, request.args)?
+    // Another client's close is done without asking.
+    let effect = match perform(mut rex, session, view, shortcuts, request.action, request.args)? {
+        .Close(target) => {
+            close(mut rex, session, target)?
+            Effect.View
+        }
+        other => other,
+    }
     rex.reply_result(request.call_id, std.json.Value.Null)?
     return effect
 }
@@ -446,7 +537,7 @@ pub fn tab_new(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionVi
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let result = try {
         let cwd = focused_cwd(mut rex, session, view)?
-        rex.new_window(session, shell_layout(cwd))?
+        rex.new_window(session, shell_layout(cwd), .None)?
         Effect.View
     } catch {
         brex.rex.Error.Refused { code, message } => {
@@ -506,18 +597,19 @@ pub fn tab_select(mut rex: brex.rex.Control, session: str, view: brex.rex.Sessio
     return Effect.View
 }
 
-priv fn close_tab(mut rex: brex.rex.Control, session: str) -> Effect
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    rex.close_window(session, true)?
-    return Effect.View
-}
-
 priv fn pane_split(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     action: str, args: Option<std.json.Value>) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let direction = read_direction(action, args) ?? return Effect.None
-    let (axis, side) = split_side(direction)
     let cwd = focused_cwd(mut rex, session, view)?
+    return split_pane(mut rex, session, direction, cwd)?
+}
+
+/// Splits the focused block, giving the new shell `cwd`, the directory of that block.
+priv fn split_pane(mut rex: brex.rex.Control, session: str, direction: brex.layout.Direction,
+    cwd: Option<str>) -> Effect
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let (axis, side) = split_side(direction)
     rex.new_split(session, axis, side, shell_layout(cwd))?
     return Effect.View
 }
@@ -550,16 +642,6 @@ priv fn pane_resize(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
 priv fn pane_zoom(mut rex: brex.rex.Control, session: str) -> Effect
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     rex.zoom_block(session)?
-    return Effect.View
-}
-
-priv fn pane_close(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Effect
-    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    let focused = match brex.layout.focus(view) {
-        .Some(focused) => focused,
-        .None => return Effect.None,
-    }
-    rex.close_block(session, focused.block_id, true)?
     return Effect.View
 }
 
@@ -667,9 +749,15 @@ priv fn focused_cwd(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
         .Some(focused) => focused,
         .None => return .None,
     }
-    if focused.creator_name != brex.layout.TERMINAL { return .None }
+    return cwd_of(mut rex, session, view, focused.block_id)?
+}
+
+/// The directory a terminal block's program is in, when Rex can say.
+priv fn cwd_of(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView, block: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    if !brex.layout.terminal_ids(view).contains(block) { return .None }
     let cwd: Option<str> = try {
-        rex.process_cwd(session, focused.block_id)?
+        rex.process_cwd(session, block)?
     } catch {
         brex.rex.Error.Refused { .. } => .None,
         e => fail e,
@@ -789,7 +877,7 @@ test "opening a window sends the keymap request with its actions, default layer,
         defer c.close()
 
         let _ = brex.actions.Shortcuts.load(mut c)?
-        assert sent_at(server, "client.keymap", "{\"actions\":[{\"name\":\"client.tab.new\",\"kind\":\"client\",\"title\":\"New Tab\"},{\"name\":\"client.tab.next\",\"kind\":\"client\",\"title\":\"Next Tab\"},{\"name\":\"client.tab.previous\",\"kind\":\"client\",\"title\":\"Previous Tab\"},{\"name\":\"client.tab.goto\",\"kind\":\"client\",\"title\":\"Go to Tab\"},{\"name\":\"client.tab.close\",\"kind\":\"client\",\"title\":\"Close Tab\"},{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\"},{\"name\":\"pane.focus\",\"kind\":\"client\",\"title\":\"Focus Pane\"},{\"name\":\"pane.zoom\",\"kind\":\"client\",\"title\":\"Zoom Pane\"},{\"name\":\"pane.close\",\"kind\":\"client\",\"title\":\"Close Pane\"},{\"name\":\"pane.send_key\",\"kind\":\"client\",\"title\":\"Send Key\"},{\"name\":\"pane.resize\",\"kind\":\"client\",\"title\":\"Resize Pane\"},{\"name\":\"client.font.increase\",\"kind\":\"client\",\"title\":\"Increase Font Size\"},{\"name\":\"client.font.decrease\",\"kind\":\"client\",\"title\":\"Decrease Font Size\"},{\"name\":\"client.font.reset\",\"kind\":\"client\",\"title\":\"Reset Font Size\"},{\"name\":\"client.config.reload\",\"kind\":\"client\",\"title\":\"Reload Configuration\"},{\"name\":\"client.session.pick\",\"kind\":\"client\",\"title\":\"Switch Session\"},{\"name\":\"session.select\",\"kind\":\"client\",\"title\":\"Select Session\"}],\"server_actions\":\"all\",\"defaults\":[{\"name\":\"brex\",\"bindings\":[{\"keys\":[\"ctrl+shift+t\"],\"action\":\"client.tab.new\"},{\"keys\":[\"ctrl+shift+w\"],\"action\":\"pane.close\"},{\"keys\":[\"ctrl+shift+s\"],\"action\":\"client.session.pick\"},{\"keys\":[\"ctrl+=\"],\"action\":\"client.font.increase\"},{\"keys\":[\"ctrl++\"],\"action\":\"client.font.increase\"},{\"keys\":[\"ctrl+-\"],\"action\":\"client.font.decrease\"},{\"keys\":[\"ctrl+0\"],\"action\":\"client.font.reset\"}]}]}")
+        assert sent_at(server, "client.keymap", "{\"actions\":[{\"name\":\"client.tab.new\",\"kind\":\"client\",\"title\":\"New Tab\"},{\"name\":\"client.tab.next\",\"kind\":\"client\",\"title\":\"Next Tab\"},{\"name\":\"client.tab.previous\",\"kind\":\"client\",\"title\":\"Previous Tab\"},{\"name\":\"client.tab.goto\",\"kind\":\"client\",\"title\":\"Go to Tab\"},{\"name\":\"client.tab.close\",\"kind\":\"client\",\"title\":\"Close Tab\"},{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\"},{\"name\":\"pane.focus\",\"kind\":\"client\",\"title\":\"Focus Pane\"},{\"name\":\"pane.zoom\",\"kind\":\"client\",\"title\":\"Zoom Pane\"},{\"name\":\"pane.close\",\"kind\":\"client\",\"title\":\"Close Pane\"},{\"name\":\"pane.send_key\",\"kind\":\"client\",\"title\":\"Send Key\"},{\"name\":\"pane.resize\",\"kind\":\"client\",\"title\":\"Resize Pane\"},{\"name\":\"client.font.increase\",\"kind\":\"client\",\"title\":\"Increase Font Size\"},{\"name\":\"client.font.decrease\",\"kind\":\"client\",\"title\":\"Decrease Font Size\"},{\"name\":\"client.font.reset\",\"kind\":\"client\",\"title\":\"Reset Font Size\"},{\"name\":\"client.config.reload\",\"kind\":\"client\",\"title\":\"Reload Configuration\"},{\"name\":\"client.session.pick\",\"kind\":\"client\",\"title\":\"Switch Session\"},{\"name\":\"session.select\",\"kind\":\"client\",\"title\":\"Select Session\"},{\"name\":\"client.settings.open\",\"kind\":\"client\",\"title\":\"Settings\"}],\"server_actions\":\"all\",\"defaults\":[{\"name\":\"brex\",\"bindings\":[{\"keys\":[\"ctrl+shift+t\"],\"action\":\"client.tab.new\"},{\"keys\":[\"ctrl+shift+w\"],\"action\":\"pane.close\"},{\"keys\":[\"ctrl+shift+s\"],\"action\":\"client.session.pick\"},{\"keys\":[\"ctrl+=\"],\"action\":\"client.font.increase\"},{\"keys\":[\"ctrl++\"],\"action\":\"client.font.increase\"},{\"keys\":[\"ctrl+-\"],\"action\":\"client.font.decrease\"},{\"keys\":[\"ctrl+0\"],\"action\":\"client.font.reset\"},{\"keys\":[\"ctrl+,\"],\"action\":\"client.settings.open\"}]}]}")
     }
 }
 
@@ -880,11 +968,28 @@ test "next, previous, close, zoom, and pane close send their exact calls" {
         assert sent_at(server, "session.focus_next_window", "{\"session_id\":\"s\",\"wrap\":true}")
         assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.previous", .None)? is .View
         assert sent_at(server, "session.focus_previous_window", "{\"session_id\":\"s\",\"wrap\":true}")
-        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.close", .None)? is .View
-        assert sent_at(server, "session.close_window", "{\"session_id\":\"s\",\"undoable\":true}")
+        let .Close(tab) = brex.actions.perform(mut c, "s", view, no_shortcuts(), "client.tab.close", .None)?
+            else { assert false; return }
+        brex.actions.close(mut c, "s", tab)?
+        assert sent_at(server, "session.close_window", "{\"session_id\":\"s\",\"window_id\":\"w1\",\"undoable\":true}")
         assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.zoom", .None)? is .View
         assert sent_at(server, "session.zoom_block", "{\"session_id\":\"s\"}")
-        assert brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.close", .None)? is .View
+        let .Close(split) = brex.actions.perform(mut c, "s", view, no_shortcuts(), "pane.close", .None)?
+            else { assert false; return }
+        brex.actions.close(mut c, "s", split)?
+        assert sent_at(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"undoable\":true}")
+    }
+}
+
+test "another client's close is done at once, without a question" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([ok(1, "{\"revision\":2}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let view = test_view(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let request = brex.rex.PerformRequest { call_id: "call", action: "pane.close", args: .None, session_id: .Some("s"), origin: "cli", block_id: .None }
+        assert brex.actions.serve_perform(mut c, "s", view, no_shortcuts(), request)? is .View
         assert sent_at(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"undoable\":true}")
     }
 }
@@ -1659,5 +1764,61 @@ test "a refused tab move is reported, and the view is read again" {
         let effect = brex.actions.tab_move(mut c, "s", brex.tabbar.Move { window_id: "w1", before: .None })?
         assert effect is .View
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: session.move_window: not_found: gone\n"
+    }
+}
+
+namespace brex.rex
+
+priv fn test_ask(block: str, button: Option<brex.header.Button>) -> brex.header.Ask {
+    brex.header.Ask { block: block.clone(), button }
+}
+
+test "a header's button acts on its own block, focusing it first where Rex acts on the focused one" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let moved: str = "{\"revision\":2}"
+        let (c, server) = test_replies([ok(1, moved), ok(2, moved), ok(3, "{}"), ok(4, moved),
+            ok(5, "{\"foreground\":{\"cwd\":\"/work\"}}"), ok(6, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let view = test_view(1u64, "b1", brex.layout.TERMINAL, ["b1", "b2"])
+
+        let .Close(target) = brex.actions.perform_on(mut c, "s", view, test_ask("b2", .Some(.Close)))?
+            else { assert false; return }
+        brex.actions.close(mut c, "s", target)?
+        assert sent_at(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b2\",\"undoable\":true}")
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b2", .Some(.Zoom)))? is .View
+        assert sent_at(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b2\"}")
+        assert sent_at(server, "session.zoom_block", "{\"session_id\":\"s\"}")
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b2", .Some(.SplitDown)))? is .View
+        assert sent_at(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b2\"}")
+        let _ = next_sent(server)
+        assert sent_at(server, "session.new_split", "{\"session_id\":\"s\",\"direction\":\"vertical\",\"side\":\"after\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":\"/work\"}}},\"focus\":true}")
+    }
+}
+
+test "a click on the focused block's header sends nothing, and a refused one reads the view again" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([failed(1, "not_found", "gone now")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let view = test_view(1u64, "b1", brex.layout.TERMINAL, ["b1", "b2"])
+
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b1", .None))? is .None
+        assert c.next_id == 1u64
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b2", .None))? is .View
+        assert sent_at(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b2\"}")
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: pane.focus: not_found: gone now\n"
+    }
+}
+
+test "client.settings.open asks the window for the settings menu" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let effect = brex.actions.perform(mut c, "s", tab_view(), no_shortcuts(), "client.settings.open", .None)?
+
+        assert effect is .Settings
     }
 }

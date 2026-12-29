@@ -15,6 +15,7 @@ priv const MAX_COMPOSED: u64 = 1_024
 priv const BOLD_FACE: u8 = ui.FACE_USER
 priv const ITALIC_FACE: u8 = ui.FACE_USER + 1u8
 priv const BOLD_ITALIC_FACE: u8 = ui.FACE_USER + 2u8
+priv const PLAIN_FACE: u8 = ui.FACE_USER + 3u8
 /// A path already selects the file's own style, so fontconfig's default weight applies.
 priv const FILE_WEIGHT: u8 = 0
 
@@ -40,6 +41,7 @@ priv const FILE_WEIGHT: u8 = 0
 
 /// The user faces for bold, italic and bold-italic text; plain is the fallback for any style that didn't load.
 @derive(Copy, Eq) pub struct StyleFaces {
+    priv plain: u8 = ui.FACE_MONO,
     priv bold: u8,
     priv italic: u8,
     priv bold_italic: u8,
@@ -63,21 +65,25 @@ pub struct Terminal {
     priv hidden_rows: Option<u64> = .None,
 }
 
-/// Registers the style files with the window and returns the faces that loaded.
+/// Whether the plain face is the system's monospace.
+pub fn StyleFaces.is_system(f: StyleFaces) -> bool { f.plain == ui.FACE_MONO }
+
+/// Registers the plain face and the style files with the window and returns the faces that
+/// loaded.
 pub fn StyleFaces.install(mut win: ui.Window, styles: brex.fonts.Styles) -> StyleFaces needs { ui.WindowHost } {
+    let plain = install_face(mut win, PLAIN_FACE, styles.plain, ui.FACE_MONO)
     StyleFaces {
-        bold: install_face(mut win, BOLD_FACE, styles.bold),
-        italic: install_face(mut win, ITALIC_FACE, styles.italic),
-        bold_italic: install_face(mut win, BOLD_ITALIC_FACE, styles.bold_italic),
+        plain,
+        bold: install_face(mut win, BOLD_FACE, styles.bold, plain),
+        italic: install_face(mut win, ITALIC_FACE, styles.italic, plain),
+        bold_italic: install_face(mut win, BOLD_ITALIC_FACE, styles.bold_italic, plain),
     }
 }
 
-priv fn install_face(mut win: ui.Window, face: u8, file: Option<str>) -> u8 needs { ui.WindowHost } {
-    let path = match file {
-        .Some(path) => path.clone(),
-        .None => return ui.FACE_MONO,
-    }
-    if win.font(face, path, FILE_WEIGHT) { face } else { ui.FACE_MONO }
+/// Registers `spec`, a family or a file, as `face`; `plain` stands in for one that doesn't load.
+priv fn install_face(mut win: ui.Window, face: u8, spec: Option<str>, plain: u8) -> u8 needs { ui.WindowHost } {
+    let name = spec ?? return plain
+    if win.font(face, name, FILE_WEIGHT) { face } else { plain }
 }
 
 /// Opens a terminal's stream and loads its screen, scrollback, and first size.
@@ -101,8 +107,8 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
 
         let pane = brex.older.new_pane(size.rows, size.cols)
         pane.set_custom_theme(colors.terminal.clone(), colors.kind)
-        pane.set_metrics(cell_metrics(win, size_pt), size_pt)
         apply_style_faces(mut pane, faces)
+        pane.set_metrics(cell_metrics(win, size_pt, pane.mono_face), size_pt)
 
         rex.own(session, block, true)?
         offer_theme(mut rex, session, block, pane.snap_theme, pane.theme_kind())?
@@ -146,8 +152,15 @@ pub fn Terminal.block(t: Terminal) -> str { t.block.clone() }
 
 /// Changes the terminal's text size in points, keeping its styles and refitting its window.
 pub fn Terminal.set_font_size(mut t: Terminal, mut win: ui.Window, size_pt: f32) needs { ui.WindowHost } {
-    t.pane.set_metrics(cell_metrics(win, size_pt), size_pt)
+    t.pane.set_metrics(cell_metrics(win, size_pt, t.pane.mono_face), size_pt)
     t.window_reported()
+}
+
+/// Draws with other faces from the next frame on.
+pub fn Terminal.set_faces(mut t: Terminal, faces: StyleFaces) {
+    apply_style_faces(mut t.pane, faces)
+    t.pane.snap_dirty = true
+    t.pane.dirty = true
 }
 
 /// Places the terminal's rectangle in app window points.
@@ -847,17 +860,18 @@ priv fn resize(mut pane: ui.terminal.PaneState, cols: u64, rows: u64) {
 }
 
 priv fn apply_style_faces(mut pane: ui.terminal.PaneState, faces: StyleFaces) {
+    pane.mono_face = faces.plain
     pane.bold_face = faces.bold
     pane.italic_face = faces.italic
     pane.bold_italic_face = faces.bold_italic
 }
 
-/// How big one character is in the system's monospace font at `size_pt`.
-priv fn cell_metrics(win: ui.Window, size_pt: f32) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+/// How big one character of `face` is at `size_pt`.
+priv fn cell_metrics(win: ui.Window, size_pt: f32, face: u8) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
     let base = default_metrics(size_pt)
     let scale_factor = if win.window_display() is .Some(display) { display.scale * win.ui_scale() } else { 1.0 }
-    let cell_w = win.measure_text("MMMMMMMMMM", size_pt, ui.FACE_MONO, "") / 10.0
-    let font = win.font_metrics(size_pt, ui.FACE_MONO) ?? return base
+    let cell_w = win.measure_text("MMMMMMMMMM", size_pt, face, "") / 10.0
+    let font = win.font_metrics(size_pt, face) ?? return base
     if !font.valid() || cell_w < 2.0 { return base }
     ui.terminal.CellMetrics { cell_w, cell_h: font.line_h() * 1.12, ascent: font.ascent, descent: font.descent, scale_factor, ..base }
 }
@@ -1038,6 +1052,44 @@ test "style faces set each style and fall back to the plain face" {
     assert pane.bold_face == ui.FACE_USER
     assert pane.italic_face == ui.FACE_MONO
     assert pane.bold_italic_face == BOLD_ITALIC_FACE
+}
+
+/// A family of this machine that is not the monospace one, whatever fonts it has.
+priv fn sans_family() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("fc-match")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "%{family[0]}")
+    std.sys.arg(mut cmd, "sans-serif")
+    let output = std.sys.Process.run_status(cmd)?
+    output.stdout.clone()
+}
+
+test "a chosen family is the plain face and measures the cells, and styles without a file fall back to it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+        let win = ui.Window.open(300.0, 160.0, "family", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let t = brex.rex.test_terminal("b", (4, 12))?
+        defer t.close()
+
+        let family = sans_family()?
+        let faces = StyleFaces.install(mut win, brex.fonts.Styles { plain: .Some(family), bold: .None, italic: .None, bold_italic: .None })
+        brex.terminal.Terminal.set_faces(mut t, faces)
+        brex.terminal.Terminal.set_font_size(mut t, mut win, 20.0)
+
+        assert !faces.is_system()
+        assert t.pane.mono_face == PLAIN_FACE && t.pane.bold_face == PLAIN_FACE
+        assert brex.rex.test_metrics(t).cell_w == win.measure_text("MMMMMMMMMM", 20.0, PLAIN_FACE, "") / 10.0
+    }
+}
+
+test "a family the window can't load leaves the system's monospace" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(300.0, 160.0, "no-family", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let styles = brex.fonts.Styles { plain: .Some("No Such Family 45"), bold: .None, italic: .None, bold_italic: .None }
+
+        assert StyleFaces.install(mut win, styles).is_system()
+    }
 }
 
 test "installing missing style files keeps the plain face" {

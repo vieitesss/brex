@@ -1,10 +1,14 @@
-/// What each tab is called: what is known about its terminals, and the choice of a name from it.
+/// What each tab is called and reports: what is known about its terminals, and the choice of a
+/// name and a status mark from it.
 namespace brex.names
 
 /// How long after taking Rex's news about the terminals brex takes it again. Names change no
 /// more often than this, however often a program sets its title.
 priv const GAP_NS: u64 = 100_000_000
 priv const NS_PER_MS: u64 = 1_000_000
+
+/// What a program is called when brex doesn't know it yet.
+priv const UNKNOWN_PROGRAM: str = "unknown program"
 
 /// Between a program and its folder.
 pub const FOLDER_GAP: str = " "
@@ -19,6 +23,9 @@ priv const MATH_SPACE: u32 = 0x205F
 priv const IDEOGRAPHIC_SPACE: u32 = 0x3000
 priv const SPACE: u32 = 0x20
 
+/// The whole of a program's progress.
+pub const PROGRESS_WHOLE: u64 = 100
+
 /// The most characters of a program's title we keep.
 priv const TITLE_MAX: u64 = 256
 
@@ -26,6 +33,15 @@ priv const DEL: u32 = 0x7F
 priv const LAST_C1: u32 = 0x9F
 priv const LINE_SEPARATOR: u32 = 0x2028
 priv const PARAGRAPH_SEPARATOR: u32 = 0x2029
+
+/// What names a tab that the user gave none.
+@derive(Copy, Eq)
+pub enum TabNames {
+    /// The title its program sets, or else the program and its folder.
+    Titles,
+    /// The program and its folder, whatever title it sets.
+    Programs,
+}
 
 /// What a tab is called.
 @derive(Eq, std.Show)
@@ -35,13 +51,25 @@ pub enum TabName {
     Program { program: str, folder: Option<str> },
 }
 
-/// A tab as brex shows it: its name, and the names of the program that runs in it.
+/// What a tab's programs report of themselves, as its mark shows it.
+@derive(Copy, Eq, std.Show)
+pub enum Mark {
+    /// `progress` is out of 100, when the program says how far along it is.
+    Working { progress: Option<u64> },
+    /// It waits for you.
+    Blocked,
+    Done,
+    Error,
+}
+
+/// A tab as brex shows it: its name, the names of the program that runs in it, and its mark.
 @derive(Eq)
 pub struct Named {
     pub window_id: str,
     pub name: TabName,
     /// The most telling first; empty while nothing is known to run.
     pub programs: Vec<str>,
+    pub status: Option<Mark>,
 }
 
 /// The name as one line of plain text.
@@ -63,15 +91,30 @@ priv struct Facts {
     /// The processes that started the foreground one, nearest first.
     ancestors: Vec<brex.rex.Process> = [],
     home: Option<str> = .None,
+    /// What its programs report of themselves.
+    records: Vec<brex.rex.ProgramRecord> = [],
+}
+
+/// What a tab says of its programs: the mark that needs you most, and what a blocked one says.
+priv struct Report {
+    mark: Mark,
+    msg: Option<str> = .None,
+}
+
+/// A finished report that has been looked at, told from a newer one by its time.
+priv struct Seen {
+    block_id: str,
+    id: str,
+    updated_at: str,
 }
 
 /// The first of: the label the user gave the tab, the title of the program in its focused
-/// terminal, that program and its folder, the tab's number.
-priv fn choose(label: Option<str>, facts: Option<Facts>, number: u64) -> TabName {
+/// terminal unless `tab_names` passes titles over, that program and its folder, the tab's number.
+priv fn choose(label: Option<str>, facts: Option<Facts>, number: u64, tab_names: TabNames = .Titles) -> TabName {
     if label is .Some(given) { return .Text(given.clone()) }
     let known = facts ?? return .Text("$number")
 
-    if known.title is .Some(title) && !left_behind(known) { return .Text(title.clone()) }
+    if tab_names is .Titles && known.title is .Some(title) && !left_behind(known) { return .Text(title.clone()) }
 
     let process = known.foreground.clone() ?? return .Text("$number")
     let names = program_names(process)
@@ -102,9 +145,8 @@ priv fn program_names(process: brex.rex.Process) -> Vec<str> {
     let out: Vec<str> = []
     for text in [given(process.script), given(process.argv0), .Some(process.name.clone())] {
         let full = text ?? continue
-        let start = try { full.rfind("/")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
-        let base = full[start..full.len()]
-        let name = clean(if base.starts_with("-") { base[1..base.len()] } else { base })
+        let base = brex.shell.base_name(full)
+        let name = clean(if base.starts_with("-") { base[1..base.len()] } else { base[0u64..base.len()] })
         if !name.is_empty() && !out.contains(name) { out.push(move name) }
     }
     out
@@ -168,6 +210,52 @@ priv fn is_space(cp: u32) -> bool {
         || cp == NARROW_NBSP || cp == MATH_SPACE || cp == IDEOGRAPHIC_SPACE
 }
 
+/// The mark for one record; none for `idle` and for a state brex doesn't know.
+priv fn mark_of(record: brex.rex.ProgramRecord) -> Option<Mark> {
+    match record.state[0u64..record.state.len()] {
+        "working" => {
+            let progress: Option<u64> = match record.progress {
+                .Some(done) => .Some(std.num.min(done, PROGRESS_WHOLE)),
+                .None => .None,
+            }
+            .Some(.Working { progress })
+        }
+        "blocked" => .Some(.Blocked),
+        "done" => .Some(.Done),
+        "error" => .Some(.Error),
+        _ => .None,
+    }
+}
+
+/// How much a mark needs you: the higher one wins the tab.
+priv fn Mark.urgency(m: Mark) -> u64 {
+    match m {
+        .Blocked => 3u64,
+        .Error => 2u64,
+        .Working { .. } => 1u64,
+        .Done => 0u64,
+    }
+}
+
+/// Whether the mark is of something over, which goes once looked at.
+priv fn Mark.over(m: Mark) -> bool {
+    m == .Done || m == .Error
+}
+
+/// Whether a report has more to show than its mark: a message or how far it is.
+priv fn detailed(report: Report) -> bool {
+    report.msg is .Some(_) || report.mark is .Working { progress: .Some(_) }
+}
+
+/// The one of two reports the tab shows: the more urgent, and of two alike the one with more
+/// to show, else the first.
+priv fn more_telling(best: Option<Report>, next: Report) -> Report {
+    let held = best ?? return next.clone()
+    let higher = next.mark.urgency() > held.mark.urgency()
+    let fuller = next.mark.urgency() == held.mark.urgency() && detailed(next) && !detailed(held)
+    if higher || fuller { next } else { held.clone() }
+}
+
 /// The home directory, when Rex knows it.
 priv fn kept_home(home: str) -> Option<str> {
     if home.is_empty() { return .None }
@@ -199,14 +287,27 @@ priv fn breaks_line(cp: u32) -> bool {
 priv struct Terminal {
     block_id: str,
     facts: Facts,
+    folder: Option<str> = .None, // the last directory its program was seen in
     asked: bool = false,
 }
 
-/// What is known about the session's terminals. It follows Rex's events, and asks about a
-/// terminal only once, when a tab is first named after it.
+/// What runs in one terminal, for its block's header.
+@derive(Eq)
+pub struct Running {
+    pub block_id: str,
+    /// The most telling first.
+    pub programs: Vec<str>,
+    pub folder: Option<str>,
+}
+
+/// What is known about the session's terminals. It follows Rex's events, and asks about each
+/// terminal only once.
 pub struct Names {
     priv terminals: Vec<Terminal> = [],
-    /// Focused terminals not asked about yet. The next one to ask about is last.
+    priv tab_names: TabNames = .Titles,
+    /// Kept past a switch of session, so that coming back shows nothing already seen.
+    priv seen: Vec<Seen> = [],
+    /// Terminals not asked about yet. The next one to ask about is last.
     priv unasked: Vec<str> = [],
     /// Whether the bar has been drawn: nothing is asked before, so that it shows at once.
     priv drawn: bool = false,
@@ -219,12 +320,19 @@ pub fn Names.new() -> Names {
     Names {}
 }
 
-/// Keeps the terminals the view has, and notes which focused ones to ask about.
+pub fn Names.set_tab_names(mut n: Names, tab_names: TabNames) { n.tab_names = tab_names }
+
+/// Keeps the terminals the view has, and notes which to ask about.
 pub fn Names.follow(mut n: Names, view: brex.rex.SessionView) {
     let kept: Vec<Terminal> = []
     for block_id in brex.layout.terminal_ids(view) {
         let terminal = match Names.find(n, block_id) {
-            .Some(at) => Terminal { block_id: block_id.clone(), facts: n.terminals[at].facts.clone(), asked: n.terminals[at].asked },
+            .Some(at) => Terminal {
+                block_id: block_id.clone(),
+                facts: n.terminals[at].facts.clone(),
+                folder: n.terminals[at].folder.clone(),
+                asked: n.terminals[at].asked,
+            },
             .None => Terminal { block_id: block_id.clone(), facts: Facts {} },
         }
         kept.push(move terminal)
@@ -234,41 +342,161 @@ pub fn Names.follow(mut n: Names, view: brex.rex.SessionView) {
     n.queue_unasked(view)
 }
 
-/// Lines up the focused terminals to ask about: the active tab's first, then the others from
-/// the first tab to the last.
+/// Lines up the terminals to ask about: the focused ones, which name the tabs, the active
+/// tab's first and then from the first tab to the last; after them the rest.
 priv fn Names.queue_unasked(mut n: Names, view: brex.rex.SessionView) {
     let active = view.active_window_id.clone()
     let windows = view.windows ?? []
     n.unasked = []
 
     // The next one is taken from the end, so they go in backwards.
+    for window in windows {
+        for block_id in brex.layout.window_terminals(window) {
+            if brex.layout.focused_terminal(window) != .Some(block_id.clone()) { n.queue(block_id) }
+        }
+    }
     for back in 0..windows.len() {
         let window = windows[windows.len() - 1u64 - back]
-        if Option.Some(window.window_id.clone()) != active { n.queue(window) }
+        if Option.Some(window.window_id.clone()) != active { n.queue_focused(window) }
     }
     for window in windows {
-        if Option.Some(window.window_id.clone()) == active { n.queue(window) }
+        if Option.Some(window.window_id.clone()) == active { n.queue_focused(window) }
     }
 }
 
-priv fn Names.queue(mut n: Names, window: brex.rex.Window) {
+priv fn Names.queue_focused(mut n: Names, window: brex.rex.Window) {
     let block_id = brex.layout.focused_terminal(window) ?? return
+    n.queue(block_id)
+}
+
+priv fn Names.queue(mut n: Names, block_id: str) {
     let at = Names.find(n, block_id) ?? return
     if !n.terminals[at].asked { n.unasked.push(block_id.clone()) }
 }
 
-/// Each tab's name and program.
+priv fn note_folder(mut terminal: Terminal) {
+    let process = terminal.facts.foreground.clone() ?? return
+    if given(process.cwd) is .Some(cwd) { terminal.folder = .Some(cwd.clone()) }
+}
+
+/// The directory a terminal's program was last seen in, also once it has ended.
+pub fn Names.folder(n: Names, block_id: str) -> Option<str> {
+    let at = Names.find(n, block_id) ?? return .None
+    n.terminals[at].folder.clone()
+}
+
+/// The programs a close of `block_ids` would end: each terminal's, unless it is a shell at its
+/// prompt. One whose program isn't known yet counts, as an unknown one.
+pub fn Names.busy(n: Names, block_ids: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for block_id in block_ids {
+        if Names.ending(n, block_id) is .Some(program) { out.push(program.clone()) }
+    }
+    out
+}
+
+/// What a close of this terminal would end, by name: none for a shell at its prompt.
+priv fn Names.ending(n: Names, block_id: str) -> Option<str> needs { std.sys.Fs } {
+    let unknown: Option<str> = .Some(UNKNOWN_PROGRAM)
+    let at = Names.find(n, block_id) ?? return unknown
+    let process = n.terminals[at].facts.foreground.clone() ?? return unknown
+    let programs = program_names(process)
+    if programs.is_empty() { return unknown }
+
+    let program = programs[0u64].clone()
+    if !brex.icons.is_shell(program) { return .Some(program) }
+    match brex.shell.runs(process.pid, process.name) ?? return .None {
+        .Prompt => .None,
+        .Command => .Some(program),
+        .Script(path) => .Some(clean(brex.shell.base_name(path))),
+    }
+}
+
+/// What runs in each terminal known to run something.
+pub fn Names.running(n: Names) -> Vec<Running> {
+    let out: Vec<Running> = []
+    for terminal in n.terminals {
+        let process = terminal.facts.foreground.clone() ?? continue
+        let programs = program_names(process)
+        if programs.is_empty() { continue }
+
+        let folder = folder_name(process, terminal.facts.home)
+        out.push(Running { block_id: terminal.block_id.clone(), programs, folder })
+    }
+    out
+}
+
+/// Each tab's name, program and mark.
 pub fn Names.tabs(n: Names, view: brex.rex.SessionView) -> Vec<Named> {
     let windows = view.windows ?? []
     let out: Vec<Named> = []
     for at in 0..windows.len() {
+        let report = Names.report(n, windows[at])
+        let name = match report {
+            // A name the user gave stays; the mark says the rest.
+            .Some(Report { msg: .Some(msg), .. }) if brex.layout.user_label(windows[at]) is .None => TabName.Text(msg.clone()),
+            _ => Names.name(n, windows[at], at + 1u64),
+        }
         out.push(Named {
             window_id: windows[at].window_id.clone(),
-            name: Names.name(n, windows[at], at + 1u64),
+            name,
             programs: Names.programs(n, windows[at]),
+            status: match report {
+                .Some(shown) => .Some(shown.mark),
+                .None => .None,
+            },
         })
     }
     out
+}
+
+/// What the tab's terminals report, leaving out what was looked at.
+priv fn Names.report(n: Names, window: brex.rex.Window) -> Option<Report> {
+    let best: Option<Report> = .None
+    for block_id in brex.layout.window_terminals(window) {
+        let at = Names.find(n, block_id) ?? continue
+        for record in n.terminals[at].facts.records {
+            let mark = mark_of(record) ?? continue
+            if mark.over() && Names.was_seen(n, block_id, record) { continue }
+
+            let msg: Option<str> = if mark == .Blocked { kept_title(record.msg ?? "") } else { .None }
+            best = .Some(more_telling(best, Report { mark, msg }))
+        }
+    }
+    best
+}
+
+priv fn Names.was_seen(n: Names, block_id: str, record: brex.rex.ProgramRecord) -> bool {
+    for seen in n.seen {
+        if seen.block_id == block_id && seen.id == record.id { return seen.updated_at == record.updated_at }
+    }
+    false
+}
+
+/// Notes that the active tab is looked at: what is over in it shows no more.
+pub fn Names.look(mut n: Names, view: brex.rex.SessionView) {
+    let active = view.active_window_id.clone() ?? return
+    for window in view.windows ?? [] {
+        if window.window_id != active { continue }
+        for block_id in brex.layout.window_terminals(window) {
+            let at = Names.find(n, block_id) ?? continue
+            for record in n.terminals[at].facts.records {
+                let mark = mark_of(record) ?? continue
+                if mark.over() && !Names.was_seen(n, block_id, record) { n.see(block_id, record) }
+            }
+        }
+    }
+}
+
+priv fn Names.see(mut n: Names, block_id: str, record: brex.rex.ProgramRecord) {
+    let seen = Seen { block_id: block_id.clone(), id: record.id.clone(), updated_at: record.updated_at.clone() }
+    for at in 0..n.seen.len() {
+        if n.seen[at].block_id == block_id && n.seen[at].id == record.id {
+            n.seen[at] = move seen
+            return
+        }
+    }
+    n.seen.push(move seen)
 }
 
 /// The active tab's name, if the view has an active tab.
@@ -282,7 +510,7 @@ pub fn Names.active_name(n: Names, view: brex.rex.SessionView) -> Option<TabName
 }
 
 priv fn Names.name(n: Names, window: brex.rex.Window, number: u64) -> TabName {
-    choose(brex.layout.user_label(window), Names.facts(n, window), number)
+    choose(brex.layout.user_label(window), Names.facts(n, window), number, n.tab_names)
 }
 
 /// The names of the program in the tab's focused terminal, whatever the tab is called.
@@ -354,17 +582,30 @@ priv fn Names.apply(mut n: Names, item: brex.rex.BlockNews) {
         .Processes { foreground, ancestors } => {
             n.terminals[at].facts.foreground = foreground.clone()
             n.terminals[at].facts.ancestors = ancestors.clone()
+            note_folder(mut n.terminals[at])
         }
+        .Status { id, record } => put_record(mut n.terminals[at].facts.records, id, record)
     }
 }
 
-/// Asks what runs in a terminal and what it is titled. A terminal Rex refuses to tell about
+/// Puts a record in place of the one with its ID, or takes that one out when there is none.
+priv fn put_record(mut records: Vec<brex.rex.ProgramRecord>, id: str, record: Option<brex.rex.ProgramRecord>) {
+    let kept: Vec<brex.rex.ProgramRecord> = []
+    for held in records {
+        if held.id != id { kept.push(held.clone()) }
+    }
+    if record is .Some(new) { kept.push(new.clone()) }
+    records = move kept
+}
+
+/// Asks what runs in a terminal, what it is titled and what its programs report. A terminal Rex refuses to tell about
 /// keeps what is known.
 priv fn Names.ask(mut n: Names, mut rex: brex.rex.Control, session: str, block_id: str)
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let at = Names.find(n, block_id) ?? return
     n.terminals[at].asked = true
     n.terminals[at].facts = asked_facts(mut rex, session, block_id)? ?? return
+    note_folder(mut n.terminals[at])
 }
 
 /// What Rex says about a terminal now, or none when it refuses, as for one just closed.
@@ -373,12 +614,14 @@ priv fn asked_facts(mut rex: brex.rex.Control, session: str, block_id: str) -> O
     try {
         let title = rex.title(session, block_id)?
         let processes = rex.processes(session, block_id)?
+        let records = rex.program_status(session, block_id)?
         .Some(Facts {
             title: kept_title(title.title),
             owner: title.owner.clone(),
             foreground: processes.foreground.clone(),
             ancestors: processes.ancestors ?? [],
             home: kept_home(processes.home),
+            records: move records,
         })
     } catch {
         brex.rex.Error.Refused { .. } => .None,
@@ -439,10 +682,122 @@ test "a tab says what runs in it, also under a label or a title" {
     names.terminals = [Terminal { block_id: "b", facts: editing("a title", .None) }]
     let window = brex.rex.Window {
         window_id: "w", label: "notes", focused_block_id: .Some("b"),
-        layers: .Some([brex.rex.test_names_layer("b")]),
+        layers: .Some([brex.rex.test_names_layer(["b"])]),
     }
     assert Names.name(names, window, 1u64) == TabName.Text("notes")
     assert Names.programs(names, window) == ["nvim"]
+}
+
+test "with tab names set to programs a title is passed over, but not a name given by hand" {
+    let titled = Facts { title: .Some("a title"), foreground: .Some(shell(10u64)), home: .Some("/home/u") }
+    let program = TabName.Program { program: "zsh", folder: .Some("~") }
+
+    assert choose(.None, .Some(titled.clone()), 1u64) == TabName.Text("a title")
+    assert choose(.None, .Some(titled.clone()), 1u64, .Programs) == program
+    assert choose(.Some("notes"), .Some(titled.clone()), 1u64, .Programs) == TabName.Text("notes")
+    assert choose(.None, .Some(Facts { title: .Some("a title") }), 2u64, .Programs) == TabName.Text("2")
+}
+
+test "tabs take their names as the settings say" {
+    let names = Names.new()
+    names.terminals = [Terminal { block_id: "b", facts: editing("a title", .None) }]
+    let window = brex.rex.Window {
+        window_id: "w", label: "", focused_block_id: .Some("b"),
+        layers: .Some([brex.rex.test_names_layer(["b"])]),
+    }
+    assert Names.name(names, window, 1u64) == TabName.Text("a title")
+
+    Names.set_tab_names(mut names, .Programs)
+
+    let name = Names.name(names, window, 1u64)
+    assert name != TabName.Text("a title") && name.text().starts_with("nvim")
+}
+
+test "what runs in a terminal is its program and folder, whatever title it sets" {
+    let names = Names.new()
+    names.terminals = [
+        Terminal { block_id: "a", facts: editing("a title", .None) },
+        Terminal { block_id: "b", facts: Facts { title: .Some("only a title") } },
+    ]
+
+    let running = Names.running(names)
+
+    assert running.len() == 1u64 && running[0u64].block_id == "a"
+    assert running[0u64].programs == ["nvim"] && running[0u64].folder == .Some("~/code/app")
+}
+
+test "every program but a shell counts as running, and so does a terminal not known yet" {
+    provide { std.sys.MemFs } {
+        let shell_only = Facts { foreground: .Some(shell(10u64)) }
+        let script = brex.rex.Process { pid: 21u64, name: "bash", script: .Some("/home/u/build.sh") }
+        let names = Names.new()
+        names.terminals = [
+            Terminal { block_id: "shell", facts: shell_only },
+            Terminal { block_id: "editor", facts: editing("a title", .None) },
+            Terminal { block_id: "script", facts: Facts { foreground: .Some(script) } },
+            Terminal { block_id: "unasked", facts: Facts {} },
+        ]
+
+        assert Names.busy(names, ["shell"]).is_empty()
+        assert Names.busy(names, ["shell", "editor", "script"]) == ["nvim", "build.sh"]
+        assert Names.busy(names, ["unasked", "editor"]) == ["unknown program", "nvim"]
+        assert Names.busy(names, ["not listed"]) == ["unknown program"]
+    }
+}
+
+/// A /proc with the user's brex and one process, a shell with these arguments.
+priv fn fake_proc(comm: str, uid: str, args: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self")?
+    std.sys.Fs.make_dir_all("/proc/10")?
+    std.sys.write_text("/proc/self/status", "Name:\tbrex\nUid:\t1000\t1000\t1000\t1000\n")?
+    std.sys.write_text("/proc/10/status", "Name:\t$comm\nUid:\t$uid\t$uid\t$uid\t$uid\n")?
+    std.sys.write_text("/proc/10/comm", "$comm\n")?
+    let cmdline = ""
+    for arg in args { cmdline = "$cmdline$arg\0" }
+    std.sys.write_text("/proc/10/cmdline", cmdline)?
+}
+
+test "a shell running a script or a command counts as running, one at its prompt doesn't" {
+    provide { std.sys.MemFs } {
+        let names = Names.new()
+        names.terminals = [Terminal { block_id: "a", facts: Facts { foreground: .Some(shell(10u64)) } }]
+        let name = shell(10u64).name
+
+        // Linux names a `#!` script's process after the script, cut to 15 bytes.
+        for comm in [name.clone(), "a-very-long-scr"] {
+            fake_proc(comm, "1000", ["/bin/sh", "./a-very-long-script.sh"])?
+            assert Names.busy(names, ["a"]) == ["a-very-long-script.sh"]
+        }
+
+        fake_proc(name, "1000", ["bash", "-c", "read x"])?
+        assert Names.busy(names, ["a"]).len() == 1u64
+
+        // Started through a link, such as sh to bash, it is named after the link.
+        fake_proc("sh", "1000", ["/bin/sh", "-c", "read x"])?
+        assert Names.busy(names, ["a"]).len() == 1u64
+
+        fake_proc(name, "1000", ["bash", "-l"])?
+        assert Names.busy(names, ["a"]).is_empty()
+
+        // Another program or another user's process: the pid is not the one Rex means.
+        fake_proc("other", "1000", ["bash", "run.sh"])?
+        assert Names.busy(names, ["a"]).is_empty()
+        fake_proc(name, "0", ["bash", "run.sh"])?
+        assert Names.busy(names, ["a"]).is_empty()
+    }
+}
+
+test "a terminal's folder is remembered after its program has ended" {
+    let names = Names.new()
+    names.terminals = [Terminal { block_id: "a", facts: Facts {} }]
+    assert Names.folder(names, "a") is .None
+
+    Names.apply(mut names, brex.rex.BlockNews { block_id: "a", news: .Processes { foreground: .Some(editor()), ancestors: [] } })
+    Names.apply(mut names, brex.rex.BlockNews { block_id: "a", news: .Processes { foreground: .None, ancestors: [] } })
+    Names.follow(mut names, one_tab("", ["a"]))
+
+    assert Names.folder(names, "a") == .Some("/home/u/code/app")
+    assert Names.folder(names, "not listed") is .None
 }
 
 test "a title left behind by a program that ended doesn't name the tab" {
@@ -482,7 +837,154 @@ test "an empty script, first argument or folder counts as missing" {
     assert choose(.None, .Some(Facts { foreground: .Some(script_empty) }), 1u64).text() == "nvim"
 }
 
+priv fn record(id: str, state: str, updated_at: str) -> brex.rex.ProgramRecord {
+    brex.rex.ProgramRecord { id: id.clone(), state: state.clone(), updated_at: updated_at.clone() }
+}
+
+priv fn saying(state: str, msg: str) -> brex.rex.ProgramRecord {
+    brex.rex.ProgramRecord { state: state.clone(), msg: .Some(msg.clone()), updated_at: "t" }
+}
+
+/// A view of one tab, `w`, with a terminal for each of `blocks`, the first focused.
+priv fn one_tab(label: str, blocks: [str]) -> brex.rex.SessionView {
+    let window = brex.rex.Window {
+        window_id: "w", label: label.clone(), focused_block_id: .Some(blocks[0u64].clone()),
+        layers: .Some([brex.rex.test_names_layer(blocks)]),
+    }
+    brex.rex.SessionView { revision: 1u64, active_window_id: .Some("w"), windows: .Some([move window]) }
+}
+
+priv fn report(mut n: Names, block_id: str, record: brex.rex.ProgramRecord) {
+    Names.apply(mut n, brex.rex.BlockNews { block_id: block_id.clone(), news: .Status { id: record.id.clone(), record: .Some(record.clone()) } })
+}
+
+priv fn mark_shown(n: Names, view: brex.rex.SessionView) -> Option<Mark> {
+    Names.tabs(n, view)[0u64].status
+}
+
+priv fn name_shown(n: Names, view: brex.rex.SessionView) -> str {
+    Names.tabs(n, view)[0u64].name.text()
+}
+
+test "a tab's mark is the one that needs you most, over all its records and blocks" {
+    let view = one_tab("", ["b1", "b2"])
+    let n = Names.new()
+    Names.follow(mut n, view)
+    assert mark_shown(n, view) is .None
+
+    report(mut n, "b1", record("a", "done", "1"))
+    assert mark_shown(n, view) == .Some(.Done)
+    report(mut n, "b2", record("a", "working", "2"))
+    assert mark_shown(n, view) == .Some(.Working { progress: .None })
+    report(mut n, "b1", record("b", "error", "3"))
+    assert mark_shown(n, view) == .Some(.Error)
+    report(mut n, "b2", record("b", "blocked", "4"))
+    assert mark_shown(n, view) == .Some(.Blocked)
+
+    Names.apply(mut n, brex.rex.BlockNews { block_id: "b2", news: .Status { id: "b", record: .None } })
+    assert mark_shown(n, view) == .Some(.Error)
+}
+
+test "idle and a state brex doesn't know show nothing" {
+    let view = one_tab("", ["b1"])
+    let n = Names.new()
+    Names.follow(mut n, view)
+    report(mut n, "b1", record("", "idle", "1"))
+    report(mut n, "b1", record("x", "paused", "2"))
+    assert mark_shown(n, view) is .None
+}
+
+test "a working program's progress is kept within a whole, and a record that has one is chosen" {
+    let view = one_tab("", ["b1"])
+    let n = Names.new()
+    Names.follow(mut n, view)
+    report(mut n, "b1", record("", "working", "1"))
+    let partway = record("build", "working", "2")
+    partway.progress = .Some(40u64)
+    report(mut n, "b1", partway)
+    assert mark_shown(n, view) == .Some(.Working { progress: .Some(40u64) })
+
+    let over = record("build", "working", "3")
+    over.progress = .Some(255u64)
+    report(mut n, "b1", over)
+    assert mark_shown(n, view) == .Some(.Working { progress: .Some(100u64) })
+}
+
+test "done and error go once looked at, a newer report shows again, and the rest stay" {
+    let view = one_tab("", ["b1"])
+    let n = Names.new()
+    Names.follow(mut n, view)
+    for state in ["done", "error"] {
+        report(mut n, "b1", record("", state, "$state 1"))
+        assert mark_shown(n, view) is .Some(_)
+        Names.look(mut n, view)
+        assert mark_shown(n, view) is .None
+        report(mut n, "b1", record("", state, "$state 2"))
+        assert mark_shown(n, view) is .Some(_)
+    }
+    for state in ["working", "blocked"] {
+        report(mut n, "b1", record("", state, "$state 3"))
+        Names.look(mut n, view)
+        assert mark_shown(n, view) is .Some(_)
+    }
+}
+
+test "only the active tab is looked at" {
+    let view = one_tab("", ["b1"])
+    let n = Names.new()
+    Names.follow(mut n, view)
+    report(mut n, "b1", record("", "done", "1"))
+    view.active_window_id = .Some("other")
+    Names.look(mut n, view)
+    assert mark_shown(n, view) == .Some(.Done)
+}
+
+test "what was looked at stays looked at after a switch to another session and back" {
+    let view = one_tab("", ["b1"])
+    let n = Names.new()
+    Names.follow(mut n, view)
+    report(mut n, "b1", record("", "done", "1"))
+    Names.look(mut n, view)
+
+    Names.follow(mut n, one_tab("", ["elsewhere"]))
+    Names.follow(mut n, view)
+    report(mut n, "b1", record("", "done", "1"))
+    assert mark_shown(n, view) is .None
+}
+
+test "while blocked, a tab shows what its program says instead of its name, unless named by hand" {
+    let view = one_tab("", ["b1"])
+    let n = Names.new()
+    Names.follow(mut n, view)
+    report(mut n, "b1", saying("blocked", "Allow rm -rf build?"))
+    assert name_shown(n, view) == "Allow rm -rf build?"
+    assert mark_shown(n, view) == .Some(.Blocked)
+    assert Names.active_name(n, view) == .Some(.Text("1"))
+
+    assert name_shown(n, one_tab("notes", ["b1"])) == "notes"
+
+    report(mut n, "b1", saying("working", "compiling"))
+    assert name_shown(n, view) == "1"
+}
+
+test "a blocked program's message is one clean line, cut when long, and dropped when blank" {
+    let view = one_tab("", ["b1"])
+    let n = Names.new()
+    Names.follow(mut n, view)
+    report(mut n, "b1", saying("blocked", "  one\ntwo\u{1b}[1m\u{2028}three  "))
+    assert name_shown(n, view) == "onetwo[1mthree"
+
+    let long = ""
+    for _ in 0..5000u64 { long.push("é") }
+    report(mut n, "b1", saying("blocked", long))
+    assert name_shown(n, view).len() == TITLE_MAX * 2u64
+
+    report(mut n, "b1", saying("blocked", " \u{a0}\n "))
+    assert name_shown(n, view) == "1"
+    assert mark_shown(n, view) == .Some(.Blocked)
+}
+
 namespace brex.rex
 
 // The names' tests live in `brex.names`, which can't see this namespace's test helpers.
-priv fn test_names_layer(id: str) -> Layer { test_tiled(brex.layout.TERMINAL, [id.clone()]) }
+priv fn test_names_layer(ids: [str]) -> Layer { test_tiled(brex.layout.TERMINAL, ids) }

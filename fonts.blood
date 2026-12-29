@@ -1,12 +1,32 @@
-/// Fontconfig lookups for the files of the terminal's monospace family.
+/// Fontconfig lookups for the files of the terminal's font family.
 namespace brex.fonts
 
 priv const FORMAT: str = "%{family}\t%{file}\n"
 priv const LOOKUP_TIMEOUT_NS: u64 = 100_000_000
-priv const PLAIN_PATTERN: str = "monospace"
-priv const BOLD_PATTERN: str = "monospace:weight=bold"
-priv const ITALIC_PATTERN: str = "monospace:slant=italic"
-priv const BOLD_ITALIC_PATTERN: str = "monospace:weight=bold:slant=italic"
+priv const MONOSPACE: str = "monospace"
+/// The path is last: it is the only field that can hold the separator.
+priv const LIST_FORMAT: str = "%{weight}|%{slant}|%{width}|%{index}|%{outline}|%{file}\n"
+priv const LIST_FIELDS: u64 = 6
+/// Fontconfig's pattern for the faces that hold all of printable ASCII, which a font of icons or
+/// of another script does not.
+priv const ASCII_FACES: str = ":charset=20-7e"
+/// Every face of every family: its name, how its characters are spaced, and the face.
+priv const FAMILIES_FORMAT: str = "%{family[0]}\t%{spacing}|%{weight}|%{slant}|%{width}|%{index}|%{outline}|%{file}\n"
+/// Fontconfig's number for the narrowest spacing that fits a terminal: dual width, and then mono
+/// and cell spacing above it.
+priv const TERMINAL_SPACING: u64 = 90
+/// How long the list of families may take, the first run building fontconfig's cache included.
+priv const LISTING_TIMEOUT_NS: u64 = 10_000_000_000
+/// How many reads of the list one look takes at most.
+priv const READS_PER_POLL: u64 = 64
+
+// Fontconfig's numbers for a face's weight, slant and width.
+priv const REGULAR_WEIGHT: f64 = 80.0
+priv const DEMIBOLD_WEIGHT: f64 = 180.0
+priv const BOLD_WEIGHT: f64 = 200.0
+priv const UPRIGHT_SLANT: f64 = 0.0
+priv const ITALIC_SLANT: f64 = 100.0
+priv const NORMAL_WIDTH: f64 = 100.0
 
 /// One font file fontconfig matched, with the family it named.
 @derive(Eq)
@@ -15,30 +35,249 @@ priv struct Match {
     file: str,
 }
 
-/// Files for the text styles of the plain monospace family; none when fc-match can't name one.
+/// One outline face of an installed family.
+priv struct Face {
+    weight: f64,
+    slant: f64,
+    width: f64,
+    /// Where the face is in its file; only a file's first can be loaded from its path.
+    index: u64,
+    file: str,
+}
+
+/// The plain face when a family was chosen, and the files of the styles; a style fontconfig can't
+/// name has none.
 pub struct Styles {
+    /// The chosen family's regular file, or its name when only the window can find it; none for the
+    /// system's monospace.
+    pub plain: Option<str> = .None,
     pub bold: Option<str>,
     pub italic: Option<str>,
     pub bold_italic: Option<str>,
 }
 
-/// Finds the files of the plain monospace family and its bold, italic and bold-italic faces.
-pub fn monospace() -> Styles needs { std.sys.Process } {
-    monospace_with("fc-match")
-}
-
-priv fn monospace_with(program: str) -> Styles needs { std.sys.Process } {
-    match styles_from(program) {
-        .Some(styles) => styles,
-        .None => no_styles(),
+/// Finds the files of `family`, or the bold, italic and bold-italic ones of the system's
+/// monospace. A family the system lacks gives the monospace ones, with no `plain`.
+pub fn find(family: Option<str>) -> Styles needs { std.sys.Process } {
+    match family {
+        .Some(name) => family_with("fc-list", "fc-match", name),
+        .None => monospace_with("fc-match"),
     }
 }
 
-priv fn styles_from(program: str) -> Option<Styles> needs { std.sys.Process } {
-    let plain = find_with(program, PLAIN_PATTERN)?
-    let bold = find_with(program, BOLD_PATTERN)?
-    let italic = find_with(program, ITALIC_PATTERN)?
-    let bold_italic = find_with(program, BOLD_ITALIC_PATTERN)?
+/// `fc-list` naming the installed families, read a bit at a time so that nothing waits for it.
+pub linear struct Listing {
+    priv child: std.sys.IoChild,
+    priv output: std.bytes.Bytes,
+    priv deadline: u64,
+}
+
+/// How far a `Listing` has got.
+pub enum Progress {
+    Reading,
+    /// The families the window can load, by name.
+    Read(Vec<str>),
+    Failed,
+}
+
+/// Starts listing with `program`; none when it can't be run.
+pub fn Listing.start(program: str, now: u64) -> Option<Listing> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, FAMILIES_FORMAT)
+    std.sys.arg(mut cmd, ASCII_FACES)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true,
+    }
+
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(Listing { child, output: std.bytes.Bytes.new(), deadline: now + LISTING_TIMEOUT_NS })
+}
+
+/// Takes what has been printed by now, without waiting for more.
+pub fn Listing.poll(mut l: Listing, now: u64) -> Progress {
+    let ended = false
+    for _ in 0..READS_PER_POLL {
+        // With no time to wait, a list that has nothing to give yet is an error.
+        let read = try {
+            std.sys.IoChild.read_stdout_within(mut l.child, mut l.output, 0u64)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if read == 0u64 {
+            ended = true
+            break
+        }
+    }
+
+    if ended {
+        let exit = try {
+            std.sys.IoChild.try_wait(mut l.child)?
+        } catch {
+            std.sys.IoError { .. } => return .Failed,
+        }
+        if exit is .Some(status) {
+            if !(status is .Code { code: 0 }) { return .Failed }
+            return .Read(families(std.text.from_utf8_lossy(l.output.view_of())))
+        }
+    }
+    if now >= l.deadline { .Failed } else { .Reading }
+}
+
+/// Ends the listing, stopping it if it still runs.
+pub fn Listing.close(move l: Listing) needs { std.sys.Process } {
+    let Listing { child, .. } = move l
+    std.sys.IoChild.abort(move child)
+}
+
+/// The names in `output` of the families a terminal can use: monospace, with a face the window
+/// can load from its file. `Listing.start` asks only for faces with letters.
+priv fn families(output: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in output.lines() {
+        let tab = line.find("\t") ?? continue
+        let family = line[0u64..tab].clone()
+        let rest = line[tab + 1u64..line.len()].clone()
+
+        let bar = rest.find("|") ?? continue
+        let spacing = try {
+            std.num.parse_u64(rest[0u64..bar])?
+        } catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        if spacing < TERMINAL_SPACING { continue }
+
+        let face = parse_face(rest[bar + 1u64..rest.len()].clone()) ?? continue
+        // A collection's later faces can't be loaded from the file.
+        if face.index == 0u64 && !family.is_empty() && !found.contains(family) { found.push(family) }
+    }
+    found.sort_by_key(|name: str| name.lower())
+    found
+}
+
+/// The files of `family`, listed rather than matched: a user's config can put its own monospace
+/// font ahead of the family a match asks for.
+priv fn family_with(lister: str, matcher: str, family: str) -> Styles needs { std.sys.Process } {
+    // Without fontconfig's answer the family is the window's to find.
+    let faces = list_faces(lister, family) ?? return by_name(family)
+    if faces.is_empty() { return monospace_with(matcher) }
+
+    // A collection's later faces can't be loaded from the file.
+    let plain = nearest(faces, .None, REGULAR_WEIGHT, UPRIGHT_SLANT) ?? return matched(matcher, family)
+
+    Styles {
+        plain: .Some(plain.clone()),
+        bold: style_of(faces, plain, true, false),
+        italic: style_of(faces, plain, false, true),
+        bold_italic: style_of(faces, plain, true, true),
+    }
+}
+
+priv fn by_name(family: str) -> Styles {
+    Styles { plain: .Some(family.clone()), ..no_styles() }
+}
+
+/// A family that only the window can find, by name: it asks for the best match, so one that answers
+/// another family means the window can't, and the monospace one is used.
+priv fn matched(matcher: str, family: str) -> Styles needs { std.sys.Process } {
+    let found = find_with(matcher, escaped(family)) ?? return by_name(family)
+    if !names(found, family) { return monospace_with(matcher) }
+    by_name(family)
+}
+
+priv fn style_of(faces: Vec<Face>, plain: str, heavy: bool, slanted: bool) -> Option<str> {
+    let weight = if heavy { BOLD_WEIGHT } else { REGULAR_WEIGHT }
+    let slant = if slanted { ITALIC_SLANT } else { UPRIGHT_SLANT }
+    let file = nearest(faces, .Some((heavy, slanted)), weight, slant)?
+    if file == plain { return .None }
+    .Some(file)
+}
+
+/// The loadable file nearest to normal width, then to `slant`, then to `weight`, among the faces
+/// that are heavy and slanted as `kind` says, or among all of them.
+priv fn nearest(faces: Vec<Face>, kind: Option<(bool, bool)>, weight: f64, slant: f64) -> Option<str> {
+    let best: Option<(f64, str)> = .None
+    for face in faces {
+        if face.index != 0u64 { continue }
+        if kind is .Some((heavy, slanted))
+            && (heavy != (face.weight >= DEMIBOLD_WEIGHT) || slanted != (face.slant > UPRIGHT_SLANT)) {
+            continue
+        }
+
+        // Each difference is under 1000, so each outranks the ones after it.
+        let off = (face.width - NORMAL_WIDTH).abs() * 1_000_000.0 + (face.slant - slant).abs() * 1_000.0
+            + (face.weight - weight).abs()
+        // The list comes in no order, so the path settles a tie.
+        let better = match best {
+            .Some((least, file)) => off < least || (off == least && face.file < file),
+            .None => true,
+        }
+        if better { best = .Some((off, face.file.clone())) }
+    }
+    let (_, file) = best?
+    .Some(file)
+}
+
+/// Every outline face of `family`; none when fontconfig can't answer.
+priv fn list_faces(program: str, family: str) -> Option<Vec<Face>> needs { std.sys.Process } {
+    let output = ask(program, LIST_FORMAT, ":family=${escaped(family)}")?
+    let faces: Vec<Face> = Vec.new()
+    for line in output.lines() {
+        if parse_face(line) is .Some(face) { faces.push(move face) }
+    }
+    .Some(faces)
+}
+
+/// A line of the list; none for a font without outlines, such as a bitmap or color emoji one,
+/// which the window can't draw at its size, or for a variable font's ranges.
+priv fn parse_face(line: str) -> Option<Face> {
+    let fields = line.split("|")
+    if fields.len() < LIST_FIELDS || fields[4] != "True" { return .None }
+    let file = std.text.join(fields.slice(LIST_FIELDS - 1u64, fields.len()), "|")
+    if !file.starts_with("/") { return .None }
+
+    try {
+        let weight = std.num.parse_f64(fields[0])?
+        let slant = std.num.parse_f64(fields[1])?
+        let width = std.num.parse_f64(fields[2])?
+        let index = std.num.parse_u64(fields[3])?
+        .Some(Face { weight, slant, width, index, file })
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Whether `family` is one of the names of the font fontconfig answered with.
+priv fn names(found: Match, family: str) -> bool {
+    let wanted = family.lower()
+    for name in found.family.split(",") {
+        if name.lower() == wanted { return true }
+    }
+    false
+}
+
+/// `family` as a fontconfig pattern, where these characters have a meaning of their own.
+priv fn escaped(family: str) -> str {
+    let out = family.replace("\\", "\\\\")
+    for mark in ["-", ":", ","] { out = out.replace(mark, "\\$mark") }
+    out
+}
+
+priv fn monospace_with(program: str) -> Styles needs { std.sys.Process } {
+    let plain = find_with(program, MONOSPACE) ?? return no_styles()
+    styles_from(program, plain) ?? no_styles()
+}
+
+priv fn styles_from(program: str, plain: Match) -> Option<Styles> needs { std.sys.Process } {
+    let bold = find_with(program, "$MONOSPACE:weight=bold")?
+    let italic = find_with(program, "$MONOSPACE:slant=italic")?
+    let bold_italic = find_with(program, "$MONOSPACE:weight=bold:slant=italic")?
     .Some(styles_for(plain, bold, italic, bold_italic))
 }
 
@@ -60,9 +299,14 @@ priv fn style_file(plain: Match, found: Match) -> Option<str> {
 }
 
 priv fn find_with(program: str, pattern: str) -> Option<Match> needs { std.sys.Process } {
+    parse_output(ask(program, FORMAT, pattern)?)
+}
+
+/// What `program` prints for `pattern`; none when it fails or takes too long.
+priv fn ask(program: str, format: str, pattern: str) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "-f")
-    std.sys.arg(mut cmd, FORMAT)
+    std.sys.arg(mut cmd, format)
     std.sys.arg(mut cmd, pattern)
     std.sys.timeout(mut cmd, LOOKUP_TIMEOUT_NS)
 
@@ -72,7 +316,7 @@ priv fn find_with(program: str, pattern: str) -> Option<Match> needs { std.sys.P
         std.sys.IoError { .. } => return .None,
     }
     if output.timed_out || !(output.status is std.sys.Exit.Code { code: 0 }) { return .None }
-    parse_output(output.stdout)
+    .Some(output.stdout.clone())
 }
 
 priv fn parse_output(output: str) -> Option<Match> {
@@ -197,6 +441,74 @@ test "font lookup reads the style files fc-match prints" {
     }
 }
 
+/// Answers as fontconfig does under Omarchy: a best match is always its own monospace font, whatever
+/// family is asked for, and only the list of a family's files names `My Mono-2`'s.
+priv const FAMILY_SCRIPT: str = r#"#!/bin/sh
+case "$3" in
+':family=My Mono\-2')
+    printf '0|0|100|0|True|/fonts/my-thin.ttf\n'
+    printf '[0 210]|0|100|0|True|/fonts/my-variable.ttf\n'
+    printf '80|0|75|0|True|/fonts/my-condensed.ttf\n'
+    printf '200|100|100|0|True|/fonts/my-bold-italic.ttf\n'
+    printf '80|100|100|0|True|/fonts/my-italic.ttf\n'
+    printf '200|0|100|0|True|/fonts/my-bold.ttf\n'
+    printf '80|0|100|0|True|/fonts/my|regular.ttf\n' ;;
+':family=Collected') printf '80|0|100|2|True|/fonts/collection.ttc\n' ;;
+':family=Bitmap') printf '80|0|100|0|False|/fonts/bitmap.otb\n' ;;
+':family=Emoji')
+    # Color bitmaps are scalable to fontconfig, but have no outlines.
+    case "$2" in
+    *'%{outline}'*) printf '80|0|100|0|False|/fonts/emoji.ttf\n' ;;
+    *) printf '80|0|100|0|True|/fonts/emoji.ttf\n' ;;
+    esac ;;
+':family='*) ;;
+monospace:weight=bold) printf 'Test Mono\t/fonts/bold.ttf\n' ;;
+*) printf 'Test Mono\t/fonts/regular.ttf\n' ;;
+esac
+"#
+
+test "a chosen family gives its own files, and one the system lacks gives the monospace ones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-family")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-match")?
+        test_fake_program(program, FAMILY_SCRIPT)?
+
+        let chosen = family_with(program, program, "My Mono-2")
+        assert chosen.plain == .Some("/fonts/my|regular.ttf")
+        assert chosen.bold == .Some("/fonts/my-bold.ttf")
+        assert chosen.italic == .Some("/fonts/my-italic.ttf")
+        assert chosen.bold_italic == .Some("/fonts/my-bold-italic.ttf")
+
+        let missing = family_with(program, program, "Absent")
+        assert missing.plain is .None
+        assert missing.bold == .Some("/fonts/bold.ttf")
+    }
+}
+
+test "a family with no file the window can load gives the monospace ones when a match misses it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-unloadable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-match")?
+        test_fake_program(program, FAMILY_SCRIPT)?
+
+        for family in ["Collected", "Bitmap", "Emoji"] {
+            let styles = family_with(program, program, family)
+            assert styles.plain is .None
+            assert styles.bold == .Some("/fonts/bold.ttf")
+        }
+    }
+}
+
+test "a chosen family is kept when fontconfig can't list it, without styles" {
+    provide { std.sys.SystemProcess } {
+        let styles = family_with("brex-test-no-such-fc-list", "brex-test-no-such-fc-match", "My Mono")
+        assert styles.plain == .Some("My Mono")
+        assert styles.bold is .None
+    }
+}
+
 test "font lookup falls back to the plain face when fc-match hangs" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let td = std.r#test.TempDir.with_prefix("brex-fonts-hang")?
@@ -210,5 +522,76 @@ test "font lookup falls back to the plain face when fc-match hangs" {
         assert styles.italic is .None
         assert styles.bold_italic is .None
         assert elapsed_ns < HANG_BUDGET_NS
+    }
+}
+
+/// Prints faces of several families, slowly: only some are monospace ones the window can load. As
+/// fontconfig does, it leaves out the one without letters when asked for printable ASCII.
+priv const LISTING_SCRIPT: str = r#"#!/bin/sh
+printf 'zeta Mono\t100|80|0|100|0|True|/fonts/z.ttf\n'
+sleep 0.2
+printf 'Alpha Mono\t100|80|0|100|0|True|/fonts/a.ttf\n'
+printf 'Alpha Mono\t100|200|0|100|0|True|/fonts/a-bold.ttf\n'
+printf 'Dual\t90|80|0|100|0|True|/fonts/dual.ttf\n'
+printf 'Proportional\t|80|0|100|0|True|/fonts/p.ttf\n'
+printf 'Bitmap\t110|80|0|100|0|False|/fonts/b.otb\n'
+printf 'Collected\t100|80|0|100|2|True|/fonts/c.ttc\n'
+printf 'Ranges\t100|[0 210]|0|100|0|True|/fonts/v.ttf\n'
+case "$*" in
+  *:charset=20-7e*) ;;
+  *) printf 'Icons\t100|80|0|100|0|True|/fonts/icons.ttf\n' ;;
+esac
+"#
+
+/// Polls until `listing` is done reading, for a few seconds at most.
+priv fn read_all(mut listing: Listing) -> Progress needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    loop {
+        let progress = listing.poll(std.sys.Clock.now())
+        if !(progress is .Reading) || std.sys.Clock.now() > until { return progress }
+    }
+}
+
+test "the monospace families the window can load are read without waiting for fc-list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-list")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-list")?
+        test_fake_program(program, LISTING_SCRIPT)?
+
+        let .Some(listing) = Listing.start(program, std.sys.Clock.now()) else { assert false; return }
+        let started: u64 = std.sys.Clock.now()
+        assert listing.poll(started) is .Reading
+        assert std.sys.Clock.now() - started < 100_000_000u64
+
+        let .Read(families) = read_all(mut listing) else { assert false; listing.close(); return }
+        assert families == ["Alpha Mono", "Dual", "zeta Mono"]
+        listing.close()
+    }
+}
+
+test "a list that fails, or takes too long, is given up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let .Some(failing) = Listing.start("false", std.sys.Clock.now()) else { assert false; return }
+        assert read_all(mut failing) is .Failed
+        failing.close()
+
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-slow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-list")?
+        test_fake_program(program, HANGING_SCRIPT)?
+
+        let .Some(hung) = Listing.start(program, 0u64) else { assert false; return }
+        assert hung.poll(LISTING_TIMEOUT_NS - 1u64) is .Reading
+        assert hung.poll(LISTING_TIMEOUT_NS) is .Failed
+        hung.close()
+
+        match Listing.start("brex-test-no-such-fc-list", 0u64) {
+            .Some(started) => {
+                started.close()
+                assert false
+            }
+            .None => {}
+        }
     }
 }

@@ -1,0 +1,647 @@
+/// brex's own settings: the file that keeps them, and what brex does with a change to it.
+namespace brex.settings
+
+/// The text sizes a terminal can have, in points.
+pub const FONT_MIN: f32 = 6.0
+pub const FONT_MAX: f32 = 72.0
+/// What one step bigger or smaller adds or takes.
+pub const FONT_STEP: f32 = 1.0
+
+/// The byte order mark some editors put at the start of a file.
+priv const BOM: str = "\u{FEFF}"
+
+/// What the user chose, or else what brex does by default.
+@derive(Eq)
+pub struct Settings {
+    /// A font family; none is the system's monospace.
+    pub font: Option<str> = .None,
+    pub font_size: f32 = brex.terminal.FONT_SIZE,
+    pub colors: brex.theme.Source = .Omarchy,
+    pub tab_names: brex.names.TabNames = .Titles,
+    pub look: brex.look.Look = brex.look.Look {},
+    pub confirm_close: brex.confirm.ConfirmClose = .Never,
+    pub last_tab: brex.live.LastTab = .CloseSession,
+}
+
+/// The file under the config directory: `$XDG_CONFIG_HOME`, or `~/.config`.
+pub fn file(config_home: Option<str>, home: Option<str>) -> Option<str> {
+    let config = match config_home {
+        .Some(dir) if !dir.is_empty() => dir.clone(),
+        _ => "${home ?? return .None}/.config",
+    }
+    .Some("$config/brex/settings.toml")
+}
+
+/// The settings brex goes by now, following their file.
+pub struct Current {
+    pub settings: Settings,
+    priv file: Option<str>,
+    pub home: Option<str> = .None, // shown as ~ in the file's path
+    priv looked_at: Option<u64> = .None,
+    priv problems: Vec<str> = [], // those of the last read, which have been said
+}
+
+/// The settings in `file`, saying on stderr which of its lines can't be taken.
+pub fn Current.load(file: Option<str>) -> Current needs { std.sys.Fs, std.sys.Stdio } {
+    let current = Current { settings: Settings {}, file: file.clone() }
+    let _ = reread(mut current)
+    current
+}
+
+/// Reads the file again, looking at most once a second. Returns whether `settings` changed.
+pub fn Current.look(mut c: Current, now: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !brex.theme.due(mut c.looked_at, now) { return false }
+    reread(mut c)
+}
+
+/// Writes `change` to the file and takes what the file then sets. A change that can't be written
+/// leaves the settings as they were, and gives why.
+pub fn Current.save(mut c: Current, move change: Change) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let file = c.file.clone() ?? return .Some("there is no home folder")
+    try {
+        save(file, change)?
+        let _ = reread(mut c)
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("$kind"),
+        std.Malformed { .. } => .Some("the file isn't text"),
+    }
+}
+
+/// Where the file is, with `~` for the home folder.
+pub fn Current.shown_file(c: Current) -> Option<str> {
+    let file = c.file.clone() ?? return .None
+    let home = c.home.clone() ?? return .Some(file)
+    if home.is_empty() || !file.starts_with("$home/") { return .Some(file) }
+    .Some("~${file[home.len()..file.len()]}")
+}
+
+priv fn reread(mut c: Current) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let file = c.file ?? return false
+    let (settings, problems) = read(file)
+
+    for problem in problems {
+        if !c.problems.contains(problem) { std.sys.Stdio.eprintln("brex: $file: $problem") }
+    }
+    c.problems = problems.clone()
+
+    if settings == c.settings { return false }
+    c.settings = settings.clone()
+    true
+}
+
+/// What the settings file sets, and what is wrong with it. A missing file sets the defaults.
+priv fn read(file: str) -> (Settings, Vec<str>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(file) ?? false) { return (Settings {}, []) }
+    let text = std.sys.Fs.read_text(file) ?? return (Settings {}, ["can't read it"])
+    parse(text)
+}
+
+/// One setting to write to the file.
+pub enum Change {
+    Font(Option<str>),
+    FontSize(f32),
+    Colors(brex.theme.Source),
+    TabNames(brex.names.TabNames),
+    Look(brex.look.Density),
+    HighlightSplit(bool),
+    DimSplits(bool),
+    SplitHeaders(bool),
+    ConfirmClose(brex.confirm.ConfirmClose),
+    LastTab(brex.live.LastTab),
+}
+
+/// Writes one changed setting to `file`, keeping every other line, and creating the file and its
+/// directory when missing.
+priv fn save(file: str, change: Change) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // The file a link leads to is replaced, so one kept among dotfiles stays linked.
+    let target = std.sys.Fs.resolve(file)?
+    let text = if std.sys.Fs.exists(target)? { std.sys.Fs.read_text(target)? } else { "" }
+    let written = if text.starts_with(BOM) {
+        "$BOM${with_line(text[BOM.len()..text.len()].clone(), change)}"
+    } else {
+        with_line(text, change)
+    }
+
+    std.sys.Fs.make_dir_all(std.path.parent(target) ?? ".")?
+    std.sys.Fs.write_atomic(target, std.bytes.of_str(written))?
+}
+
+/// Sets in `s` what `change` writes.
+pub fn Change.apply(change: Change, mut s: Settings) {
+    let (key, value) = change.entry()
+    let _ = set(mut s, key, value)
+}
+
+/// The key and the value that `change` writes.
+priv fn Change.entry(change: Change) -> (str, str) {
+    match change {
+        .Font(name) => ("font", quoted(name ?? "")),
+        .FontSize(size) => ("font_size", size_text(size)),
+        .Colors(source) => ("colors", match source { .Omarchy => quoted("omarchy"), .Brex => quoted("brex") }),
+        .TabNames(names) => ("tab_names", match names { .Titles => quoted("titles"), .Programs => quoted("programs") }),
+        .Look(density) => ("look", match density { .Compact => quoted("compact"), .Comfortable => quoted("comfortable") }),
+        .HighlightSplit(on) => ("highlight_split", "$on"),
+        .DimSplits(on) => ("dim_splits", "$on"),
+        .SplitHeaders(on) => ("split_headers", "$on"),
+        .ConfirmClose(when) => ("confirm_close", match when {
+            .Never => quoted("never"),
+            .Automatic => quoted("automatic"),
+            .Always => quoted("always"),
+        }),
+        .LastTab(closing) => ("last_tab", match closing {
+            .CloseSession => quoted("close_session"),
+            .KeepSession => quoted("keep_session"),
+        }),
+    }
+}
+
+/// A text size as it is written and shown: a whole one without a decimal point.
+pub fn size_text(size: f32) -> str {
+    if size == std.f32.floor(size) { "${size.to_u64()}" } else { "$size" }
+}
+
+priv fn quoted(text: str) -> str {
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// `text` with the last line that sets the changed key rewritten, keeping its indent and comment,
+/// or else with a line added for it.
+priv fn with_line(text: str, change: Change) -> str {
+    let (key, value) = change.entry()
+    let lines = text.split("\n")
+
+    let found: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if key_of(lines[i]) is .Some(set) && set == key { found = .Some(i) }
+    }
+
+    let at = found ?? {
+        let end = if text.contains("\r\n") { "\r\n" } else { "\n" }
+        let gap = if text.is_empty() || text.ends_with("\n") { "" } else { end }
+        return "$text$gap$key = $value$end"
+    }
+
+    let line = lines[at]
+    let indent = line[0u64..line.len() - line.trim_start().len()]
+    let after = line[line[0u64..comment_start(line)].trim_end().len()..line.len()]
+    lines[at] = "$indent$key = $value$after"
+    std.text.join(lines, "\n")
+}
+
+/// The key a line sets, if it sets one.
+priv fn key_of(line: str) -> Option<str> {
+    let code = line[0u64..comment_start(line)]
+    let equals = code.find("=") ?? return .None
+    .Some(code[0u64..equals].trim().clone())
+}
+
+/// What `text` sets, and what is wrong with each line that can't be taken.
+priv fn parse(text: str) -> (Settings, Vec<str>) {
+    let settings = Settings {}
+    let problems: Vec<str> = []
+    let number = 0u64
+
+    let body = if text.starts_with(BOM) { text[BOM.len()..text.len()].clone() } else { text.clone() }
+    for line in body.lines() {
+        number += 1u64
+        let code = line[0u64..comment_start(line)].trim()
+        if code.is_empty() { continue }
+
+        let equals = code.find("=") ?? {
+            problems.push("line $number: not a `key = value` line")
+            continue
+        }
+        let key = code[0u64..equals].trim()
+        let value = code[equals + 1u64..code.len()].trim()
+        if !set(mut settings, key, value) { problems.push("line $number: bad value for $key") }
+    }
+
+    (settings, problems)
+}
+
+/// Sets what `key` names to `value`, or to its default when the value is bad, and returns false
+/// then. An unknown key sets nothing.
+priv fn set(mut s: Settings, key: str, value: str) -> bool {
+    let usual = Settings {}
+    match key {
+        "font" => take(mut s.font, font(value), usual.font),
+        "font_size" => take(mut s.font_size, font_size(value), usual.font_size),
+        "colors" => take(mut s.colors, either(value, ("omarchy", .Omarchy), ("brex", .Brex)), usual.colors),
+        "tab_names" => take(mut s.tab_names, either(value, ("titles", .Titles), ("programs", .Programs)), usual.tab_names),
+        "look" => take(mut s.look.density, either(value, ("compact", .Compact), ("comfortable", .Comfortable)), usual.look.density),
+        "highlight_split" => take(mut s.look.highlight_split, flag(value), usual.look.highlight_split),
+        "dim_splits" => take(mut s.look.dim_splits, flag(value), usual.look.dim_splits),
+        "split_headers" => take(mut s.look.split_headers, flag(value), usual.look.split_headers),
+        "confirm_close" => take(mut s.confirm_close, confirm_close(value), usual.confirm_close),
+        "last_tab" => take(mut s.last_tab, either(value, ("close_session", .CloseSession), ("keep_session", .KeepSession)), usual.last_tab),
+        _ => true,
+    }
+}
+
+priv fn take<T>(mut setting: T, move chosen: Option<T>, move usual: T) -> bool {
+    match move chosen {
+        .Some(value) => {
+            setting = value
+            true
+        }
+        .None => {
+            setting = usual
+            false
+        }
+    }
+}
+
+/// Where the comment of a line starts, or its length without one. A `#` inside quotes is text.
+priv fn comment_start(line: str) -> u64 {
+    let quote: Option<u8> = .None
+    let i = 0u64
+    while i < line.len() {
+        let byte = line.byte(i)
+        match quote {
+            .Some(open) => {
+                if byte == open { quote = .None }
+                if byte == '\\' && open == '"' { i += 1u64 }
+            }
+            .None => {
+                if byte == '#' { return i }
+                if byte == '"' || byte == '\'' { quote = .Some(byte) }
+            }
+        }
+        i += 1u64
+    }
+    line.len()
+}
+
+/// The text of a quoted value: in double quotes `\` keeps the next character as it is.
+priv fn string(value: str) -> Option<str> {
+    if value.len() < 2u64 { return .None }
+    let quote = value.byte(0u64)
+    if (quote != '"' && quote != '\'') || value.byte(value.len() - 1u64) != quote { return .None }
+
+    let inside = value[1u64..value.len() - 1u64].clone()
+    let text = ""
+    let taken = 0u64
+    let i = 0u64
+    while i < inside.len() {
+        if inside.byte(i) == quote && quote == '\'' { return .None }
+        if quote == '"' {
+            if inside.byte(i) == '"' { return .None }
+            if inside.byte(i) == '\\' {
+                if i + 1u64 == inside.len() { return .None }
+                text = "$text${inside[taken..i]}"
+                taken = i + 1u64
+                i += 1u64
+            }
+        }
+        i += 1u64
+    }
+    .Some("$text${inside[taken..inside.len()]}")
+}
+
+/// The family `value` names, where an empty name is no family: the system's monospace.
+priv fn font(value: str) -> Option<Option<str>> {
+    let name = string(value) ?? return .None
+    if name.is_empty() { return .Some(.None) }
+    .Some(.Some(name))
+}
+
+priv fn font_size(value: str) -> Option<f32> {
+    let size = try {
+        std.num.parse_f64(value)?.to_f32()
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if size >= FONT_MIN && size <= FONT_MAX { .Some(size) } else { .None }
+}
+
+/// The one of two words that `value` quotes.
+priv fn either<T>(value: str, move first: (str, T), move second: (str, T)) -> Option<T> {
+    let word = string(value) ?? return .None
+    if word == first.0 { return .Some(first.1) }
+    if word == second.0 { return .Some(second.1) }
+    .None
+}
+
+priv fn confirm_close(value: str) -> Option<brex.confirm.ConfirmClose> {
+    match string(value) ?? return .None {
+        "never" => .Some(.Never),
+        "automatic" => .Some(.Automatic),
+        "always" => .Some(.Always),
+        _ => .None,
+    }
+}
+
+priv fn flag(value: str) -> Option<bool> {
+    match value {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn parsed(text: str) -> Settings {
+    let (settings, problems) = parse(text)
+    assert problems.is_empty()
+    settings
+}
+
+test "an empty file sets the defaults" {
+    let settings = parsed("")
+    assert settings.font is .None
+    assert settings.font_size == 13.0f32
+    assert settings.colors is .Omarchy
+    assert settings.tab_names is .Titles
+    assert settings.confirm_close is .Never
+    assert settings.last_tab is .CloseSession
+    assert settings.look == brex.look.Look {
+        density: .Compact, highlight_split: true, dim_splits: true, split_headers: true,
+    }
+}
+
+test "each key sets its setting, with comments and blank lines around" {
+    assert parsed("font = \"Fira Code\"").font == .Some("Fira Code")
+    assert parsed("font = 'Fira Code'").font == .Some("Fira Code")
+    assert parsed("font = \"A \\\"#1\\\" \\\\ font\"").font == .Some("A \"#1\" \\ font")
+    assert parsed("font = \"\"").font is .None
+    assert parsed("font_size = 6").font_size == 6.0f32
+    assert parsed("font_size = 72").font_size == 72.0f32
+    assert parsed("font_size = 14.5").font_size == 14.5f32
+    assert parsed("colors = \"brex\"").colors is .Brex
+    assert parsed("tab_names = \"programs\"").tab_names is .Programs
+    assert parsed("confirm_close = \"never\"").confirm_close is .Never
+    assert parsed("confirm_close = \"automatic\"").confirm_close is .Automatic
+    assert parsed("confirm_close = \"always\"").confirm_close is .Always
+    assert parsed("last_tab = \"close_session\"").last_tab is .CloseSession
+    assert parsed("last_tab = \"keep_session\"").last_tab is .KeepSession
+    assert parsed("look = \"comfortable\"").look.density is .Comfortable
+    assert !parsed("highlight_split = false").look.highlight_split
+    assert !parsed("dim_splits = false").look.dim_splits
+    assert !parsed("split_headers = false").look.split_headers
+
+    let text = "# mine\r\n\r\n  font_size=15  # bigger\r\n\tlook = \"compact\" # as before\r\n"
+    assert parsed(text).font_size == 15.0f32
+    assert parsed("colors = \"brex\"\ncolors = \"omarchy\"").colors is .Omarchy
+}
+
+test "an unknown key is left alone" {
+    assert parsed("cursor = \"bar\"\nfont_size = 14").font_size == 14.0f32
+}
+
+test "a bad value counts as its key's default, and its line is named while the others count" {
+    let cases = [
+        ("font", "Fira"),
+        ("font", "\"Fira"),
+        ("font", "\"Fira\" Code"),
+        ("font_size", "5"),
+        ("font_size", "73"),
+        ("font_size", "\"14\""),
+        ("font_size", "nan"),
+        ("colors", "\"gruvbox\""),
+        ("colors", "brex"),
+        ("tab_names", "\"numbers\""),
+        ("look", "\"roomy\""),
+        ("confirm_close", "\"sometimes\""),
+        ("confirm_close", "true"),
+        ("last_tab", "\"keep\""),
+        ("highlight_split", "yes"),
+        ("dim_splits", "0"),
+        ("split_headers", ""),
+    ]
+    for (key, value) in cases {
+        let (settings, problems) = parse("unknown = 1\n$key = $value")
+
+        assert settings == Settings {}
+        assert problems == ["line 2: bad value for $key"]
+    }
+
+    let (settings, problems) = parse("font_size = 20\nfont_size = big\nlook \"comfortable\"\ndim_splits = false")
+    assert settings.font_size == 13.0f32
+    assert !settings.look.dim_splits
+    assert problems == ["line 2: bad value for font_size", "line 3: not a `key = value` line"]
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const FILE: str = "/home/u/.config/brex/settings.toml"
+
+test "the file is under XDG_CONFIG_HOME, or else ~/.config" {
+    assert file(.Some("/config"), .Some("/home/u")) == .Some("/config/brex/settings.toml")
+    assert file(.Some(""), .Some("/home/u")) == .Some(FILE)
+    assert file(.None, .Some("/home/u")) == .Some(FILE)
+    assert file(.None, .None) is .None
+}
+
+test "without the file the settings are the defaults, and it isn't created" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        for path in [Option.Some(FILE), Option<str>.None] {
+            let current = Current.load(path)
+            assert !current.look(SECOND)
+            assert current.settings == Settings {}
+        }
+        assert !(std.sys.Fs.exists(FILE) ?? true)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+/// Writes the file as many editors do: a new one beside it, renamed over it.
+priv fn editor_saves(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(FILE) ?? ".")?
+    std.sys.write_text("$FILE~", text)?
+    std.sys.Fs.rename("$FILE~", FILE)?
+}
+
+test "a change to the file is taken at the next look, at most once a second" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        editor_saves("font_size = 14")?
+        let current = Current.load(.Some(FILE))
+        assert current.settings.font_size == 14.0f32
+        assert !current.look(0u64)
+
+        editor_saves("font_size = 15")?
+        assert !current.look(SECOND / 2u64)
+        assert current.settings.font_size == 14.0f32
+        assert current.look(SECOND)
+        assert current.settings.font_size == 15.0f32
+
+        editor_saves("# the same\nfont_size = 15")?
+        assert !current.look(SECOND * 2u64)
+
+        std.sys.Fs.remove(FILE)?
+        assert current.look(SECOND * 3u64)
+        assert current.settings == Settings {}
+
+        editor_saves("dim_splits = false")?
+        assert current.look(SECOND * 4u64)
+        assert !current.settings.look.dim_splits
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "each bad line is said once, while it stays" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        editor_saves("font_size = big")?
+        let current = Current.load(.Some(FILE))
+        assert !current.look(SECOND)
+
+        editor_saves("font_size = big\nlook = 1")?
+        assert !current.look(SECOND * 2u64)
+
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: $FILE: line 1: bad value for font_size\nbrex: $FILE: line 2: bad value for look\n"
+    }
+}
+
+test "a file that can't be read sets the defaults, and says so once" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all(std.path.parent(FILE) ?? ".")?
+        std.sys.Fs.write(FILE, [255u8, 254u8])?
+        let current = Current.load(.Some(FILE))
+        assert !current.look(SECOND)
+
+        assert current.settings == Settings {}
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: $FILE: can't read it\n"
+    }
+}
+
+priv fn saved(change: Change) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    save(FILE, change)?
+    std.sys.Fs.read_text(FILE)?
+}
+
+test "saving a key replaces its line and keeps comments, order, unknown keys and bad lines" {
+    provide { std.sys.MemFs } {
+        editor_saves("# mine\r\nfont_size = 13\r\ncursor = 'bar'\r\n  font_size=14  # bigger\r\nlook = roomy\r\nnonsense\r\n")?
+
+        assert saved(.FontSize(16.0))? == "# mine\r\nfont_size = 13\r\ncursor = 'bar'\r\n  font_size = 16  # bigger\r\nlook = roomy\r\nnonsense\r\n"
+        assert saved(.Look(.Comfortable))?.contains("\r\nlook = \"comfortable\"\r\nnonsense\r\n")
+        assert std.sys.Fs.list(std.path.parent(FILE) ?? ".")?.len() == 1u64
+    }
+}
+
+test "saving a key the file lacks adds it at the end" {
+    provide { std.sys.MemFs } {
+        editor_saves("dim_splits = false # no")?
+
+        assert saved(.SplitHeaders(false))? == "dim_splits = false # no\nsplit_headers = false\n"
+    }
+}
+
+test "saving creates the directory and the file" {
+    provide { std.sys.MemFs } {
+        assert saved(.Colors(.Brex))? == "colors = \"brex\"\n"
+    }
+}
+
+test "each setting is saved so that it reads back" {
+    provide { std.sys.MemFs } {
+        let changes: Vec<Change> = [
+            .Font(.Some("A \"#1\" \\ font")), .FontSize(14.5), .Colors(.Brex), .TabNames(.Programs),
+            .Look(.Comfortable), .HighlightSplit(false), .DimSplits(false), .SplitHeaders(false),
+            .ConfirmClose(.Automatic), .LastTab(.KeepSession),
+        ]
+        for change in changes { save(FILE, change)? }
+
+        assert parsed(std.sys.Fs.read_text(FILE)?) == Settings {
+            font: .Some("A \"#1\" \\ font"), font_size: 14.5, colors: .Brex, tab_names: .Programs,
+            look: brex.look.Look { density: .Comfortable, highlight_split: false, dim_splits: false, split_headers: false },
+            confirm_close: .Automatic,
+            last_tab: .KeepSession,
+        }
+
+        save(FILE, .Font(.None))?
+        save(FILE, .Colors(.Omarchy))?
+        save(FILE, .TabNames(.Titles))?
+        save(FILE, .Look(.Compact))?
+        save(FILE, .ConfirmClose(.Always))?
+        save(FILE, .LastTab(.CloseSession))?
+        let back = parsed(std.sys.Fs.read_text(FILE)?)
+        assert back.font is .None
+        assert back.colors is .Omarchy
+        assert back.tab_names is .Titles
+        assert back.look.density is .Compact
+        assert back.confirm_close is .Always
+        assert back.last_tab is .CloseSession
+    }
+}
+
+test "saving through a symlink keeps the link and changes its target" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("brex-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let target = std.r#test.TempDir.join(dir, "dotfiles.toml")?
+        let link = std.r#test.TempDir.join(dir, "settings.toml")?
+        std.sys.write_text(target, "# dotfiles\n")?
+        std.sys.Fs.symlink(target, link)?
+
+        save(link, .FontSize(15.0))?
+
+        assert std.sys.Fs.read_link(link)? == target
+        assert std.sys.Fs.read_text(target)? == "# dotfiles\nfont_size = 15\n"
+    }
+}
+
+test "a byte order mark at the start of the file is skipped, and kept when saving" {
+    provide { std.sys.MemFs } {
+        assert parsed("\u{FEFF}font_size = 14").font_size == 14.0f32
+
+        editor_saves("\u{FEFF}font_size = 14\n")?
+
+        assert saved(.FontSize(15.0))? == "\u{FEFF}font_size = 15\n"
+        assert saved(.DimSplits(false))? == "\u{FEFF}font_size = 15\ndim_splits = false\n"
+    }
+}
+
+test "saving through a symlink whose target is missing creates the target and its directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("brex-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let link = std.r#test.TempDir.join(dir, "settings.toml")?
+        std.sys.Fs.symlink("dotfiles/brex/settings.toml", link)?
+
+        save(link, .FontSize(15.0))?
+
+        assert std.sys.Fs.read_link(link)? == "dotfiles/brex/settings.toml"
+        assert std.sys.Fs.read_text(std.r#test.TempDir.join(dir, "dotfiles/brex/settings.toml")?)? == "font_size = 15\n"
+    }
+}
+
+test "a saved change is used at once, without waiting for the next look" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let current = Current.load(.Some(FILE))
+
+        assert current.save(.FontSize(15.0)) is .None
+
+        assert current.settings.font_size == 15.0f32
+        assert std.sys.Fs.read_text(FILE)? == "font_size = 15\n"
+        assert !current.look(SECOND)
+    }
+}
+
+test "a change that can't be written says why and leaves the settings as they were" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all(std.path.parent(FILE) ?? ".")?
+        std.sys.Fs.write(FILE, [255u8, 254u8])?
+        let current = Current.load(.Some(FILE))
+
+        assert current.save(.FontSize(15.0)) is .Some(_)
+        assert current.settings == Settings {}
+
+        let nowhere = Current.load(.None)
+        assert nowhere.save(.FontSize(15.0)) == .Some("there is no home folder")
+        assert nowhere.settings == Settings {}
+    }
+}
+
+test "the file is shown with ~ for the home" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let current = Current.load(.Some(FILE))
+        assert current.shown_file() == .Some(FILE)
+
+        current.home = .Some("/home/u")
+        assert current.shown_file() == .Some("~/.config/brex/settings.toml")
+
+        current.home = .Some("/home")
+        assert current.shown_file() == .Some("~/u/.config/brex/settings.toml")
+        current.home = .Some("/home/us")
+        assert current.shown_file() == .Some(FILE)
+    }
+}

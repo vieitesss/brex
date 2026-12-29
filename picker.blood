@@ -2,19 +2,27 @@
 /// The window runs the loop and opens sessions; this module only holds state and drawing.
 namespace brex.picker
 
+/// Around the screen that reports that Rex can't be reached.
 pub const PAD: f32 = 12.0
-pub const ROW_HEIGHT: f32 = 28.0
-pub const INPUT_HEIGHT: f32 = 34.0
-pub const MESSAGE_HEIGHT: f32 = 24.0
-pub const EMPTY_HINT: str = "Type a name to create a session."
+priv const MESSAGE_HEIGHT: f32 = 24.0
+priv const EMPTY_HINT: str = "Type a name to create a session."
+priv const NEW_SESSION: str = "New session"
 
-priv const ROW_PAD_X: f32 = 8.0
-priv const BAR_TINT: f32 = 0.06
-priv const INPUT_TINT: f32 = 0.08
-priv const ACTIVE_TINT: f32 = 0.16
+/// The key that creates the session while its row is the chosen one.
+priv const CREATE_KEY: str = "Enter"
+/// Between the panel and the window's sides, at least.
+pub const SIDE_GAP: f32 = 16.0
+/// The square each of the picker's own icons is drawn in.
+pub const ICON_SIDE: f32 = 11.0
+priv const FIELD_ICON_GAP: f32 = 8.0
+priv const PANEL_TINT: f32 = 0.06
+priv const FIELD_TINT: f32 = 0.05
+priv const LINE_TINT: f32 = 0.22
 priv const QUIET_MIX: f32 = 0.55
-priv const CREATE_PREFIX: str = "Create “"
-priv const CREATE_SUFFIX: str = "”"
+/// How much of the background covers the session behind the panel. The renderer blends in linear
+/// light, where these two look alike: as 0.52 would when blending sRGB values.
+priv const SCRIM_ALPHA_DARK: f32 = 0.74
+priv const SCRIM_ALPHA_LIGHT: f32 = 0.36
 priv const ASCII_UPPER_A: u8 = 65u8
 priv const ASCII_UPPER_Z: u8 = 90u8
 priv const ASCII_UPPER_TO_LOWER: u8 = 32u8
@@ -42,6 +50,7 @@ pub struct State {
     pub first: u64,
     pub carry: f32 = 0.0,
     pub message: str = "",
+    pub density: brex.look.Density = brex.look.DEFAULT,
 }
 
 pub fn State.new() -> State {
@@ -155,26 +164,93 @@ pub fn State.selected(s: State) -> Option<Row> {
     }
 }
 
-/// How many rows fit in the list area of a window `window_h` points tall.
-pub fn capacity(window_h: f32) -> u64 {
-    let list_h = window_h - PAD * 2.0 - INPUT_HEIGHT - MESSAGE_HEIGHT
-    if list_h < ROW_HEIGHT { return 0u64 }
-    (list_h / ROW_HEIGHT).to_u64()
+/// Where the panel's parts are in a window, for drawing them and for clicks on them.
+@derive(Copy)
+priv struct Place {
+    panel: ui.Rect,
+    /// The top of the first row shown.
+    list_top: f32,
+    /// How many sessions fit, how many rows show, and how much room those take.
+    capacity: u64,
+    shown: u64,
+    list_h: f32,
+    /// The top of the row that creates a session, if it is offered.
+    create_top: Option<f32>,
+}
+
+/// The height of the line over the create row, that row, and the room around it.
+priv fn foot_height(sizes: brex.look.Picker) -> f32 {
+    brex.look.BORDER + sizes.foot_pad * 2.0 + sizes.row_h
+}
+
+/// Places the panel under where the tab bar goes, moving it up in a window too low to leave a
+/// row under the field.
+priv fn place(s: State, window_w: f32, window_h: f32) -> Place {
+    let bar = brex.look.sizes(s.density)
+    let sizes = brex.look.picker(s.density)
+    let sessions = session_count(s)
+    let listed = if State.needs_hint(s) { 1u64 } else { sessions }
+    let foot_h = if offers_create(s) { foot_height(sizes) } else { 0.0 }
+    let message_h = if s.message.is_empty() { 0.0 } else { MESSAGE_HEIGHT }
+    let field_end = brex.look.BORDER + sizes.field_margin + sizes.field_h + sizes.field_gap
+    let chrome = field_end + foot_h + message_h + brex.look.BORDER
+    let one_row = if listed == 0u64 { 0.0 } else { sizes.row_h + sizes.list_pad }
+
+    let below_bar = bar.bar_h + sizes.drop
+    let y = std.num.max(0.0, std.num.min(below_bar, window_h - chrome - one_row))
+    let tallest = std.num.min(window_h - y, std.num.max(window_h - y - sizes.drop, chrome + one_row))
+
+    let stride = sizes.row_h + sizes.row_gap
+    let room = tallest - chrome - sizes.list_pad + sizes.row_gap
+    let capacity = if room < stride { 0u64 } else { (room / stride).to_u64() }
+    let shown = std.num.min(listed, capacity)
+    let list_h = if shown == 0u64 { 0.0 } else { shown.to_f32() * stride - sizes.row_gap + sizes.list_pad }
+
+    let width = std.num.max(0.0, std.num.min(sizes.width, window_w - SIDE_GAP * 2.0))
+    let x = std.num.max(0.0, std.f32.trunc((window_w - width) / 2.0))
+    let list_top = y + field_end
+    let create_top = if offers_create(s) {
+        Option<f32>.Some(list_top + list_h + brex.look.BORDER + sizes.foot_pad)
+    } else {
+        Option<f32>.None
+    }
+
+    let panel = ui.Rect.new(x, y, width, chrome + list_h)
+    Place { panel, list_top, capacity, shown, list_h, create_top }
+}
+
+/// How many sessions fit in the list of a window `window_h` points tall.
+priv fn capacity(s: State, window_h: f32) -> u64 { place(s, 0.0, window_h).capacity }
+
+priv fn offers_create(s: State) -> bool {
+    !s.text.is_empty() && !has_exact(s.sessions, s.text)
+}
+
+/// How many of the rows are sessions; the create row, if any, comes after them.
+priv fn session_count(s: State) -> u64 {
+    let count = rows(s).len()
+    if offers_create(s) { count - 1u64 } else { count }
+}
+
+/// How far down the list can scroll.
+priv fn last_first(s: State, capacity: u64) -> u64 {
+    let count = session_count(s)
+    if count > capacity { count - capacity } else { 0u64 }
 }
 
 /// Keeps the highlighted row in view and clamps the scroll position.
 pub fn State.reveal(mut s: State, window_h: f32) -> bool {
     let before = s.first
-    let visible = rows(s)
-    let cap = capacity(window_h)
+    let cap = capacity(s, window_h)
     if cap == 0u64 {
         s.first = 0u64
         return s.first != before
     }
 
-    let max_first = if visible.len() > cap { visible.len() - cap } else { 0u64 }
+    let max_first = last_first(s, cap)
     let first = std.num.min(s.first, max_first)
-    if chosen_index(visible, s.chosen) is .Some(ix) {
+    // The create row is always in view under the list, so it asks for no scrolling.
+    if chosen_index(rows(s), s.chosen) is .Some(ix) && ix < session_count(s) {
         if ix < first { first = ix }
         if ix >= first + cap { first = ix - cap + 1u64 }
     }
@@ -188,9 +264,7 @@ pub fn State.scroll(mut s: State, window_h: f32, delta: i64) -> bool {
     if delta == 0i64 { return false }
 
     let before = s.first
-    let visible = rows(s)
-    let cap = capacity(window_h)
-    let max_first = if visible.len() > cap { visible.len() - cap } else { 0u64 }
+    let max_first = last_first(s, capacity(s, window_h))
     let at = std.num.min(s.first, max_first)
 
     if delta > 0i64 {
@@ -209,36 +283,39 @@ pub fn State.track(mut s: State, window_h: f32, delta_pt: f32) -> bool {
     if s.carry != 0.0 && (s.carry > 0.0) != (delta_pt > 0.0) { s.carry = 0.0 }
     s.carry += delta_pt
 
-    let steps = if s.carry >= ROW_HEIGHT {
-        (s.carry / ROW_HEIGHT).to_i64()
-    } else if s.carry <= 0.0 - ROW_HEIGHT {
-        0i64 - ((0.0 - s.carry) / ROW_HEIGHT).to_i64()
+    let sizes = brex.look.picker(s.density)
+    let stride = sizes.row_h + sizes.row_gap
+    let steps = if s.carry >= stride {
+        (s.carry / stride).to_i64()
+    } else if s.carry <= 0.0 - stride {
+        0i64 - ((0.0 - s.carry) / stride).to_i64()
     } else {
         0i64
     }
     if steps == 0i64 { return false }
 
-    s.carry -= steps.to_f32() * ROW_HEIGHT
+    s.carry -= steps.to_f32() * stride
     State.scroll(mut s, window_h, steps)
 }
 
 /// The row under a window-local point, using the same geometry as drawing.
 pub fn State.hit(s: State, x: f32, y: f32, window_w: f32, window_h: f32) -> Option<Row> {
+    let at = place(s, window_w, window_h)
+    let sizes = brex.look.picker(s.density)
+    let inset = brex.look.BORDER + sizes.row_margin
+    if x < at.panel.x + inset || x >= at.panel.x + at.panel.w - inset { return .None }
+
     let visible = rows(s)
-    let cap = capacity(window_h)
-    if cap == 0u64 || visible.is_empty() { return .None }
+    if at.create_top is .Some(top) && y >= top && y < top + sizes.row_h {
+        return .Some(clone_row(visible[visible.len() - 1u64]))
+    }
 
-    if x < PAD || x >= window_w - PAD { return .None }
+    let stride = sizes.row_h + sizes.row_gap
+    let offset = y - at.list_top
+    if offset < 0.0 || offset >= at.shown.to_f32() * stride - sizes.row_gap { return .None }
 
-    let top = PAD + INPUT_HEIGHT
-    if y < top { return .None }
-    let offset = y - top
-    if offset < 0.0 { return .None }
-    let row_at = (offset / ROW_HEIGHT).to_u64()
-    if row_at >= cap { return .None }
-
-    let index = s.first + row_at
-    if index >= visible.len() { return .None }
+    let index = s.first + (offset / stride).to_u64()
+    if index >= session_count(s) { return .None }
     .Some(clone_row(visible[index]))
 }
 
@@ -366,114 +443,352 @@ priv fn PickScreen.feed_key(mut p: PickScreen, event: ui.engine.HostEvent, heigh
     if changed { .Redraw } else { .None }
 }
 
-/// The text of the create row for `name`.
-pub fn create_label(name: str) -> str { "${CREATE_PREFIX}${name}${CREATE_SUFFIX}" }
+/// What one draw of the picker uses: its colors and its fonts.
+pub struct Palette {
+    pub fg: ui.Color,
+    pub bg: ui.Color,
+    pub panel: ui.Color,
+    pub field: ui.Color,
+    pub line: ui.Color,
+    pub quiet: ui.Color,
+    pub chosen: ui.Color,
+    pub mark: ui.Color,
+}
 
-/// Draws the text line, the visible rows or hint, and the refusal message.
-pub fn draw<Msg>(state: State, window_w: f32, window_h: f32, font_size: f32,
-    fg: ui.Color, bg: ui.Color, mut v: ui.View<Msg>) {
-    let font = ui.Font.sized(font_size, ui.FACE_MONO)
-    let bar_bg = ui.Color.over_srgb(bg, fg, BAR_TINT)
-    let input_bg = ui.Color.over_srgb(bg, fg, INPUT_TINT)
-    let active_bg = ui.Color.over_srgb(bar_bg, fg, ACTIVE_TINT)
-    let quiet_fg = ui.Color.over_srgb(bg, fg, QUIET_MIX)
+pub fn palette(colors: brex.theme.Colors) -> Palette {
+    let (fg, bg) = brex.theme.fg_bg(colors.terminal)
+    let panel = ui.Color.over_srgb(bg, fg, PANEL_TINT)
+    Palette {
+        fg,
+        bg,
+        panel,
+        field: ui.Color.over_srgb(panel, fg, FIELD_TINT),
+        line: ui.Color.over_srgb(panel, fg, LINE_TINT),
+        quiet: ui.Color.over_srgb(panel, fg, QUIET_MIX),
+        chosen: colors.active_fill(fg, bg),
+        mark: colors.focus_mark(fg, bg),
+    }
+}
 
-    let root_style = v.style(ui.Style.plain().with_bg(bg))
-    let input_style = v.style(ui.Style.plain().with_bg(input_bg))
-    let list_style = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
-    let row_base = ui.Style.plain().with_pad_xy(ROW_PAD_X, 0.0)
-    let row_style = v.style(ui.Style { clip_children: true, ..row_base })
-    let chosen_style = v.style(ui.Style { clip_children: true, ..row_base.with_bg(active_bg) })
-    let line_style = v.style(ui.Style {
-        clip_children: true,
-        ..ui.Style.plain().with_pad_xy(ROW_PAD_X, 0.0)
+pub struct Styles {
+    pub font: ui.Font,
+    pub name_font: ui.Font,
+    pub text: ui.StyleId,
+    pub name: ui.StyleId,
+    pub quiet: ui.StyleId,
+    pub plain: ui.StyleId,
+    pub chosen: ui.StyleId,
+}
+
+pub fn styles<Msg>(p: Palette, font_size: f32, mut v: ui.View<Msg>) -> Styles {
+    let font = ui.Font.sized(font_size, ui.FACE_REGULAR)
+    let name_font = ui.Font.sized(font_size, brex.tabbar.NAME_FACE)
+    let chosen = ui.Style {
+        bg: .Some(p.chosen),
+        border: .Some(p.mark),
+        border_w: brex.look.BORDER,
+        ..ui.Style.plain()
+    }
+    Styles {
+        font,
+        name_font,
+        text: v.style(ui.Style.plain().with_color(p.fg).with_font(font)),
+        name: v.style(ui.Style.plain().with_color(p.fg).with_font(name_font)),
+        quiet: v.style(ui.Style.plain().with_color(p.quiet).with_font(font)),
+        plain: v.style(ui.Style.plain()),
+        chosen: v.style(chosen),
+    }
+}
+
+/// Draws the panel with the typed text, the sessions and the create row, or the hint, and the
+/// refusal message. `shown` is the session the app window shows behind the panel, dimmed under
+/// its tab bar; without one the panel is all there is.
+pub fn draw<Msg>(state: State, shown: Option<str>, window_w: f32, window_h: f32, font_size: f32,
+    colors: brex.theme.Colors, mut v: ui.View<Msg>) {
+    let p = palette(colors.clone())
+    let st = styles(p, font_size, mut v)
+    let at = place(state, window_w, window_h)
+
+    let dims = shown is .Some(_)
+    let (backdrop_style, panel_style) = frame_styles(dims, p, mut v)
+
+    v.col("brex_picker", ui.Box { style: backdrop_style, ..ui.Box.fill() }, { mut v =>
+        if dims { draw_scrim(state.density, (window_w, window_h), colors.clone(), mut v) }
+        v.spacer("brex_picker_above", ui.Sizing.Fill, ui.Sizing.Fixed { pt: at.panel.y })
+        v.row("brex_picker_line", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: at.panel.h } }, { mut v =>
+            v.spacer("brex_picker_left", ui.Sizing.Fixed { pt: at.panel.x }, ui.Sizing.Fixed { pt: at.panel.h })
+            v.col("brex_picker_panel", ui.Box {
+                style: panel_style,
+                w: ui.Sizing.Fixed { pt: at.panel.w },
+                h: ui.Sizing.Fixed { pt: at.panel.h },
+                pad: ui.Insets.all(brex.look.BORDER),
+            }, { mut v =>
+                let inner_w = at.panel.w - brex.look.BORDER * 2.0
+                draw_field(state.text, state.density, inner_w, p, st, mut v)
+                if at.shown > 0u64 { draw_list(state, shown, at, inner_w, p, st, mut v) }
+                if at.create_top is .Some(_) { draw_foot(state, inner_w, p, st, mut v) }
+                draw_message(state, inner_w, st, mut v)
+            })
+        })
     })
-    let input_text = v.style(ui.Style.plain().with_color(fg).with_font(font))
-    let quiet_text = v.style(ui.Style.plain().with_color(quiet_fg).with_font(font))
-    let chosen_text = v.style(ui.Style.plain().with_color(fg).with_font(font))
+}
 
-    let visible = rows(state)
-    let cap = capacity(window_h)
-    let inner = std.num.max(0.0, window_w - (PAD + ROW_PAD_X) * 2.0)
+/// The styles of what is behind a panel and of the panel. Over a session, which `dims` says, what
+/// is behind shows it through, above everything it draws.
+pub fn frame_styles<Msg>(dims: bool, p: Palette, mut v: ui.View<Msg>) -> (ui.StyleId, ui.StyleId) {
+    let backdrop = if dims {
+        ui.Style { overlay: true, ..ui.Style.plain() }
+    } else {
+        ui.Style.plain().with_bg(p.bg)
+    }
+    let panel = ui.Style {
+        bg: .Some(p.panel),
+        border: .Some(p.line),
+        border_w: brex.look.BORDER,
+        clip_children: true,
+        ..ui.Style.plain()
+    }
+    (v.style(backdrop), v.style(panel))
+}
 
-    v.col("brex_picker", ui.Box {
-        style: root_style,
+/// Dims the session under the tab bar, or with `under_bar` false the whole window.
+pub fn draw_scrim<Msg>(density: brex.look.Density, window: (f32, f32), colors: brex.theme.Colors,
+    mut v: ui.View<Msg>, under_bar: bool = true) {
+    let cover = match colors.kind {
+        .Dark => SCRIM_ALPHA_DARK,
+        .Light => SCRIM_ALPHA_LIGHT,
+    }
+    let (_, bg) = brex.theme.fg_bg(colors.terminal)
+    let top = if under_bar { brex.look.sizes(density).bar_h } else { 0.0 }
+    let at = ui.Rect.new(0.0, top, window.0, std.num.max(0.0, window.1 - top))
+    let _ = v.paint_rect(ui.PaintRect { at, fill: bg.with_alpha(cover) })
+}
+
+/// The field a panel's list is filtered in, with the typed `text`.
+pub fn draw_field<Msg>(typed: str, density: brex.look.Density, inner_w: f32, p: Palette, st: Styles,
+    mut v: ui.View<Msg>) {
+    let sizes = brex.look.picker(density)
+    let input_style = v.style(ui.Style {
+        bg: .Some(p.field),
+        border: .Some(p.line),
+        border_w: brex.look.BORDER,
+        clip_children: true,
+        ..ui.Style.plain()
+    })
+    let text_w = inner_w - (sizes.field_margin + sizes.field_pad) * 2.0 - ICON_SIDE - FIELD_ICON_GAP
+
+    v.spacer("brex_picker_field_above", ui.Sizing.Fill, ui.Sizing.Fixed { pt: sizes.field_margin })
+    v.row("brex_picker_field_line", ui.Box {
         w: ui.Sizing.Fill,
-        h: ui.Sizing.Fill,
-        pad: ui.Insets.all(PAD),
+        h: ui.Sizing.Fixed { pt: sizes.field_h },
+        pad: ui.Insets.xy(sizes.field_margin, 0.0),
     }, { mut v =>
         v.row("brex_picker_input", ui.Box {
             style: input_style,
             w: ui.Sizing.Fill,
-            h: ui.Sizing.Fixed { pt: INPUT_HEIGHT },
+            h: ui.Sizing.Fixed { pt: sizes.field_h },
             align: ui.Align.Center,
-            pad: ui.Insets.xy(ROW_PAD_X, 0.0),
+            gap: FIELD_ICON_GAP,
+            pad: ui.Insets.xy(sizes.field_pad, 0.0),
         }, { mut v =>
-            let text = fit_label(mut v, state.text, inner, font)
-            v.text("brex_picker_text", text, input_text)
+            draw_magnifier(p.quiet, mut v)
+            let text = fit_label(mut v, typed, text_w, st.font)
+            v.text("brex_picker_text", text, st.text)
         })
+    })
+    v.spacer("brex_picker_field_below", ui.Sizing.Fill, ui.Sizing.Fixed { pt: sizes.field_gap })
+}
 
-        v.col("brex_picker_list", ui.Box {
-            style: list_style,
-            w: ui.Sizing.Fill,
-            h: ui.Sizing.Fill,
-        }, { mut v =>
+/// The box of a row inside the panel: an icon, then its text.
+pub fn row_box(sizes: brex.look.Picker, style: ui.StyleId) -> ui.Box {
+    ui.Box {
+        style,
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Fixed { pt: sizes.row_h },
+        align: ui.Align.Center,
+        gap: sizes.icon_gap,
+        pad: ui.Insets.xy(sizes.row_pad, 0.0),
+    }
+}
+
+/// The box that keeps a row in from the panel's sides.
+pub fn row_line(sizes: brex.look.Picker) -> ui.Box {
+    ui.Box {
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Fixed { pt: sizes.row_h },
+        pad: ui.Insets.xy(sizes.row_margin, 0.0),
+    }
+}
+
+/// The room for text in a row, past its icon and its pads.
+priv fn row_text_width(sizes: brex.look.Picker, inner_w: f32, icon: f32) -> f32 {
+    inner_w - (sizes.row_margin + sizes.row_pad) * 2.0 - icon - sizes.icon_gap
+}
+
+priv fn draw_list<Msg>(state: State, shown: Option<str>, at: Place, inner_w: f32, p: Palette, st: Styles,
+    mut v: ui.View<Msg>) {
+    let sizes = brex.look.picker(state.density)
+    let list_style = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+    let box = ui.Box { style: list_style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: at.list_h } }
+
+    v.stack("brex_picker_list", box, { mut v =>
+        v.col("brex_picker_rows", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: sizes.row_gap }, { mut v =>
             if State.needs_hint(state) {
                 v.row("brex_picker_hint_row", ui.Box {
-                    style: row_style,
                     w: ui.Sizing.Fill,
-                    h: ui.Sizing.Fixed { pt: ROW_HEIGHT },
+                    h: ui.Sizing.Fixed { pt: sizes.row_h },
                     align: ui.Align.Center,
+                    pad: ui.Insets.xy(sizes.row_margin + sizes.row_pad, 0.0),
                 }, { mut v =>
-                    let text = fit_label(mut v, EMPTY_HINT, inner, font)
-                    v.text("brex_picker_hint", text, quiet_text)
+                    let width = inner_w - (sizes.row_margin + sizes.row_pad) * 2.0
+                    let text = fit_label(mut v, EMPTY_HINT, width, st.font)
+                    v.text("brex_picker_hint", text, st.quiet)
                 })
-            } else {
-                let end = std.num.min(visible.len(), state.first + cap)
-                for ix in state.first..end {
-                    let row = visible[ix]
-                    let chosen = row_is_selected(state, row)
-                    let is_create = row_is_create(row)
-                    let bg_style = if chosen { chosen_style } else { row_style }
-                    let text_style = if is_create && !chosen { quiet_text } else { chosen_text }
-                    v.row_ix(ix, ui.Box {
-                        style: bg_style,
-                        w: ui.Sizing.Fill,
-                        h: ui.Sizing.Fixed { pt: ROW_HEIGHT },
-                        align: ui.Align.Center,
-                    }, { mut v =>
-                        let text = fit_label(mut v, row_text_of(row), inner, font)
-                        v.text("brex_picker_row_label", text, text_style)
-                    })
-                }
+                return
+            }
+
+            let visible = rows(state)
+            let end = std.num.min(session_count(state), state.first + at.shown)
+            for ix in state.first..end {
+                draw_session_row(state, ix, visible[ix], shown, inner_w, p, st, mut v)
             }
         })
+        draw_scrollbar(session_count(state), at.capacity, state.first, inner_w, at.list_h, p.fg, mut v)
+    })
+}
 
-        v.row("brex_picker_message", ui.Box {
-            style: line_style,
-            w: ui.Sizing.Fill,
-            h: ui.Sizing.Fixed { pt: MESSAGE_HEIGHT },
-            align: ui.Align.Center,
-        }, { mut v =>
-            if !state.message.is_empty() {
-                let text = fit_label(mut v, state.message, inner, font)
-                v.text("brex_picker_message_text", text, quiet_text)
+priv fn draw_session_row<Msg>(state: State, ix: u64, row: Row, shown: Option<str>, inner_w: f32,
+    p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    let .Session { session_id, label } = row else { return }
+    let sizes = brex.look.picker(state.density)
+    let current = shown is .Some(id) && id == session_id
+    let style = if row_is_selected(state, row) { st.chosen } else { st.plain }
+    let check_w = if current { ICON_SIDE + sizes.icon_gap } else { 0.0 }
+    let name_w = row_text_width(sizes, inner_w, brex.look.sizes(state.density).badge) - check_w
+
+    v.row_ix(ix, row_line(sizes), { mut v =>
+        v.row("brex_picker_row", row_box(sizes, style), { mut v =>
+            brex.icons.draw_session(brex.look.sizes(state.density).badge, p.quiet, p.field, mut v)
+            let text = fit_label(mut v, label, name_w, st.name_font)
+            v.text("brex_picker_row_label", text, st.name)
+            if current {
+                v.spacer("brex_picker_row_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
+                draw_check(p.fg, mut v)
             }
         })
     })
+}
+
+/// The bar the terminals use, when not all `count` rows of a list show.
+pub fn draw_scrollbar<Msg>(count: u64, capacity: u64, first: u64, inner_w: f32, list_h: f32, color: ui.Color,
+    mut v: ui.View<Msg>) {
+    if count <= capacity { return }
+
+    let loaded = count - capacity
+    let metrics = brex.scrollbar.Metrics {
+        window_w: inner_w,
+        window_h: list_h,
+        pad_x: 0.0,
+        pad_y: 0.0,
+        cell_w: 0.0,
+        cols: 0u64,
+        viewport: capacity,
+        loaded,
+        older: 0u64,
+        offset: loaded - std.num.min(first, loaded),
+        alt: false,
+    }
+    brex.scrollbar.draw(brex.scrollbar.Scrollbar.new(), metrics, color, mut v)
+}
+
+/// The line under the sessions and the row that creates one.
+priv fn draw_foot<Msg>(state: State, inner_w: f32, p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    let sizes = brex.look.picker(state.density)
+    let chosen = state.chosen is .Some(.Create)
+    let style = if chosen { st.chosen } else { st.plain }
+    let line_style = v.style(ui.Style.plain().with_bg(p.line))
+
+    v.col("brex_picker_foot", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: foot_height(sizes) } }, { mut v =>
+        v.row("brex_picker_foot_line", ui.Box {
+            style: line_style,
+            w: ui.Sizing.Fill,
+            h: ui.Sizing.Fixed { pt: brex.look.BORDER },
+        }, { mut _v => })
+        v.spacer("brex_picker_foot_above", ui.Sizing.Fill, ui.Sizing.Fixed { pt: sizes.foot_pad })
+        v.row("brex_picker_new_line", row_line(sizes), { mut v =>
+            v.row("brex_picker_new", row_box(sizes, style), { mut v =>
+                draw_new_icon(p.quiet, mut v)
+                let width = row_text_width(sizes, inner_w, ICON_SIDE)
+                let text = fit_label(mut v, NEW_SESSION, width, st.font)
+                v.text("brex_picker_new_label", text, st.text)
+                if chosen {
+                    v.spacer("brex_picker_new_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
+                    v.text("brex_picker_new_key", CREATE_KEY, st.quiet)
+                }
+            })
+        })
+    })
+}
+
+priv fn draw_message<Msg>(state: State, inner_w: f32, st: Styles, mut v: ui.View<Msg>) {
+    if state.message.is_empty() { return }
+    let sizes = brex.look.picker(state.density)
+    let inset = sizes.field_margin + sizes.field_pad
+
+    v.row("brex_picker_message", ui.Box {
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Fixed { pt: MESSAGE_HEIGHT },
+        align: ui.Align.Center,
+        pad: ui.Insets.xy(inset, 0.0),
+    }, { mut v =>
+        let text = fit_label(mut v, state.message, inner_w - inset * 2.0, st.font)
+        v.text("brex_picker_message_text", text, st.quiet)
+    })
+}
+
+priv const ICON_BOX: ui.Box = ui.Box {
+    w: ui.Sizing.Fixed { pt: ICON_SIDE },
+    h: ui.Sizing.Fixed { pt: ICON_SIDE },
+}
+
+priv fn draw_magnifier<Msg>(color: ui.Color, mut v: ui.View<Msg>) {
+    v.row("brex_picker_magnifier", ICON_BOX, { mut v =>
+        let lens = ui.Rect.new(0.0, 0.0, 8.0, 8.0)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: lens, fill: ui.Color.clear(), radius: 4.0, border_w: 1.0, border_color: color,
+        })
+        for step in [7.0f32, 8.0, 9.0] { dot(step, step, color, mut v) }
+    })
+}
+
+priv fn draw_new_icon<Msg>(color: ui.Color, mut v: ui.View<Msg>) {
+    v.row("brex_picker_new_icon", ICON_BOX, { mut v =>
+        let square = ui.Rect.new(0.0, 0.0, ICON_SIDE, ICON_SIDE)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: square, fill: ui.Color.clear(), border_w: 1.0, border_color: color,
+        })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(3.0, 5.0, 5.0, 1.0), fill: color })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(5.0, 3.0, 1.0, 5.0), fill: color })
+    })
+}
+
+pub fn draw_check<Msg>(color: ui.Color, mut v: ui.View<Msg>) {
+    v.row("brex_picker_check", ICON_BOX, { mut v =>
+        // Down to the right, then up to the right.
+        for x in [1.0f32, 2.0, 3.0] { dot(x, x + 4.0, color, mut v) }
+        for x in [4.0f32, 5.0, 6.0, 7.0, 8.0, 9.0] { dot(x, 10.0 - x, color, mut v) }
+    })
+}
+
+/// One square of a slanted stroke.
+priv fn dot<Msg>(x: f32, y: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, 1.5, 1.5), fill: color })
 }
 
 priv fn clone_row(row: Row) -> Row {
     match row {
         .Session { session_id, label } => Row.Session { session_id: session_id.clone(), label: label.clone() },
         .Create { name } => Row.Create { name: name.clone() },
-    }
-}
-
-priv fn row_text_of(row: Row) -> str {
-    match row {
-        .Session { label, .. } => label.clone(),
-        .Create { name } => create_label(name),
     }
 }
 
@@ -568,7 +883,7 @@ priv fn has_exact(sessions: [brex.rex.Session], name: str) -> bool {
     false
 }
 
-priv fn contains_ignore_case(haystack: str, needle: str) -> bool {
+pub fn contains_ignore_case(haystack: str, needle: str) -> bool {
     if needle.is_empty() { return true }
     if needle.len() > haystack.len() { return false }
     let last = haystack.len() - needle.len()
@@ -635,8 +950,6 @@ priv fn row_ids(rows: [Row]) -> Vec<str> {
     for row in rows { out.push(row_id(row)) }
     out
 }
-
-priv fn row_label(row: Row) -> str { row_text_of(row) }
 
 priv fn sessions_of(pairs: [[str; 2]]) -> Vec<brex.rex.Session> {
     let out: Vec<brex.rex.Session> = []
@@ -711,8 +1024,6 @@ test "the create row is last and appears only without an exact name" {
     let found = rows(state)
     assert found.len() == 3u64
     assert found[2u64] is .Create { name: "Foo" }
-    assert row_label(found[2u64]) == create_label("Foo")
-    assert row_label(found[2u64]) == "Create “Foo”"
     assert State.selected(state) is .Some(.Session { session_id: "s1", .. })
 
     assert State.set_text(mut state, "bar")
@@ -805,54 +1116,104 @@ test "list refresh keeps the text and the highlight while its session exists" {
     assert rows(state).len() == 1u64
 }
 
-test "scrolling keeps the highlighted row in view and the wheel scrolls rows" {
+// A compact panel in an 800 point wide window starts 150 in and 44 down. Its rows are 26 high,
+// one every 27, from 85 down; 188 points of window leave room for three of them.
+priv const THREE_ROWS_H: f32 = 188.0
+priv const FIRST_ROW_Y: f32 = 85.0
+
+priv fn state_of(pairs: [[str; 2]]) -> State {
     let state = State.new()
-    let many = sessions_of([
+    let _ = State.set_sessions(mut state, sessions_of(pairs))
+    state
+}
+
+priv fn eight_sessions() -> State {
+    state_of([
         ["s0", "one"], ["s1", "two"], ["s2", "three"], ["s3", "four"],
         ["s4", "five"], ["s5", "six"], ["s6", "seven"], ["s7", "eight"],
     ])
-    assert State.set_sessions(mut state, move many)
-    let window_h = PAD * 2.0 + INPUT_HEIGHT + MESSAGE_HEIGHT + ROW_HEIGHT * 3.0
-    assert capacity(window_h) == 3u64
+}
 
-    assert !State.reveal(mut state, window_h)
+test "scrolling keeps the highlighted row in view and the wheel scrolls rows" {
+    let state = eight_sessions()
+    assert capacity(state, THREE_ROWS_H) == 3u64
+    assert capacity(state, THREE_ROWS_H - 1.0) == 2u64
+
+    assert !State.reveal(mut state, THREE_ROWS_H)
     assert state.first == 0u64
     assert State.move_by(mut state, 5i64)
     assert state.first == 0u64
-    assert State.reveal(mut state, window_h)
+    assert State.reveal(mut state, THREE_ROWS_H)
     assert state.first == 3u64
     assert State.move_by(mut state, -5i64)
-    assert State.reveal(mut state, window_h)
+    assert State.reveal(mut state, THREE_ROWS_H)
     assert state.first == 0u64
 
-    assert State.scroll(mut state, window_h, 2i64)
+    assert State.scroll(mut state, THREE_ROWS_H, 2i64)
     assert state.first == 2u64
-    assert State.scroll(mut state, window_h, 100i64)
+    assert State.scroll(mut state, THREE_ROWS_H, 100i64)
     assert state.first == 5u64
-    assert !State.scroll(mut state, window_h, 1i64)
-    assert State.scroll(mut state, window_h, -100i64)
+    assert !State.scroll(mut state, THREE_ROWS_H, 1i64)
+    assert State.scroll(mut state, THREE_ROWS_H, -100i64)
     assert state.first == 0u64
 
-    assert !State.track(mut state, window_h, ROW_HEIGHT / 2.0)
-    assert State.track(mut state, window_h, ROW_HEIGHT)
+    assert !State.track(mut state, THREE_ROWS_H, 13.5)
+    assert State.track(mut state, THREE_ROWS_H, 27.0)
     assert state.first == 1u64
-    assert state.carry == ROW_HEIGHT / 2.0
+    assert state.carry == 13.5
+}
+
+test "the create row stays below the scrolled sessions and takes their room" {
+    let state = eight_sessions()
+    assert State.set_text(mut state, "e")
+    // "one", "three", "five", "seven", "eight" and the offer to create "e".
+    assert rows(state).len() == 6u64
+
+    // The line, the row and its margins are 33 points more.
+    assert capacity(state, THREE_ROWS_H + 33.0) == 3u64
+    assert State.move_by(mut state, 5i64)
+    assert !State.reveal(mut state, THREE_ROWS_H + 33.0)
+    assert state.first == 0u64
+    assert State.scroll(mut state, THREE_ROWS_H + 33.0, 100i64)
+    assert state.first == 2u64
+
+    // Its row is under the three shown: 80 of rows, 4 below them, the line and 3 more.
+    let y = FIRST_ROW_Y + 84.0 + 4.0 + 13.0
+    assert State.hit(state, 400.0, y, 800.0, THREE_ROWS_H + 33.0) is .Some(.Create { name: "e" })
 }
 
 test "a click picks the row under the same geometry as drawing" {
-    let state = State.new()
-    let sessions = sessions_of([["s1", "one"], ["s2", "two"], ["s3", "three"]])
-    assert State.set_sessions(mut state, move sessions)
-    let window_w = 320.0
-    let window_h = PAD * 2.0 + INPUT_HEIGHT + MESSAGE_HEIGHT + ROW_HEIGHT * 3.0
-    let x = PAD + 4.0
-    let y = PAD + INPUT_HEIGHT + ROW_HEIGHT * 1.5
+    let state = state_of([["s1", "one"], ["s2", "two"], ["s3", "three"]])
+    let y = FIRST_ROW_Y + 27.0 + 13.0
 
-    assert State.hit(state, x, y, window_w, window_h) is .Some(.Session { session_id: "s2", .. })
-    assert State.hit(state, x, PAD + ROW_HEIGHT * 0.5, window_w, window_h) == .None
-    assert State.hit(state, window_w - 1.0, y, window_w, window_h) == .None
-    assert State.click(mut state, x, y, window_w, window_h) is .Some(.Session { session_id: "s2", .. })
+    assert State.hit(state, 400.0, y, 800.0, 600.0) is .Some(.Session { session_id: "s2", .. })
+    assert State.hit(state, 157.0, y, 800.0, 600.0) is .Some(.Session { session_id: "s2", .. })
+    assert State.hit(state, 156.0, y, 800.0, 600.0) == .None
+    assert State.hit(state, 643.0, y, 800.0, 600.0) == .None
+    assert State.hit(state, 400.0, FIRST_ROW_Y - 1.0, 800.0, 600.0) == .None
+    assert State.hit(state, 400.0, FIRST_ROW_Y + 80.0, 800.0, 600.0) == .None
+    assert State.click(mut state, 400.0, y, 800.0, 600.0) is .Some(.Session { session_id: "s2", .. })
     assert State.selected(state) is .Some(.Session { session_id: "s2", .. })
+}
+
+test "a comfortable panel has its own width and rows" {
+    let state = state_of([["s1", "one"], ["s2", "two"]])
+    state.density = .Comfortable
+    // 520 wide from 140, 50 down, rows 32 high, one every 34, from 99 down.
+    assert State.hit(state, 149.0, 99.0, 800.0, 600.0) is .Some(.Session { session_id: "s1", .. })
+    assert State.hit(state, 149.0, 133.0, 800.0, 600.0) is .Some(.Session { session_id: "s2", .. })
+    assert State.hit(state, 148.0, 99.0, 800.0, 600.0) == .None
+    assert State.hit(state, 149.0, 98.0, 800.0, 600.0) == .None
+}
+
+test "the smallest windows keep room for a row, the message and the create row" {
+    for density in [brex.look.Density.Compact, brex.look.Density.Comfortable] {
+        let state = eight_sessions()
+        state.density = density
+        assert State.set_text(mut state, "e")
+        let _ = State.set_message(mut state, "refused")
+        assert capacity(state, 160.0) >= 1u64
+    }
 }
 
 test "a refusal message is flattened to one line and can be cleared" {
@@ -943,8 +1304,9 @@ test "picker feed resizes, scrolls, and clicks rows" {
     assert p.feed(brex.input.decode(scroll), size) is .Redraw
     assert p.state.first == 1u64
 
-    let x = PAD + 4.0
-    let y = PAD + INPUT_HEIGHT + ROW_HEIGHT / 2.0
+    // 208 wide from 56 in a 320 point window; the first row shown is the second session.
+    let x = 100.0
+    let y = FIRST_ROW_Y + 13.0
     let click = ui.engine.HostEvent {
         kind: ui.engine.EV_DOWN,
         mods: 0u32,
@@ -965,57 +1327,250 @@ test "picker feed resizes, scrolls, and clicks rows" {
 
 priv const DRAW_SIZE: f32 = 13.0
 
-priv const DRAW_FG: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-priv const DRAW_BG: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
-
 @derive(Copy) priv struct DrawApp {}
 
-test "picker draws the typed text, rows, create row, and hint" {
-    provide { ui.WindowHost } {
-        assert !ui.host_capabilities().is_empty()
-        let state = State.new()
-        assert State.set_sessions(mut state, sessions_of([["s1", "alpha"]]))
-        assert State.set_text(mut state, "alph")
-        let window_w = 320.0
-        let window_h = 240.0
-        let win = ui.Window.open(window_w, window_h, "picker-draw", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
-        assert win.is_open()
-        defer win.close()
-        let scene = ui.Scene.open<DrawMsg>(64u64, window_w, window_h)
-        defer scene.close()
-        let _ = scene.step_host_text_with(DrawApp {}, mut win, win.host_text(), {
-            |_app: DrawApp, mut v: ui.View<DrawMsg>| {
-                brex.picker.draw(state, window_w, window_h, DRAW_SIZE, DRAW_FG, DRAW_BG, mut v)
+/// One headless draw of the picker: the text runs, the quads, and where the named nodes landed.
+priv struct Drawn {
+    texts: Vec<str>,
+    quads: Vec<([f32; 4], [f32; 4], [f32; 4])>,
+    field: Option<ui.Rect>,
+    panel: Option<ui.Rect>,
+    rows: Vec<Option<ui.Rect>>,
+    checks: Vec<bool>,
+    hint: bool,
+    scrollbar: bool,
+    create: Option<ui.Rect>,
+    create_key: bool,
+    message: Option<ui.Rect>,
+}
+
+priv fn theme_colors() -> brex.theme.Colors {
+    brex.theme.Colors {
+        terminal: ui.terminal.Theme.dark(),
+        kind: .Dark,
+        accent: .Some(ui.Color.srgb(255u8, 0u8, 255u8, 1.0)),
+    }
+}
+
+priv fn drawn(state: State, shown: Option<str>, window: (f32, f32)) -> Drawn needs { ui.WindowHost } {
+    drawn_in(theme_colors(), state, shown, window)
+}
+
+priv fn drawn_in(colors: brex.theme.Colors, state: State, shown: Option<str>, window: (f32, f32)) -> Drawn
+    needs { ui.WindowHost } {
+    assert !ui.host_capabilities().is_empty()
+    let win = ui.Window.open(window.0, window.1, "picker-draw", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    assert win.is_open()
+    defer win.close()
+    let scene = ui.Scene.open<DrawMsg>(512u64, window.0, window.1)
+    defer scene.close()
+    let _ = scene.step_host_text_with(DrawApp {}, mut win, win.host_text(), {
+        |_app: DrawApp, mut v: ui.View<DrawMsg>| {
+            let id: Option<str> = match shown {
+                .Some(id) => .Some(id.clone()),
+                .None => .None,
             }
-        })
-
-        let root = ui.Id.root().child("brex_picker")
-        assert scene.rect_of(root.child("brex_picker_input").child("brex_picker_text")) is .Some
-        let list = root.child("brex_picker_list")
-        assert scene.rect_of(list.index(0u64).child("brex_picker_row_label")) is .Some
-        assert scene.rect_of(list.index(1u64).child("brex_picker_row_label")) is .Some
-
-        let fb = ui.engine.FrameBuffers.new()
-        fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
-        ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
-        let bytes = scene.slab.v.decl.bytes.view_of()
-        let seen_typed = false
-        let seen_create = false
-        for run in fb.runs {
-            let text = std.text.from_utf8_lossy(bytes[run.byte_off.to_u64() .. run.byte_off.to_u64() + run.byte_len.to_u64()])
-            if text == "alph" { seen_typed = true }
-            if text == "Create “alph”" { seen_create = true }
+            brex.picker.draw(state, id, window.0, window.1, DRAW_SIZE, colors.clone(), mut v)
         }
-        assert seen_typed && seen_create
+    })
 
-        let empty = State.new()
-        let empty_scene = ui.Scene.open<DrawMsg>(64u64, window_w, window_h)
-        defer empty_scene.close()
-        let _ = empty_scene.step_host_text_with(DrawApp {}, mut win, win.host_text(), {
-            |_app: DrawApp, mut v: ui.View<DrawMsg>| {
-                brex.picker.draw(empty, window_w, window_h, DRAW_SIZE, DRAW_FG, DRAW_BG, mut v)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+
+    let out = Drawn { texts: [], quads: [], field: .None, panel: .None, rows: [], checks: [], hint: false,
+        scrollbar: false, create: .None, create_key: false, message: .None }
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    for run in fb.runs {
+        let from = run.byte_off.to_u64()
+        out.texts.push(std.text.from_utf8_lossy(bytes[from..from + run.byte_len.to_u64()]))
+    }
+    for q in fb.quads {
+        let fill = std.simd.f16x4.to_array(q.fill)
+        let edge = std.simd.f16x4.to_array(q.second_ink)
+        out.quads.push((std.simd.f32x4.to_array(q.rect),
+            [fill[0u64].to_f32(), fill[1u64].to_f32(), fill[2u64].to_f32(), fill[3u64].to_f32()],
+            [edge[0u64].to_f32(), edge[1u64].to_f32(), edge[2u64].to_f32(), edge[3u64].to_f32()]))
+    }
+
+    let panel = ui.Id.root().child("brex_picker").child("brex_picker_line").child("brex_picker_panel")
+    out.panel = scene.rect_of(panel)
+    out.field = scene.rect_of(panel.child("brex_picker_field_line").child("brex_picker_input"))
+    out.message = scene.rect_of(panel.child("brex_picker_message"))
+    let list = panel.child("brex_picker_list")
+    out.scrollbar = scene.rect_of(list.child("brex_scrollbar")) is .Some
+    let lines = list.child("brex_picker_rows")
+    out.hint = scene.rect_of(lines.child("brex_picker_hint_row").child("brex_picker_hint")) is .Some
+    for ix in 0..rows(state).len() {
+        let row = lines.index(ix).child("brex_picker_row")
+        out.rows.push(scene.rect_of(row))
+        out.checks.push(scene.rect_of(row.child("brex_picker_check")) is .Some)
+    }
+    let create = panel.child("brex_picker_foot").child("brex_picker_new_line").child("brex_picker_new")
+    out.create = scene.rect_of(create)
+    out.create_key = scene.rect_of(create.child("brex_picker_new_key")) is .Some
+    out
+}
+
+priv fn same_rect(got: Option<ui.Rect>, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let .Some(r) = got else { return false }
+    (r.x - x).abs() < 0.01 && (r.y - y).abs() < 0.01 && (r.w - w).abs() < 0.01 && (r.h - h).abs() < 0.01
+}
+
+priv fn near_color(got: [f32; 4], want: ui.Color) -> bool {
+    let premultiplied: [f32; 4] = [want.r * want.a, want.g * want.a, want.b * want.a, want.a]
+    for i in 0u64..4u64 {
+        if (got[i] - premultiplied[i]).abs() > 0.01 { return false }
+    }
+    true
+}
+
+/// The fill and border of the quad covering exactly this rectangle.
+priv fn quad_at(d: Drawn, x: f32, y: f32, w: f32, h: f32) -> Option<([f32; 4], [f32; 4])> {
+    for (at, fill, edge) in d.quads {
+        if (at[0u64] - x).abs() < 0.01 && (at[1u64] - y).abs() < 0.01
+            && (at[2u64] - w).abs() < 0.01 && (at[3u64] - h).abs() < 0.01 {
+            return .Some((fill, edge))
+        }
+    }
+    .None
+}
+
+priv fn centre_hits(state: State, rect: Option<ui.Rect>, window: (f32, f32), want: Row) -> bool {
+    let .Some(r) = rect else { return false }
+    State.hit(state, r.x + r.w / 2.0, r.y + r.h / 2.0, window.0, window.1) == .Some(clone_row(want))
+}
+
+test "the panel has the field, one line a session, and a check on the one shown" {
+    provide { ui.WindowHost } {
+        let state = state_of([["s1", "alpha"], ["s2", "beta"]])
+        let out = drawn(state, .Some("s2"), (800.0, 600.0))
+
+        assert same_rect(out.panel, 150.0, 44.0, 500.0, 99.0)
+        assert same_rect(out.field, 159.0, 53.0, 482.0, 28.0)
+        assert same_rect(out.rows[0u64], 157.0, 85.0, 486.0, 26.0)
+        assert same_rect(out.rows[1u64], 157.0, 112.0, 486.0, 26.0)
+        assert out.texts.contains("alpha") && out.texts.contains("beta")
+        assert !out.checks[0u64] && out.checks[1u64]
+        assert !out.scrollbar && !out.hint && out.create is .None && out.message is .None
+    }
+}
+
+test "a comfortable panel is wider, with taller rows" {
+    provide { ui.WindowHost } {
+        let state = state_of([["s1", "alpha"], ["s2", "beta"]])
+        state.density = .Comfortable
+        let out = drawn(state, .None, (800.0, 600.0))
+
+        assert same_rect(out.field, 153.0, 63.0, 494.0, 30.0)
+        assert same_rect(out.rows[0u64], 149.0, 99.0, 502.0, 32.0)
+        assert same_rect(out.rows[1u64], 149.0, 133.0, 502.0, 32.0)
+    }
+}
+
+test "the chosen row is tinted and framed like the active tab, with the theme's colors" {
+    provide { ui.WindowHost } {
+        let state = state_of([["s1", "alpha"], ["s2", "beta"]])
+        let out = drawn(state, .None, (800.0, 600.0))
+        let (fg, bg) = brex.theme.fg_bg(theme_colors().terminal)
+
+        let .Some((fill, edge)) = quad_at(out, 157.0, 85.0, 486.0, 26.0) else { assert false; return }
+        assert near_color(fill, theme_colors().active_fill(fg, bg))
+        assert near_color(edge, theme_colors().focus_mark(fg, bg))
+        assert quad_at(out, 157.0, 112.0, 486.0, 26.0) is .None
+    }
+}
+
+test "the session under the tab bar is dimmed, and alone there is nothing behind the panel" {
+    provide { ui.WindowHost } {
+        let state = state_of([["s1", "alpha"]])
+        let (_, bg) = brex.theme.fg_bg(theme_colors().terminal)
+
+        let over = drawn(state, .Some("s1"), (800.0, 600.0))
+        // The compact bar is 26 high and stays as it is.
+        assert quad_at(over, 0.0, 0.0, 800.0, 600.0) is .None
+        let .Some((scrim, _)) = quad_at(over, 0.0, 26.0, 800.0, 574.0) else { assert false; return }
+        assert near_color(scrim, bg.with_alpha(0.74))
+
+        // A light theme needs less of its background to dim as much.
+        let light = brex.theme.Colors { kind: .Light, ..theme_colors() }
+        let pale = drawn_in(light, state, .Some("s1"), (800.0, 600.0))
+        let .Some((wash, _)) = quad_at(pale, 0.0, 26.0, 800.0, 574.0) else { assert false; return }
+        assert near_color(wash, bg.with_alpha(0.36))
+
+        let alone = drawn(state, .None, (800.0, 600.0))
+        let .Some((opaque, _)) = quad_at(alone, 0.0, 0.0, 800.0, 600.0) else { assert false; return }
+        assert near_color(opaque, bg)
+        assert same_rect(alone.panel, 150.0, 44.0, 500.0, 72.0)
+    }
+}
+
+test "the create row is under a line, with its key while it is the chosen one" {
+    provide { ui.WindowHost } {
+        let state = state_of([["s1", "alpha"]])
+        assert State.set_text(mut state, "alph")
+        let out = drawn(state, .None, (800.0, 600.0))
+
+        assert out.texts.contains("alph") && out.texts.contains("New session")
+        assert same_rect(out.create, 157.0, 119.0, 486.0, 26.0)
+        assert !out.create_key && !out.texts.contains("Enter")
+        assert centre_hits(state, out.rows[0u64], (800.0, 600.0), rows(state)[0u64])
+        assert centre_hits(state, out.create, (800.0, 600.0), Row.Create { name: "alph" })
+
+        assert State.move_by(mut state, 1i64)
+        let chosen = drawn(state, .None, (800.0, 600.0))
+        assert chosen.create_key && chosen.texts.contains("Enter")
+
+        assert State.set_text(mut state, "alpha")
+        let exact = drawn(state, .None, (800.0, 600.0))
+        assert exact.create is .None && !exact.texts.contains("New session")
+    }
+}
+
+test "without sessions the hint shows, then only the create row" {
+    provide { ui.WindowHost } {
+        let state = State.new()
+        let empty = drawn(state, .None, (800.0, 600.0))
+        assert empty.hint && empty.create is .None
+
+        assert State.set_text(mut state, "new")
+        let typed = drawn(state, .None, (800.0, 600.0))
+        assert !typed.hint && typed.create_key
+        assert centre_hits(state, typed.create, (800.0, 600.0), Row.Create { name: "new" })
+    }
+}
+
+test "a long list shows the scrollbar and clicks follow the scrolled rows" {
+    provide { ui.WindowHost } {
+        let state = eight_sessions()
+        assert State.scroll(mut state, THREE_ROWS_H, 2i64)
+        let window: (f32, f32) = (800.0, THREE_ROWS_H)
+        let out = drawn(state, .None, window)
+
+        assert out.scrollbar
+        assert out.rows[1u64] is .None && out.rows[5u64] is .None
+        for ix in 2u64..5u64 {
+            assert centre_hits(state, out.rows[ix], window, rows(state)[ix])
+        }
+    }
+}
+
+test "the smallest window shows the field, a row, the create row and the message" {
+    provide { ui.WindowHost } {
+        for density in [brex.look.Density.Compact, brex.look.Density.Comfortable] {
+            let state = eight_sessions()
+            state.density = density
+            assert State.set_text(mut state, "e")
+            let _ = State.set_message(mut state, "refused")
+            let window: (f32, f32) = (240.0, 160.0)
+            let out = drawn(state, .None, window)
+
+            for part in [out.field, out.rows[0u64], out.create, out.message] {
+                let .Some(r) = part else { assert false; return }
+                assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 240.0 && r.y + r.h <= 160.0
             }
-        })
-        assert empty_scene.rect_of(root.child("brex_picker_list").child("brex_picker_hint_row").child("brex_picker_hint")) is .Some
+            assert centre_hits(state, out.rows[0u64], window, rows(state)[0u64])
+            assert out.texts.contains("refused")
+        }
     }
 }

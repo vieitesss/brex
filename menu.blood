@@ -1,0 +1,1221 @@
+/// The settings menu: every setting in one panel, changed at once.
+namespace brex.menu
+
+priv const SYSTEM_FONT: str = "System default"
+priv const READING: str = "Reading the fonts…"
+/// The widest a row's value gets, and the most of its row it takes, in points and as a share.
+priv const VALUE_WIDTH: f32 = 170.0
+priv const VALUE_SHARE: f32 = 0.55
+
+/// One setting's row.
+@derive(Copy, Eq)
+priv enum Item {
+    Font,
+    FontSize,
+    Colors,
+    Look,
+    TabNames,
+    HighlightSplit,
+    DimSplits,
+    SplitHeaders,
+    ConfirmClose,
+    LastTab,
+}
+
+/// One line of the list: a small heading, or a setting.
+priv enum Line {
+    Heading(str),
+    Row(Item),
+}
+
+priv fn lines() -> Vec<Line> {
+    [
+        .Heading("Terminal"), .Row(.Font), .Row(.FontSize),
+        .Heading("Appearance"), .Row(.Colors), .Row(.Look), .Row(.TabNames),
+        .Heading("Splits"), .Row(.HighlightSplit), .Row(.DimSplits), .Row(.SplitHeaders),
+        .Heading("Closing"), .Row(.ConfirmClose), .Row(.LastTab),
+    ]
+}
+
+priv fn label(item: Item) -> str {
+    match item {
+        .Font => "Font",
+        .FontSize => "Font size",
+        .Colors => "Colors",
+        .Look => "Look",
+        .TabNames => "Tab names",
+        .HighlightSplit => "Highlight the focused split",
+        .DimSplits => "Dim the others",
+        .SplitHeaders => "Headers",
+        .ConfirmClose => "Ask before closing",
+        .LastTab => "Closing the last tab",
+    }
+}
+
+/// What a row says its setting is.
+priv fn value(s: brex.settings.Settings, item: Item) -> str {
+    match item {
+        .Font => s.font.clone() ?? SYSTEM_FONT,
+        .FontSize => brex.settings.size_text(s.font_size),
+        .Colors => match s.colors { .Omarchy => "Omarchy theme", .Brex => "brex's own" },
+        .Look => match s.look.density { .Compact => "Compact", .Comfortable => "Comfortable" },
+        .TabNames => match s.tab_names { .Titles => "Program titles", .Programs => "Program and folder" },
+        .HighlightSplit => switched(s.look.highlight_split),
+        .DimSplits => switched(s.look.dim_splits),
+        .SplitHeaders => switched(s.look.split_headers),
+        .ConfirmClose => match s.confirm_close {
+            .Never => "Never",
+            .Automatic => "When a program runs",
+            .Always => "Always",
+        },
+        .LastTab => match s.last_tab { .CloseSession => "Closes the session", .KeepSession => "Opens a new tab" },
+    }
+}
+
+priv fn switched(on: bool) -> str { if on { "On" } else { "Off" } }
+
+/// What moving `item`'s value by `step` writes: the size stops at its limits, and the others go
+/// round. None when nothing changes. The font is chosen from its list instead.
+priv fn stepped(s: brex.settings.Settings, item: Item, step: i64) -> Option<brex.settings.Change> {
+    let forward = step > 0i64
+    .Some(match item {
+        .Font => return .None,
+        .FontSize => {
+            let by = step.to_f32() * brex.settings.FONT_STEP
+            let size = std.num.clamp(s.font_size + by, brex.settings.FONT_MIN, brex.settings.FONT_MAX)
+            if size == s.font_size { return .None }
+            .FontSize(size)
+        }
+        .Colors => .Colors(match s.colors { .Omarchy => .Brex, .Brex => .Omarchy }),
+        .Look => .Look(match s.look.density { .Compact => .Comfortable, .Comfortable => .Compact }),
+        .TabNames => .TabNames(match s.tab_names { .Titles => .Programs, .Programs => .Titles }),
+        .HighlightSplit => .HighlightSplit(!s.look.highlight_split),
+        .DimSplits => .DimSplits(!s.look.dim_splits),
+        .SplitHeaders => .SplitHeaders(!s.look.split_headers),
+        .ConfirmClose => .ConfirmClose(match s.confirm_close {
+            .Never => if forward { .Automatic } else { .Always },
+            .Automatic => if forward { .Always } else { .Never },
+            .Always => if forward { .Never } else { .Automatic },
+        }),
+        .LastTab => .LastTab(match s.last_tab { .CloseSession => .KeepSession, .KeepSession => .CloseSession }),
+    })
+}
+
+/// The list of fonts, open over the rows: what is typed in its field, the families once read,
+/// and the chosen and first shown among the names.
+priv struct Fonts {
+    typed: str = "",
+    families: Option<Vec<str>> = .None,
+    chosen: u64 = 0,
+    first: u64 = 0,
+}
+
+/// The open menu.
+priv struct Panel {
+    window: (f32, f32),
+    chosen: Item = .Font,
+    first: u64 = 0, // the first line shown
+    carry: f32 = 0.0, // wheel distance short of a whole row
+    message: str = "",
+    fonts: Option<Fonts> = .None,
+}
+
+/// The menu, open or not. It changes what it shows at once; `save` then writes those changes.
+pub struct Menu {
+    priv panel: Option<Panel> = .None,
+    priv settings: brex.settings.Settings = brex.settings.Settings {},
+    priv file: str = "", // where the settings are, as shown
+    priv dirty: bool = true, // whether it has changed since it was drawn
+    priv drawn_in: Option<brex.theme.Colors> = .None,
+    priv changes: Vec<brex.settings.Change> = [], // not written yet
+}
+
+pub fn Menu.new() -> Menu { Menu {} }
+
+/// Opens the menu in a window of `window` points, on its first row.
+pub fn Menu.open(mut m: Menu, window: (f32, f32)) {
+    m.panel = .Some(Panel { window })
+    // What is on screen is from before it closed.
+    m.dirty = true
+    m.keep_in_view()
+}
+
+pub fn Menu.is_open(m: Menu) -> bool { m.panel is .Some(_) }
+
+pub fn Menu.close(mut m: Menu) {
+    m.panel = .None
+}
+
+/// Takes the settings brex goes by, and where their file is.
+pub fn Menu.follow(mut m: Menu, current: brex.settings.Current) {
+    let file = current.shown_file() ?? "No home folder: changes aren't saved"
+    if current.settings == m.settings && file == m.file { return }
+
+    let relaid = current.settings.look.density != m.settings.look.density
+    m.settings = current.settings.clone()
+    m.file = file
+    m.dirty = true
+    if relaid { m.keep_in_view() }
+}
+
+/// Takes the app window's new size.
+pub fn Menu.resize(mut m: Menu, window: (f32, f32)) {
+    let found = std.mem.replace(mut m.panel, .None)
+    let .Some(open) = found else { return }
+    open.window = window
+    m.panel = .Some(move open)
+
+    m.dirty = true
+    m.keep_in_view()
+}
+
+/// Whether the menu or the colors changed since it was last drawn.
+pub fn Menu.stale(m: Menu, colors: brex.theme.Colors) -> bool {
+    m.dirty || m.drawn_in is .Some(last) && last != colors
+}
+
+/// Notes that it is on screen in `colors`.
+pub fn Menu.drawn(mut m: Menu, colors: brex.theme.Colors) {
+    m.dirty = false
+    m.drawn_in = .Some(colors.clone())
+}
+
+/// Writes the changes made since the last call, saying in the message line why one couldn't be.
+/// Returns whether there were any.
+pub fn Menu.save(mut m: Menu, mut current: brex.settings.Current) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if m.changes.is_empty() { return false }
+
+    let changes = std.mem.replace(mut m.changes, [])
+    for change in move changes {
+        if current.save(move change) is .Some(why) { m.say("Can't save: $why") }
+    }
+    true
+}
+
+priv fn Menu.say(mut m: Menu, message: str) {
+    let panel = std.mem.replace(mut m.panel, .None)
+    let .Some(open) = panel else { return }
+    open.message = message.clone()
+    m.panel = .Some(move open)
+    m.dirty = true
+    m.keep_in_view()
+}
+
+/// Scrolls so that the chosen row shows, with its heading when there is room for both.
+priv fn Menu.keep_in_view(mut m: Menu) {
+    let found = std.mem.replace(mut m.panel, .None)
+    let .Some(open) = found else { return }
+    reveal_chosen(m.settings.look.density, mut open)
+    m.panel = .Some(move open)
+}
+
+/// Scrolls the list that is open to its chosen row.
+priv fn reveal_chosen(density: brex.look.Density, mut panel: Panel) {
+    let at = place(density, panel)
+    let list = std.mem.replace(mut panel.fonts, .None)
+    match move list {
+        .Some(fonts) => {
+            fonts.first = revealed(fonts.first, fonts.chosen, at.capacity, at.total, false)
+            panel.fonts = .Some(move fonts)
+        }
+        .None => panel.first = revealed(panel.first, line_of(panel.chosen), at.capacity, at.total, true),
+    }
+}
+
+/// Whether the font list is open and waits for the families.
+pub fn Menu.wants_fonts(m: Menu) -> bool {
+    match m.panel {
+        .Some(panel) => match panel.fonts {
+            .Some(fonts) => fonts.families is .None,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Takes the families the font list offers, or none when they can't be read.
+pub fn Menu.set_fonts(mut m: Menu, move families: Option<Vec<str>>) {
+    if !m.wants_fonts() { return }
+    if families is .None { m.say("Can't list the fonts") }
+
+    let found = std.mem.replace(mut m.panel, .None)
+    let .Some(open) = found else { return }
+    let list = std.mem.replace(mut open.fonts, .None)
+    let .Some(fonts) = list else { return }
+    fonts.families = .Some(families ?? [])
+    fonts.chosen = index_of_font(names(fonts), m.settings.font)
+    open.fonts = .Some(move fonts)
+    m.panel = .Some(move open)
+
+    m.dirty = true
+    m.keep_in_view()
+}
+
+/// Where the font in use is among `names`, or else the first.
+priv fn index_of_font(names: Vec<str>, font: Option<str>) -> u64 {
+    let wanted = (font.clone() ?? SYSTEM_FONT).lower()
+    for i in 0..names.len() {
+        if names[i].lower() == wanted { return i }
+    }
+    0u64
+}
+
+/// What the font list shows: "System default" and the families, those with the typed text.
+priv fn names(fonts: Fonts) -> Vec<str> {
+    let all: Vec<str> = [SYSTEM_FONT]
+    for family in fonts.families ?? [] { all.push(family.clone()) }
+    all.filter { name => brex.picker.contains_ignore_case(name, fonts.typed) }
+}
+
+/// Takes one event of the window other than a change of its size. Returns whether it closes the
+/// menu.
+pub fn Menu.feed(mut m: Menu, event: brex.input.Event) -> bool {
+    let found = std.mem.replace(mut m.panel, .None)
+    let .Some(open) = found else { return false }
+    let density = m.settings.look.density
+
+    let close = match event.decoded {
+        .Position { x, y } => {
+            let left = event.raw.kind == ui.engine.EV_DOWN && ui.engine.button_from_mods(event.raw.mods) is .Left
+            left && feed_press(mut m, mut open, x, y)
+        }
+        .Wheel(wheel) => {
+            feed_wheel(mut m, mut open, wheel)
+            false
+        }
+        _ => {
+            if event.raw.kind == ui.engine.EV_TEXT { feed_text(mut m, mut open, event.raw.b) }
+            event.raw.kind == ui.engine.EV_KEY && feed_key(mut m, mut open, event.raw)
+        }
+    }
+    // Another look has other sizes, so the chosen row may have gone out of view.
+    if m.settings.look.density != density { reveal_chosen(m.settings.look.density, mut open) }
+    m.panel = .Some(move open)
+    close
+}
+
+/// A press on a row chooses it, and on its value goes to the next one; on a font takes it.
+/// Outside the panel it closes the menu.
+priv fn feed_press(mut m: Menu, mut panel: Panel, x: f32, y: f32) -> bool {
+    let at = place(m.settings.look.density, panel)
+    if !at.panel.contains(x, y) { return true }
+    panel.message = ""
+    m.dirty = true
+
+    if y < at.list_top { return false }
+    let row = ((y - at.list_top) / at.row_h).to_u64()
+    if row >= at.shown { return false }
+
+    if panel.fonts is .Some(fonts) {
+        let ix = fonts.first + row
+        if ix < names(fonts).len() { take_font(mut m, mut panel, ix) }
+        return false
+    }
+    let line = panel.first + row
+    if line < lines().len() && lines()[line] is .Row(item) {
+        panel.chosen = item
+        if x >= at.value_left && x < at.value_left + at.value_w { activate(mut m, mut panel, item) }
+    }
+    false
+}
+
+/// Goes to the next value of `item`, opening the list for the font.
+priv fn activate(mut m: Menu, mut panel: Panel, item: Item) {
+    if item is .Font {
+        panel.fonts = .Some(Fonts {})
+    } else {
+        change(mut m, item, 1i64)
+    }
+}
+
+/// Takes the font at `ix` of the list and goes back to the rows.
+priv fn take_font(mut m: Menu, mut panel: Panel, ix: u64) {
+    let list = std.mem.replace(mut panel.fonts, .None)
+    let .Some(fonts) = list else { return }
+    let name = names(fonts)[ix].clone()
+    let font: Option<str> = if name == SYSTEM_FONT { .None } else { .Some(name) }
+    if font == m.settings.font { return }
+    queue(mut m, .Font(move font))
+}
+
+/// Narrows the font list with what is typed.
+priv fn feed_text(mut m: Menu, mut panel: Panel, scalar: i32) {
+    if scalar <= 0 { return }
+    let list = std.mem.replace(mut panel.fonts, .None)
+    let .Some(fonts) = list else { return }
+    fonts.typed.push(std.text.from_scalar(scalar.to_u32()))
+    search_again(mut fonts)
+    panel.fonts = .Some(move fonts)
+    panel.message = ""
+    m.dirty = true
+}
+
+priv fn search_again(mut fonts: Fonts) {
+    fonts.chosen = 0u64
+    fonts.first = 0u64
+}
+
+/// Moves in the font list: Enter takes the chosen font and Escape goes back to the rows.
+priv fn feed_font_key(mut m: Menu, mut panel: Panel, key: i32) {
+    let list = std.mem.replace(mut panel.fonts, .None)
+    let .Some(fonts) = list else { return }
+    if key == ui.engine.HOST_KEY_ESCAPE { return }
+
+    let count = names(fonts).len()
+    if key == ui.engine.HOST_KEY_ENTER && fonts.chosen < count {
+        let chosen = fonts.chosen
+        panel.fonts = .Some(move fonts)
+        take_font(mut m, mut panel, chosen)
+        return
+    }
+
+    if key == ui.engine.HOST_KEY_UP && fonts.chosen > 0u64 {
+        fonts.chosen -= 1u64
+    } else if key == ui.engine.HOST_KEY_DOWN && fonts.chosen + 1u64 < count {
+        fonts.chosen += 1u64
+    } else if key == ui.engine.HOST_KEY_SPACE {
+        fonts.typed.push(" ")
+        search_again(mut fonts)
+    } else if key == ui.engine.HOST_KEY_BACKSPACE && !fonts.typed.is_empty() {
+        let cut = std.text.floor_char_boundary(fonts.typed, fonts.typed.len() - 1u64)
+        fonts.typed = fonts.typed[0..cut].clone()
+        search_again(mut fonts)
+    }
+    panel.fonts = .Some(move fonts)
+}
+
+/// Scrolls by whole rows, keeping what is left of a precise delta for the next one.
+priv fn feed_wheel(mut m: Menu, mut panel: Panel, wheel: brex.input.Wheel) {
+    let at = place(m.settings.look.density, panel)
+    let steps = match wheel {
+        .Points(delta) => {
+            panel.carry += delta
+            let whole = (panel.carry / at.row_h).to_i64()
+            panel.carry -= whole.to_f32() * at.row_h
+            whole
+        }
+        .Steps(step) => {
+            panel.carry = 0.0
+            step
+        }
+    }
+    let from = match panel.fonts {
+        .Some(fonts) => fonts.first,
+        .None => panel.first,
+    }
+    let last = at.total - at.shown
+    let first = std.num.clamp(from.to_i64() + steps, 0i64, last.to_i64()).to_u64()
+    if first == from { return }
+
+    let list = std.mem.replace(mut panel.fonts, .None)
+    match move list {
+        .Some(fonts) => {
+            fonts.first = first
+            panel.fonts = .Some(move fonts)
+        }
+        .None => panel.first = first,
+    }
+    m.dirty = true
+}
+
+/// Up and down move between the rows, left and right change the value, Enter goes to the next
+/// one, and Escape closes the menu.
+priv fn feed_key(mut m: Menu, mut panel: Panel, event: ui.engine.HostEvent) -> bool {
+    let chord = (event.mods & (brex.keys.BIT_CTRL | brex.keys.BIT_ALT | brex.keys.BIT_SUPER)) != 0u32
+    if chord { return false }
+
+    let key = event.a
+    if key == ui.engine.HOST_KEY_ESCAPE && panel.fonts is .None { return true }
+    panel.message = ""
+    m.dirty = true
+
+    if panel.fonts is .Some(_) {
+        feed_font_key(mut m, mut panel, key)
+    } else if key == ui.engine.HOST_KEY_UP {
+        move_by(mut panel, -1i64)
+    } else if key == ui.engine.HOST_KEY_DOWN {
+        move_by(mut panel, 1i64)
+    } else if key == ui.engine.HOST_KEY_LEFT {
+        change(mut m, panel.chosen, -1i64)
+    } else if key == ui.engine.HOST_KEY_RIGHT {
+        change(mut m, panel.chosen, 1i64)
+    } else if key == ui.engine.HOST_KEY_ENTER {
+        activate(mut m, mut panel, panel.chosen)
+    }
+    reveal_chosen(m.settings.look.density, mut panel)
+    false
+}
+
+/// Moves to the row `delta` rows away, stopping at both ends.
+priv fn move_by(mut panel: Panel, delta: i64) {
+    let items: Vec<Item> = []
+    for line in lines() {
+        if line is .Row(item) { items.push(item) }
+    }
+
+    let at = items.index_of(panel.chosen) ?? 0u64
+    let to = std.num.clamp(at.to_i64() + delta, 0i64, items.len().to_i64() - 1i64)
+    panel.chosen = items[to.to_u64()]
+}
+
+/// Changes `item` to the value `step` away.
+priv fn change(mut m: Menu, item: Item, step: i64) {
+    let next = stepped(m.settings, item, step) ?? return
+    queue(mut m, move next)
+}
+
+/// Shows a change at once and queues it to be written.
+priv fn queue(mut m: Menu, move next: brex.settings.Change) {
+    next.apply(mut m.settings)
+    m.changes.push(move next)
+}
+
+/// Where the panel and its list are, for drawing them and for clicks on them.
+@derive(Copy)
+priv struct Place {
+    panel: ui.Rect,
+    list_top: f32,
+    row_h: f32,
+    /// How many lines the list has, how many fit in it, and how many show.
+    total: u64,
+    capacity: u64,
+    shown: u64,
+    /// The room a row's name and value share, and the column at its end the value has.
+    text_w: f32,
+    value_left: f32,
+    value_w: f32,
+}
+
+/// Places the panel under where the tab bar goes, moving it up in a window too low to leave a row
+/// of its list.
+priv fn place(density: brex.look.Density, panel: Panel) -> Place {
+    let sizes = brex.look.picker(density)
+    let window = panel.window
+    // The font list has the field over it.
+    let (head_h, total) = match panel.fonts {
+        .Some(fonts) => (
+            sizes.field_margin + sizes.field_h + sizes.field_gap,
+            names(fonts).len() + if fonts.families is .None { 1u64 } else { 0u64 },
+        ),
+        .None => (sizes.field_margin, lines().len()),
+    }
+    let foot_h = sizes.line_h * if panel.message.is_empty() { 1.0 } else { 2.0 } + sizes.field_margin
+    let chrome = brex.look.BORDER * 2.0 + head_h + foot_h
+
+    let below_bar = brex.look.sizes(density).bar_h + sizes.drop
+    let y = std.num.max(0.0, std.num.min(below_bar, window.1 - chrome - sizes.row_h))
+    let tallest = std.num.min(window.1 - y, std.num.max(window.1 - y - sizes.drop, chrome + sizes.row_h))
+
+    let capacity = (std.num.max(0.0, tallest - chrome) / sizes.row_h).to_u64()
+    let shown = std.num.min(total, capacity)
+
+    let width = std.num.max(0.0, std.num.min(sizes.width, window.0 - brex.picker.SIDE_GAP * 2.0))
+    let x = std.num.max(0.0, std.f32.trunc((window.0 - width) / 2.0))
+    let inset = brex.look.BORDER + sizes.row_margin + sizes.row_pad
+    let text_w = std.num.max(0.0, width - inset * 2.0)
+    let value_w = std.num.min(VALUE_WIDTH, text_w * VALUE_SHARE)
+
+    Place {
+        panel: ui.Rect.new(x, y, width, chrome + shown.to_f32() * sizes.row_h),
+        list_top: y + brex.look.BORDER + head_h,
+        row_h: sizes.row_h,
+        total,
+        capacity,
+        shown,
+        text_w,
+        value_left: x + width - inset - value_w,
+        value_w,
+    }
+}
+
+/// The first line to show for line `chosen` to be in view. A row right under a heading takes the
+/// heading along, when there is room for both.
+priv fn revealed(first: u64, chosen: u64, capacity: u64, total: u64, headings: bool) -> u64 {
+    let headed = headings && capacity > 1u64 && chosen > 0u64 && lines()[chosen - 1u64] is .Heading(_)
+    let top = if headed { chosen - 1u64 } else { chosen }
+    let at = if top < first {
+        top
+    } else if chosen >= first + capacity {
+        chosen + 1u64 - std.num.max(capacity, 1u64)
+    } else {
+        first
+    }
+    std.num.min(at, total - std.num.min(total, capacity))
+}
+
+priv fn line_of(item: Item) -> u64 {
+    let all = lines()
+    for i in 0..all.len() {
+        if all[i] is .Row(row) && row == item { return i }
+    }
+    0u64
+}
+
+/// Draws the panel over what is behind it, dimmed: under the tab bar, or without `under_bar` all
+/// of it.
+pub fn draw<Msg>(m: Menu, colors: brex.theme.Colors, under_bar: bool, mut v: ui.View<Msg>) {
+    let panel = match m.panel {
+        .Some(panel) => panel,
+        .None => return,
+    }
+    let density = m.settings.look.density
+    let p = brex.picker.palette(colors.clone())
+    let st = brex.picker.styles(p, brex.terminal.FONT_SIZE, mut v)
+    let (backdrop_style, panel_style) = brex.picker.frame_styles(true, p, mut v)
+    let at = place(density, panel)
+
+    v.col("brex_menu", ui.Box { style: backdrop_style, ..ui.Box.fill() }, { mut v =>
+        brex.picker.draw_scrim(density, panel.window, colors.clone(), mut v, under_bar)
+        v.spacer("brex_menu_above", ui.Sizing.Fill, ui.Sizing.Fixed { pt: at.panel.y })
+        v.row("brex_menu_line", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: at.panel.h } }, { mut v =>
+            v.spacer("brex_menu_left", ui.Sizing.Fixed { pt: at.panel.x }, ui.Sizing.Fixed { pt: at.panel.h })
+            v.col("brex_menu_panel", ui.Box {
+                style: panel_style,
+                w: ui.Sizing.Fixed { pt: at.panel.w },
+                h: ui.Sizing.Fixed { pt: at.panel.h },
+                pad: ui.Insets.all(brex.look.BORDER),
+            }, { mut v =>
+                let sizes = brex.look.picker(density)
+                let inner_w = at.panel.w - brex.look.BORDER * 2.0
+                if panel.fonts is .Some(fonts) {
+                    brex.picker.draw_field(fonts.typed, density, inner_w, p, st, mut v)
+                } else {
+                    v.spacer("brex_menu_top", ui.Sizing.Fill, ui.Sizing.Fixed { pt: sizes.field_margin })
+                }
+                draw_list(m, panel, at, inner_w, p, st, mut v)
+                if !panel.message.is_empty() { draw_line("brex_menu_message", panel.message, st.text, density, inner_w, st, mut v) }
+                draw_line("brex_menu_file", m.file, st.quiet, density, inner_w, st, mut v)
+            })
+        })
+    })
+}
+
+/// The rows, or the fonts, with the scrollbar when not all of them show.
+priv fn draw_list<Msg>(m: Menu, panel: Panel, at: Place, inner_w: f32, p: brex.picker.Palette,
+    st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    let sizes = brex.look.picker(m.settings.look.density)
+    let list_h = at.shown.to_f32() * at.row_h
+    let list_style = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+    let box = ui.Box { style: list_style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: list_h } }
+    let first = match panel.fonts {
+        .Some(fonts) => fonts.first,
+        .None => panel.first,
+    }
+
+    v.stack("brex_menu_list", box, { mut v =>
+        v.col("brex_menu_rows", ui.Box.fill(), { mut v =>
+            if panel.fonts is .Some(fonts) {
+                draw_fonts(fonts, m.settings.font, at, sizes, p, st, mut v)
+            } else {
+                draw_rows(m.settings, panel, at, sizes, st, mut v)
+            }
+        })
+        brex.picker.draw_scrollbar(at.total, at.capacity, first, inner_w, list_h, p.fg, mut v)
+    })
+}
+
+priv fn draw_rows<Msg>(settings: brex.settings.Settings, panel: Panel, at: Place, sizes: brex.look.Picker,
+    st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    let all = lines()
+    for ix in panel.first..std.num.min(all.len(), panel.first + at.shown) {
+        match all[ix] {
+            .Heading(name) => v.row_ix(ix, inset_box(sizes), { mut v =>
+                v.text("brex_menu_heading", brex.picker.fit_label(mut v, name, at.text_w, st.name_font), st.quiet)
+            }),
+            .Row(item) => v.row_ix(ix, brex.picker.row_line(sizes), { mut v =>
+                let style = if item == panel.chosen { st.chosen } else { st.plain }
+                v.row("brex_menu_row", brex.picker.row_box(sizes, style), { mut v =>
+                    draw_setting(settings, item, sizes, at, st, mut v)
+                })
+            }),
+        }
+    }
+}
+
+/// The names the typed text leaves, the font in use checked, and a line while they are read.
+priv fn draw_fonts<Msg>(fonts: Fonts, font: Option<str>, at: Place, sizes: brex.look.Picker,
+    p: brex.picker.Palette, st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    let shown = names(fonts)
+    let used = (font.clone() ?? SYSTEM_FONT).lower()
+
+    for ix in fonts.first..std.num.min(at.total, fonts.first + at.shown) {
+        if ix >= shown.len() {
+            v.row_ix(ix, inset_box(sizes), { mut v =>
+                v.text("brex_menu_reading", brex.picker.fit_label(mut v, READING, at.text_w, st.font), st.quiet)
+            })
+            continue
+        }
+
+        let current = shown[ix].lower() == used
+        let check_w = if current { brex.picker.ICON_SIDE + sizes.icon_gap * 2.0 } else { 0.0 }
+        v.row_ix(ix, brex.picker.row_line(sizes), { mut v =>
+            let style = if ix == fonts.chosen { st.chosen } else { st.plain }
+            v.row("brex_menu_font", brex.picker.row_box(sizes, style), { mut v =>
+                let text = brex.picker.fit_label(mut v, shown[ix], at.text_w - check_w, st.font)
+                v.text("brex_menu_family", text, st.text)
+                if current {
+                    v.spacer("brex_menu_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
+                    brex.picker.draw_check(p.fg, mut v)
+                }
+            })
+        })
+    }
+}
+
+/// A setting's name, and its value at the row's end.
+priv fn draw_setting<Msg>(s: brex.settings.Settings, item: Item, sizes: brex.look.Picker, at: Place,
+    st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    // Either side of the room between them.
+    let name_w = std.num.max(0.0, at.text_w - at.value_w - sizes.icon_gap * 2.0)
+    v.text("brex_menu_name", brex.picker.fit_label(mut v, label(item), name_w, st.name_font), st.name)
+    v.spacer("brex_menu_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
+    v.text("brex_menu_value", brex.picker.fit_label(mut v, value(s, item), at.value_w, st.font), st.text)
+}
+
+/// The box of a line that is not a row, its text in line with the names.
+priv fn inset_box(sizes: brex.look.Picker) -> ui.Box {
+    ui.Box {
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Fixed { pt: sizes.row_h },
+        align: ui.Align.Center,
+        pad: ui.Insets.xy(sizes.row_margin + sizes.row_pad, 0.0),
+    }
+}
+
+/// A line of text under the list.
+priv fn draw_line<Msg>(id: str, text: str, style: ui.StyleId, density: brex.look.Density, inner_w: f32,
+    st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    let sizes = brex.look.picker(density)
+    let inset = sizes.row_margin + sizes.row_pad
+    v.row(id, ui.Box {
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Fixed { pt: sizes.line_h },
+        align: ui.Align.Center,
+        pad: ui.Insets.xy(inset, 0.0),
+    }, { mut v =>
+        v.text("brex_menu_line_text", brex.picker.fit_label(mut v, text, inner_w - inset * 2.0, st.font), style)
+    })
+}
+
+priv fn chosen_of(m: Menu) -> Item {
+    match m.panel {
+        .Some(panel) => panel.chosen,
+        .None => .Font,
+    }
+}
+
+priv fn first_line(m: Menu) -> u64 {
+    match m.panel {
+        .Some(panel) => match panel.fonts {
+            .Some(fonts) => fonts.first,
+            .None => panel.first,
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn place_of(m: Menu) -> Option<Place> {
+    let panel = match m.panel {
+        .Some(panel) => panel,
+        .None => return .None,
+    }
+    .Some(place(m.settings.look.density, panel))
+}
+
+priv fn message(m: Menu) -> str {
+    match m.panel {
+        .Some(panel) => panel.message.clone(),
+        .None => "",
+    }
+}
+
+priv fn key(named: i32) -> brex.input.Event {
+    brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: named, b: 0, t_ns: 0u64 })
+}
+
+priv const WINDOW: (f32, f32) = (800.0, 600.0)
+
+priv fn opened() -> Menu {
+    let m = Menu.new()
+    m.open(WINDOW)
+    m
+}
+
+priv fn pressed(mut m: Menu, keys: [i32]) -> bool {
+    let close = false
+    for named in keys { close = m.feed(key(named)) }
+    close
+}
+
+priv const UP: i32 = ui.engine.HOST_KEY_UP
+priv const DOWN: i32 = ui.engine.HOST_KEY_DOWN
+priv const LEFT: i32 = ui.engine.HOST_KEY_LEFT
+priv const RIGHT: i32 = ui.engine.HOST_KEY_RIGHT
+priv const ENTER: i32 = ui.engine.HOST_KEY_ENTER
+priv const ESCAPE: i32 = ui.engine.HOST_KEY_ESCAPE
+
+/// The values of the rows, top to bottom.
+priv fn values(m: Menu) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines() {
+        if line is .Row(item) { out.push(value(m.settings, item)) }
+    }
+    out
+}
+
+test "one list with four headings, and a value on every row" {
+    let text: Vec<str> = []
+    for line in lines() {
+        text.push(match line { .Heading(name) => name.clone(), .Row(item) => label(item) })
+    }
+
+    assert text == [
+        "Terminal", "Font", "Font size",
+        "Appearance", "Colors", "Look", "Tab names",
+        "Splits", "Highlight the focused split", "Dim the others", "Headers",
+        "Closing", "Ask before closing", "Closing the last tab",
+    ]
+    assert values(opened()) == [
+        "System default", "13", "Omarchy theme", "Compact", "Program titles", "On", "On", "On", "Never",
+        "Closes the session",
+    ]
+}
+
+test "right and Enter go to each row's next value and left to the one before, round again" {
+    let cases: Vec<(u64, Vec<str>)> = [
+        (2u64, ["brex's own", "Omarchy theme"]),
+        (3u64, ["Comfortable", "Compact"]),
+        (4u64, ["Program and folder", "Program titles"]),
+        (5u64, ["Off", "On"]),
+        (6u64, ["Off", "On"]),
+        (7u64, ["Off", "On"]),
+        (8u64, ["When a program runs", "Always", "Never"]),
+        (9u64, ["Opens a new tab", "Closes the session"]),
+    ]
+    for (row, expected) in cases {
+        for next in [RIGHT, ENTER] {
+            let m = opened()
+            for _ in 0..row { let _ = pressed(mut m, [DOWN]) }
+
+            for want in expected {
+                assert !pressed(mut m, [next])
+                assert values(m)[row] == want
+            }
+        }
+
+        let m = opened()
+        for _ in 0..row { let _ = pressed(mut m, [DOWN]) }
+        let _ = pressed(mut m, [LEFT])
+        assert values(m)[row] == expected[expected.len() - 2u64]
+    }
+}
+
+test "up and down stop at the first and last row" {
+    let m = opened()
+    let _ = pressed(mut m, [UP, RIGHT])
+    assert values(m)[1u64] == "13"
+
+    for _ in 0..20 { let _ = pressed(mut m, [DOWN]) }
+    let _ = pressed(mut m, [ENTER])
+    assert values(m)[9u64] == "Opens a new tab"
+}
+
+test "the font size goes by 1 from 6 to 72" {
+    let m = opened()
+    let _ = pressed(mut m, [DOWN, RIGHT])
+    assert values(m)[1u64] == "14"
+    let _ = pressed(mut m, [LEFT, LEFT, ENTER])
+    assert values(m)[1u64] == "13"
+
+    for _ in 0..100 { let _ = pressed(mut m, [RIGHT]) }
+    assert values(m)[1u64] == "72"
+    for _ in 0..100 { let _ = pressed(mut m, [LEFT]) }
+    assert values(m)[1u64] == "6"
+
+    let half = opened()
+    half.settings.font_size = 14.5
+    let _ = pressed(mut half, [DOWN, RIGHT])
+    assert values(half)[1u64] == "15.5"
+}
+
+priv const FILE: str = "/home/u/.config/brex/settings.toml"
+
+priv fn loaded(text: str) -> brex.settings.Current needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(FILE) ?? ".")?
+    std.sys.write_text(FILE, text)?
+    brex.settings.Current.load(.Some(FILE))
+}
+
+test "each change is saved to the file, which is then what the menu shows" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let current = loaded("# mine\nfont_size = 20 # big\n")?
+        let m = opened()
+        m.follow(current)
+        assert values(m)[1u64] == "20"
+        assert !m.save(mut current)
+
+        let _ = pressed(mut m, [DOWN, RIGHT, RIGHT, DOWN, RIGHT])
+        assert m.save(mut current)
+        m.follow(current)
+
+        assert std.sys.Fs.read_text(FILE)? == "# mine\nfont_size = 22 # big\ncolors = \"brex\"\n"
+        assert current.settings.font_size == 22.0f32
+        assert current.settings.colors is .Brex
+        assert values(m)[1u64] == "22"
+    }
+}
+
+test "a change that can't be saved is said in the message line, and the setting stays as it was" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all(std.path.parent(FILE) ?? ".")?
+        std.sys.Fs.write(FILE, [255u8])?
+        let current = brex.settings.Current.load(.Some(FILE))
+        let m = opened()
+        m.follow(current)
+
+        let _ = pressed(mut m, [DOWN, RIGHT])
+        assert m.save(mut current)
+        m.follow(current)
+
+        assert values(m)[1u64] == "13"
+        assert message(m) == "Can't save: the file isn't text"
+
+        let _ = pressed(mut m, [UP])
+        assert message(m) == ""
+    }
+}
+
+test "Escape closes the menu" {
+    let m = opened()
+    assert pressed(mut m, [ESCAPE])
+}
+
+priv fn down_at(x: f32, y: f32) -> brex.input.Event {
+    brex.input.decode(ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN, mods: 0u32, a: brex.input.fixed(x), b: brex.input.fixed(y), t_ns: 0u64,
+    })
+}
+
+/// A wheel step down or up.
+priv fn wheel(down: bool) -> brex.input.Event {
+    let by = brex.input.fixed(if down { -1.0 } else { 1.0 })
+    brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: by, b: 0, t_ns: 0u64 })
+}
+
+/// A press on the value, or on the name, of the row at line `line` of the list.
+priv fn press_row(mut m: Menu, line: u64, on_value: bool) -> bool {
+    let .Some(at) = place_of(m) else { assert false; return false }
+    let y = at.list_top + (line - first_line(m)).to_f32() * at.row_h + at.row_h / 2.0
+    let x = if on_value { at.value_left + at.value_w / 2.0 } else { at.value_left - 20.0 }
+    m.feed(down_at(x, y))
+}
+
+test "a click on a value goes to the next one, and one on the name only chooses the row" {
+    for density in [brex.look.Density.Compact, .Comfortable] {
+        let m = opened()
+        m.settings.look.density = density
+
+        assert !press_row(mut m, 2u64, true)
+        assert values(m)[1u64] == "14"
+
+        assert !press_row(mut m, 12u64, false)
+        assert values(m)[8u64] == "Never"
+        let _ = pressed(mut m, [ENTER])
+        assert values(m)[8u64] == "When a program runs"
+
+        assert !press_row(mut m, 0u64, true)
+        assert values(m)[0u64] == "System default"
+    }
+}
+
+test "a click outside the panel closes the menu, and one inside it doesn't" {
+    let m = opened()
+    let .Some(at) = place_of(m) else { assert false; return }
+
+    assert !m.feed(down_at(at.panel.x + 2.0, at.panel.y + 2.0))
+    assert m.feed(down_at(at.panel.x - 2.0, at.panel.y + 2.0))
+    assert m.feed(down_at(at.panel.x + 2.0, at.panel.y + at.panel.h + 2.0))
+}
+
+test "in the smallest windows the list scrolls, keeping the chosen row in view" {
+    for density in [brex.look.Density.Compact, .Comfortable] {
+        for window in [(240.0f32, 160.0f32), (240.0, 140.0)] {
+            let m = Menu.new()
+            m.settings.look.density = density
+            m.open(window)
+
+            for row in 0..10u64 {
+                let .Some(at) = place_of(m) else { assert false; return }
+                assert at.panel.y >= 0.0 && at.panel.y + at.panel.h <= window.1
+                assert at.shown >= 1u64
+
+                let line = line_of(chosen_of(m))
+                assert line >= first_line(m) && line < first_line(m) + at.shown
+                let before = values(m)[row]
+                assert !press_row(mut m, line, true)
+                // The font's value opens its list.
+                if row == 0u64 { let _ = pressed(mut m, [ESCAPE]) }
+                assert row == 0u64 || values(m)[row] != before
+                let .Some(after) = place_of(m) else { assert false; return }
+                assert line >= first_line(m) && line < first_line(m) + after.shown
+                // The look changes the sizes; keep the one under test.
+                m.settings.look.density = density
+                m.resize(window)
+                let _ = pressed(mut m, [DOWN])
+            }
+
+            for _ in 0..10 { let _ = pressed(mut m, [UP]) }
+            assert line_of(chosen_of(m)) == 1u64
+        }
+    }
+
+    // Room for two lines: the first row comes with its heading.
+    let m = Menu.new()
+    m.open((240.0, 160.0))
+    assert first_line(m) == 0u64
+}
+
+test "the wheel scrolls the list without choosing another row" {
+    let m = Menu.new()
+    m.open((240.0, 160.0))
+
+    let _ = m.feed(wheel(true))
+    assert first_line(m) == 1u64
+    for _ in 0..40 { let _ = m.feed(wheel(true)) }
+    let .Some(at) = place_of(m) else { assert false; return }
+    assert first_line(m) + at.shown == 14u64
+    assert chosen_of(m) is .Font
+
+    for _ in 0..40 { let _ = m.feed(wheel(false)) }
+    assert first_line(m) == 0u64
+}
+
+priv fn colors() -> brex.theme.Colors {
+    brex.theme.Colors { terminal: ui.terminal.Theme.dark(), kind: .Dark, accent: .None }
+}
+
+@derive(Copy) priv struct DrawApp {}
+@derive(Copy) priv enum DrawMsg { Never }
+
+priv struct Drawn {
+    texts: Vec<str>,
+    panel: Option<ui.Rect>,
+    list: Option<ui.Rect>,
+}
+
+priv fn drawn(m: Menu, window: (f32, f32)) -> Drawn needs { ui.WindowHost } {
+    let win = ui.Window.open(window.0, window.1, "menu-draw", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    defer win.close()
+    let scene = ui.Scene.open<DrawMsg>(512u64, window.0, window.1)
+    defer scene.close()
+    let _ = scene.step_host_text_with(DrawApp {}, mut win, win.host_text(), {
+        |_app: DrawApp, mut v: ui.View<DrawMsg>| brex.menu.draw(m, colors(), true, mut v)
+    })
+
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let texts: Vec<str> = []
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    for run in fb.runs {
+        let from = run.byte_off.to_u64()
+        texts.push(std.text.from_utf8_lossy(bytes[from..from + run.byte_len.to_u64()]))
+    }
+
+    let panel = ui.Id.root().child("brex_menu").child("brex_menu_line").child("brex_menu_panel")
+    Drawn { texts, panel: scene.rect_of(panel), list: scene.rect_of(panel.child("brex_menu_list")) }
+}
+
+test "the panel shows every heading, row and value, and where the file is, as placed" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Stdio.Capture } {
+        for density in [brex.look.Density.Compact, .Comfortable] {
+            let current = brex.settings.Current.load(.Some(FILE))
+            current.home = .Some("/home/u")
+            let m = Menu.new()
+            m.follow(current)
+            m.settings.look.density = density
+            m.open(WINDOW)
+
+            let shown = drawn(m, WINDOW)
+            for text in [
+                "Terminal", "Font", "System default", "Font size", "13", "Appearance", "Colors", "Omarchy theme",
+                "Look", "Tab names", "Program titles", "Splits", "Highlight the focused split",
+                "Dim the others", "Headers", "Closing", "Ask before closing", "Never",
+                "Closing the last tab", "Closes the session", "~/.config/brex/settings.toml",
+            ] {
+                assert shown.texts.contains(text)
+            }
+
+            let .Some(at) = place_of(m) else { assert false; return }
+            let .Some(panel) = shown.panel else { assert false; return }
+            let .Some(list) = shown.list else { assert false; return }
+            assert panel.x == at.panel.x && panel.y == at.panel.y && panel.w == at.panel.w && panel.h == at.panel.h
+            assert list.y == at.list_top && list.h == at.shown.to_f32() * at.row_h
+        }
+    }
+}
+
+test "the menu is drawn again for what it shows, the colors or the window changing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let current = loaded("")?
+        let m = opened()
+        m.follow(current)
+        assert m.stale(colors())
+        m.drawn(colors())
+
+        m.follow(current)
+        assert !m.stale(colors())
+        assert m.stale(brex.theme.Colors { kind: .Light, ..colors() })
+
+        m.resize((700.0, 500.0))
+        assert m.stale(colors())
+        m.drawn(colors())
+
+        current.settings.look.dim_splits = false
+        m.follow(current)
+        assert m.stale(colors())
+        assert values(m)[6u64] == "Off"
+    }
+}
+
+test "a menu opened again asks to be drawn, though nothing in it changed" {
+    provide { ui.WindowHost } {
+        let m = opened()
+        m.drawn(colors())
+        m.close()
+
+        m.open(WINDOW)
+
+        assert m.stale(colors())
+    }
+}
+
+priv fn typed(mut m: Menu, text: str) {
+    for byte in 0..text.len() {
+        let _ = m.feed(brex.input.decode(ui.engine.HostEvent {
+            kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: text.byte(byte).to_i32(), t_ns: 0u64,
+        }))
+    }
+}
+
+/// The families and "System default" as the open list has them, by name.
+priv fn listed(m: Menu) -> Vec<str> {
+    match m.panel {
+        .Some(panel) => match panel.fonts {
+            .Some(fonts) => names(fonts),
+            .None => [],
+        },
+        .None => [],
+    }
+}
+
+priv fn some_fonts() -> Vec<str> { ["Alpha Mono", "Beta Mono", "Gamma Code"] }
+
+/// A menu with the font list open and read.
+priv fn choosing_a_font(mut m: Menu) {
+    let _ = pressed(mut m, [ENTER])
+    m.set_fonts(.Some(some_fonts()))
+}
+
+test "Enter on Font opens the list, with System default first, and asks for the fonts once" {
+    let m = opened()
+    assert !m.wants_fonts()
+    let _ = pressed(mut m, [LEFT, RIGHT])
+    assert !m.wants_fonts()
+
+    let _ = pressed(mut m, [ENTER])
+    assert m.wants_fonts()
+    assert listed(m) == ["System default"]
+
+    m.set_fonts(.Some(some_fonts()))
+    assert !m.wants_fonts()
+    assert listed(m) == ["System default", "Alpha Mono", "Beta Mono", "Gamma Code"]
+}
+
+test "typing narrows the list, and Enter chooses a font and goes back" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let current = loaded("")?
+        let m = opened()
+        m.follow(current)
+        choosing_a_font(mut m)
+
+        typed(mut m, "MONOx")
+        assert listed(m).is_empty()
+        let _ = pressed(mut m, [ENTER, ui.engine.HOST_KEY_BACKSPACE])
+        assert listed(m) == ["Alpha Mono", "Beta Mono"]
+
+        assert !pressed(mut m, [DOWN, DOWN, DOWN, ENTER])
+        assert listed(m).is_empty()
+        assert values(m)[0u64] == "Beta Mono"
+        let _ = m.save(mut current)
+        assert current.settings.font == .Some("Beta Mono")
+
+        // The list opens on the font in use, and the first row gives the system's back.
+        choosing_a_font(mut m)
+        let _ = pressed(mut m, [UP, UP, ENTER])
+        let _ = m.save(mut current)
+        assert current.settings.font is .None
+        assert std.sys.Fs.read_text(FILE)? == "font = \"\"\n"
+    }
+}
+
+test "Escape in the font list goes back without choosing, and a click chooses" {
+    let m = opened()
+    choosing_a_font(mut m)
+    assert !pressed(mut m, [DOWN, ESCAPE])
+    assert listed(m).is_empty()
+    assert values(m)[0u64] == "System default"
+    assert pressed(mut m, [ESCAPE])
+
+    assert !press_row(mut m, 1u64, true)
+    m.set_fonts(.Some(some_fonts()))
+    let .Some(at) = place_of(m) else { assert false; return }
+    let _ = m.feed(down_at(at.panel.x + at.panel.w / 2.0, at.list_top + 2.5 * at.row_h))
+    assert listed(m).is_empty()
+    assert values(m)[0u64] == "Beta Mono"
+}
+
+test "fonts that can't be listed are said in the message line" {
+    let m = opened()
+    let _ = pressed(mut m, [ENTER])
+    m.set_fonts(.None)
+
+    assert !m.wants_fonts()
+    assert message(m) == "Can't list the fonts"
+    assert listed(m) == ["System default"]
+}
+
+test "the font list scrolls in the smallest windows, a row always showing" {
+    for density in [brex.look.Density.Compact, .Comfortable] {
+        let m = Menu.new()
+        m.settings.look.density = density
+        m.open((240.0, 140.0))
+        choosing_a_font(mut m)
+
+        for row in 0..4u64 {
+            let .Some(at) = place_of(m) else { assert false; return }
+            assert at.panel.y >= 0.0 && at.panel.y + at.panel.h <= 140.0
+            assert at.shown >= 1u64
+            assert row >= first_line(m) && row < first_line(m) + at.shown
+            let _ = pressed(mut m, [DOWN])
+        }
+        let _ = m.feed(wheel(false))
+        assert first_line(m) < 3u64
+    }
+}
+
+test "the font list draws its field, what is typed, and the fonts" {
+    provide { ui.WindowHost } {
+        let m = opened()
+        let _ = pressed(mut m, [ENTER])
+        let reading = drawn(m, WINDOW)
+        assert reading.texts.contains("System default") && reading.texts.contains("Reading the fonts…")
+        assert !reading.texts.contains("Font size")
+
+        m.set_fonts(.Some(some_fonts()))
+        typed(mut m, "mono")
+        let shown = drawn(m, WINDOW)
+        for text in ["mono", "Alpha Mono", "Beta Mono"] { assert shown.texts.contains(text) }
+        assert !shown.texts.contains("Gamma Code")
+    }
+}
