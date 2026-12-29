@@ -1,0 +1,1234 @@
+/// One session as the window follows it: its view, the blocks that show it, and the descriptors
+/// the window waits on.
+namespace brex.live
+
+/// The session we follow: where to connect, its label, its view, and the title shown.
+pub struct SessionState {
+    pub path: str,
+    pub session: str,
+    pub label: str,
+    pub view: brex.rex.SessionView,
+    pub shown: str,
+    pub after_end: bool = false, // opened by brex after another session ended
+}
+
+/// The view, shown blocks, and watches, followed together by one session's loop. Only this
+/// namespace can change the view, so every change is followed here.
+pub struct Live {
+    priv state: SessionState,
+    pub contents: brex.contents.Contents,
+    pub overlay: Option<brex.session_picker.OpenPicker> = .None,
+    priv watches: Watches,
+    priv refused: Vec<str> = [], // blocks left empty until the view changes
+    priv followed: Option<u64> = .None, // the view revision `refused` belongs to
+}
+
+pub fn Live.new(move state: SessionState) -> Live {
+    Live { state, contents: brex.contents.Contents.new(), watches: Watches.new() }
+}
+
+/// Closes the wakes, then the blocks whose streams they watch.
+pub fn Live.close(move live: Live) needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    live.watches.clear()
+    live.contents.close()
+}
+
+/// Watches the file descriptors the window waits on, closing old wakes before replacing them.
+pub struct Watches {
+    priv wakes: Vec<ui.FdWake>,
+    priv streams: Option<u64> = .None,
+}
+
+pub fn Watches.new() -> Watches {
+    Watches { wakes: [] }
+}
+
+priv fn Watches.replace(mut w: Watches, win: ui.Window, descriptors: Vec<i32>) needs { ui.WindowHost } {
+    w.clear()
+    for fd in descriptors {
+        if win.watch_fd(fd) is .Some(wake) { w.wakes.push(move wake) }
+    }
+}
+
+pub fn Watches.control(mut w: Watches, win: ui.Window, rex: brex.rex.Control) needs { ui.WindowHost } {
+    w.clear()
+    let fd = brex.rex.Control.descriptor(rex)
+    if win.watch_fd(fd) is .Some(wake) { w.wakes.push(move wake) }
+}
+
+pub fn Watches.clear(mut w: Watches) needs { ui.WindowHost } {
+    w.streams = .None
+    let old = std.mem.replace(mut w.wakes, [])
+    for wake in move old { wake.close() }
+}
+
+pub fn Watches.rearm(w: Watches) needs { ui.WindowHost } {
+    for wake in w.wakes { let _ = wake.rearm() }
+}
+
+pub enum Attempt {
+    Opened(brex.terminal.Terminal),
+    Retry(brex.rex.SessionView),
+    Unavailable,
+    Gone,
+    Failed(brex.rex.Error),
+}
+
+pub enum Refusal {
+    SessionLost,
+    Reread,
+    Other(brex.rex.Error),
+}
+
+priv enum SplitsStep {
+    Done,
+    Refresh(brex.rex.SessionView, Vec<str>),
+    Close,
+}
+
+/// Follows the view: ends when it has no blocks, opens blocks new to the active tab, keeps the
+/// rest, and watches the new descriptors. A refused block stays empty until the view changes;
+/// rereading a changed view tries again.
+pub fn Live.follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let revision = live.state.view.revision
+    let changed = match live.followed {
+        .Some(seen) => seen != revision,
+        .None => true,
+    }
+    if changed { forget_refused(mut live, revision) }
+
+    let again = true
+    while again {
+        if brex.layout.total_blocks(live.state.view) == 0u64 { return .Emptied }
+
+        // The name goes in before the tabs: the other order can scroll the strip too far.
+        update_name(live.state, mut win, mut live.contents)
+        let now = std.sys.Clock.now()
+        let (shown_count, missing) = brex.contents.Contents.follow(mut live.contents,
+            live.state.view, mut win, input.size(), now)
+        let only_one = shown_count == 1u64
+        again = false
+        for block in missing {
+            if live.refused.contains(block) { continue }
+            match move open(live.state.path, live.state.session, block.clone(), mut rex, mut win, input.font_size) {
+                .Opened(t) => live.contents.add(mut win, move t, now),
+                .Retry(seen) => {
+                    live.state.view = seen
+                    let seen_revision = live.state.view.revision
+                    forget_refused(mut live, seen_revision)
+                    again = true
+                    break
+                }
+                .Unavailable => {
+                    if only_one { return .Gone }
+                    live.refused.push(block.clone())
+                }
+                .Gone => return .Gone,
+                .Failed(err) => fail err,
+            }
+        }
+    }
+
+    update_title(mut live.state, mut win, mut live.contents)
+    match brex.contents.Contents.streams(live.contents, rex, live.watches.streams) {
+        .Some(stream) => {
+            let (version, descriptors) = stream
+            live.watches.replace(win, descriptors)
+            live.watches.streams = .Some(version)
+        }
+        .None => {}
+    }
+    .Continue
+}
+
+/// Takes Rex's events, rereads the view once when they are newer, and follows it.
+pub fn Live.catch_up(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    live.state.view = match sync_events(mut rex, live.state.session, live.state.view)? {
+        .Some(seen) => seen,
+        .None => return .Gone,
+    }
+    live.follow_view(mut win, mut rex, input, open)?
+}
+
+/// Reloads the view once when any control event in this batch is newer than it.
+priv fn sync_events(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView) -> Option<brex.rex.SessionView>
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let events = rex.events()?
+    let want = false
+    let gone = false
+    for event in events {
+        match event {
+            brex.rex.SessionEvent.ViewChanged { revision } => {
+                if revision > view.revision { want = true }
+            }
+            brex.rex.SessionEvent.Destroyed => { gone = true }
+        }
+    }
+    if gone { return .None }
+    if !want { return .Some(view.clone()) }
+    read_view(mut rex, session)?
+}
+
+/// Rereads the view, after something changed it, and follows it.
+pub fn Live.reread_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    match read_view(mut rex, live.state.session)? {
+        .None => .Gone,
+        .Some(seen) => {
+            live.state.view = seen
+            live.follow_view(mut win, mut rex, input, open)?
+        }
+    }
+}
+
+/// Sends what was typed to the terminals, loading and fitting them first unless the picker is open
+/// over them. A refused block rereads the view once and follows it.
+pub fn Live.send_typed(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
+    now: u64,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let step = if live.overlay is .Some(_) {
+        type_splits(mut live.contents, live.state.session, mut rex)?
+    } else {
+        load_splits(mut live.contents, live.state.session, mut rex, input, now)?
+    }
+
+    match step {
+        .Done => .Continue,
+        .Close => .Gone,
+        .Refresh(seen, blocks) => refresh_splits(mut live, mut win, mut rex, input, move seen, move blocks, open)?,
+    }
+}
+
+/// Applies a reread view, following it, and cancels any scrollbar drag the refused load interrupted.
+priv fn refresh_splits(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
+    move seen: brex.rex.SessionView, move blocks: Vec<str>,
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    live.state.view = seen
+    match live.follow_view(mut win, mut rex, input, open)? {
+        .Continue => {}
+        outcome => return outcome,
+    }
+    for block in blocks {
+        live.contents.with_splits(|mut splits: brex.splits.Splits| {
+            brex.splits.Splits.cancel_bar(mut splits, block)
+        })
+    }
+    .Continue
+}
+
+/// Reads what every program printed, stopping to draw now and then, and updates the title. When a
+/// program ended, watches only the control and rereads the view, which the next `catch_up` follows.
+/// `.None` means the session is gone.
+pub fn Live.read_output(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control) -> Option<brex.splits.Output>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { brex.rex.Error } {
+    let output = live.contents.read_output(mut rex, mut win, brex.window.FRAME_NS)?
+    if output.drained { live.watches.rearm() }
+    live.contents.read_names(mut rex, live.state.session, live.state.view, std.sys.Clock.now())?
+    update_title(mut live.state, mut win, mut live.contents)
+
+    if !output.ended.is_empty() {
+        live.watches.control(win, rex)
+        match read_view(mut rex, live.state.session)? {
+            .Some(seen) => { live.state.view = seen }
+            .None => return .None,
+        }
+    }
+    .Some(output)
+}
+
+priv fn forget_refused(mut live: Live, revision: u64) {
+    live.refused = []
+    live.followed = .Some(revision)
+}
+
+/// Loads, fits, and types in every shown terminal, rereading once for a vanished block.
+priv fn load_splits(mut contents: brex.contents.Contents, session: str, mut rex: brex.rex.Control,
+    input: brex.window.Input, now: u64) -> SplitsStep
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let refused = contents.load_and_type(mut rex, input.reported(), now)?
+    resolve_splits(move refused, session, mut rex)?
+}
+
+/// Sends queued keys in every shown terminal without loading or fitting, rereading once for a vanished block.
+priv fn type_splits(mut contents: brex.contents.Contents, session: str, mut rex: brex.rex.Control) -> SplitsStep
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let refused = contents.type_queued(mut rex)?
+    resolve_splits(move refused, session, mut rex)?
+}
+
+/// Turns load or typing refusals into a reread step.
+priv fn resolve_splits(move refused: Vec<brex.splits.LoadRefusal>, session: str, mut rex: brex.rex.Control) -> SplitsStep
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    if refused.is_empty() { return .Done }
+
+    let blocks: Vec<str> = []
+    let reread = false
+    for refusal in refused {
+        blocks.push(refusal.block.clone())
+        match classify_refusal(refusal.code, refusal.message) {
+            .SessionLost => return .Close,
+            .Reread => { reread = true }
+            .Other(err) => fail err,
+        }
+    }
+    if !reread { return .Done }
+
+    match read_view(mut rex, session)? {
+        .Some(view) => .Refresh(view, blocks),
+        .None => .Close,
+    }
+}
+
+/// Reads the session view, treating a destroyed session as gone instead of an error.
+priv fn read_view(mut rex: brex.rex.Control, session: str) -> Option<brex.rex.SessionView>
+    needs { std.sys.Net, std.sys.Random }
+    fails { brex.rex.Error } {
+    let view = try {
+        .Some(rex.view(session)?)
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            if code == "session_not_found" {
+                .None
+            } else {
+                fail brex.rex.Error.Refused { code, message }
+            }
+        }
+        e => fail e,
+    }
+    view
+}
+
+/// Classifies a refused Rex request: a lost session closes, a vanished or conflicting block
+/// rereads the view, and anything else fails the window.
+pub fn classify_refusal(code: str, message: str) -> Refusal {
+    if code == "session_not_found" { return Refusal.SessionLost }
+    if code == "not_found" || code == "conflict" { return Refusal.Reread }
+    return Refusal.Other(brex.rex.Error.Refused { code: code.clone(), message: message.clone() })
+}
+
+/// Opens a block, rereading the view if it vanished while opening.
+pub fn attempt_open(path: str, session: str, mut win: ui.Window, mut rex: brex.rex.Control, block: str,
+    faces: brex.terminal.StyleFaces, colors: brex.theme.Colors, size_pt: f32) -> Attempt
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    let opened: Option<brex.terminal.Terminal> = try {
+        brex.terminal.Terminal.open(path, mut win, mut rex, session, block, faces, colors, size_pt)?
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            match classify_refusal(code, message) {
+                .SessionLost => return Attempt.Gone,
+                .Reread => .None,
+                .Other(err) => return Attempt.Failed(err),
+            }
+        }
+        e => return Attempt.Failed(e),
+    }
+    match opened {
+        .Some(terminal) => return Attempt.Opened(move terminal),
+        .None => {}
+    }
+
+    let seen: Option<brex.rex.SessionView> = try {
+        read_view(mut rex, session)?
+    } catch {
+        e => return Attempt.Failed(e),
+    }
+    match seen {
+        .None => Attempt.Gone,
+        .Some(view) => {
+            if shows_terminal(view, block) {
+                Attempt.Unavailable
+            } else {
+                Attempt.Retry(view)
+            }
+        }
+    }
+}
+
+/// Whether the active tab still shows `block` as a terminal.
+priv fn shows_terminal(view: brex.rex.SessionView, block: str) -> bool {
+    let shown = brex.layout.shown(view, brex.contents.pane_rect((brex.window.OPEN_W, brex.window.OPEN_H)))
+    for placed in shown.blocks {
+        if placed.terminal && placed.block_id == block { return true }
+    }
+    false
+}
+
+/// Updates the session name and OS title.
+priv fn update_title(mut state: SessionState, mut win: ui.Window, mut contents: brex.contents.Contents)
+    needs { ui.WindowHost } {
+    update_name(state, mut win, mut contents)
+
+    let tab_name = contents.active_name(state.view) ?? return
+    let text = match title_text(state.label, state.view, tab_name) {
+        .Some(text) => text,
+        .None => return,
+    }
+    if text != state.shown {
+        state.shown = text.clone()
+        let _ = win.set_title(text)
+    }
+}
+
+/// Gives the bar the session's name and its measured width.
+priv fn update_name(state: SessionState, mut win: ui.Window, mut contents: brex.contents.Contents)
+    needs { ui.WindowHost } {
+    let name = session_name(state.label, state.view)
+    let name_text_w = win.measure_text(name, brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
+    brex.contents.Contents.set_name(mut contents, name, name_text_w)
+}
+
+/// The session's name: the view's label, falling back to the session label while unnamed.
+priv fn session_name(session_label: str, view: brex.rex.SessionView) -> str {
+    if view.label.is_empty() { session_label.clone() } else { view.label.clone() }
+}
+
+/// The title for the window, if the view has a focused block.
+priv fn title_text(session_label: str, view: brex.rex.SessionView, tab_name: str) -> Option<str> {
+    let focused = brex.layout.focus(view) ?? return .None
+    .Some(brex.layout.title(tab_name, session_name(session_label, view), focused))
+}
+
+/// Changes the view as a reread would, without following it.
+priv fn test_set_view(mut live: Live, move view: brex.rex.SessionView) {
+    live.state.view = view
+}
+
+priv fn test_watch_control(mut live: Live, win: ui.Window, rex: brex.rex.Control) needs { ui.WindowHost } {
+    live.watches.control(win, rex)
+}
+
+priv fn test_update_title(mut live: Live, mut win: ui.Window) needs { ui.WindowHost } {
+    update_title(mut live.state, mut win, mut live.contents)
+}
+
+namespace brex.rex
+
+test "an older view event leaves the view alone without rereading it" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, std.json.encode(view_of(9, "b1", brex.layout.TERMINAL, ["b1"])))])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.ViewChanged { revision: 3 })
+        c.events.push(SessionEvent.ViewChanged { revision: 5 })
+
+        let view = view_of(5, "b1", brex.layout.TERMINAL, ["b1"])
+        let seen = brex.live.sync_events(mut c, "s", view)?
+        assert seen is .Some(v) && v.revision == 5u64
+        assert c.next_id == 1u64
+    }
+}
+
+test "a batch of newer view events rereads the view once" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, std.json.encode(view_of(7, "b2", brex.layout.TERMINAL, ["b1", "b2"])))])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.ViewChanged { revision: 6 })
+        c.events.push(SessionEvent.ViewChanged { revision: 7 })
+
+        let view = view_of(5, "b1", brex.layout.TERMINAL, ["b1", "b2"])
+        let seen = brex.live.sync_events(mut c, "s", view)?
+        match seen {
+            .Some(v) => {
+                assert v.revision == 7u64
+                assert brex.layout.focus(v) is .Some(f) && f.block_id == "b2"
+            }
+            .None => { assert false }
+        }
+        assert c.next_id == 2u64
+    }
+}
+
+test "a destroyed event ends the view even without a newer revision" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.Destroyed)
+
+        let view = view_of(5, "b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.live.sync_events(mut c, "s", view)? is .None
+        assert c.next_id == 1u64
+    }
+}
+
+test "attaching another session drops a buffered destruction of the old one" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let (c, server) = test_replies([ok(1, "{\"view\":${target}}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(brex.rex.SessionEvent.Destroyed)
+
+        let outcome = c.switch_session(.Some("s"), "t", .None, .None)?
+        let view = match outcome {
+            brex.rex.SwitchOutcome.Switched(view) => view,
+            _ => { assert false; return },
+        }
+        assert brex.live.sync_events(mut c, "t", view)? is .Some(seen) && seen.label == "work"
+        assert c.next_id == 3u64
+    }
+}
+
+test "a followed session's destruction ends the view and marks the session list changed" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([gone_event("s")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        c.pull(mut poll)?
+
+        let view = view_of(5, "b1", brex.layout.TERMINAL, ["b1"])
+        assert brex.live.sync_events(mut c, "s", view)? is .None
+        assert c.take_sessions_changed()
+        assert !c.take_sessions_changed()
+        assert c.next_id == 1u64
+    }
+}
+
+test "a destroyed session reads as gone, while other read errors still fail" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            failed(1, "session_not_found", "gone"),
+            failed(2, "permission_denied", "no"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        assert brex.live.read_view(mut c, "s")? is .None
+        let code = try {
+            brex.live.read_view(mut c, "s")?
+            "read"
+        } catch {
+            Error.Refused { code, .. } => code,
+            Error.Io(_) => "io",
+            Error.Random(_) => "random",
+            Error.Json(_) => "json",
+            Error.Closed { .. } => "closed",
+            Error.Protocol(_) => "protocol",
+        }
+        assert code == "permission_denied"
+    }
+}
+
+test "a refused step 6 request rereads the view instead of ending brex" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let t = test_terminal("b", (4, 12))?
+        let win = ui.Window.headless(.Dark)
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+        let (c, server) = test_replies([
+
+            failed(1, "not_found", "closed"),
+            ok(2, std.json.encode(view_of(6, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let input = brex.window.Input.new((300.0, 160.0))
+        let _ = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b", |mut t: brex.terminal.Terminal| test_type(mut t, "x")))
+        let step = brex.live.load_splits(mut live.contents, live.state.session, mut c, input, 0u64)?
+        match step {
+            .Refresh(view, blocks) => {
+                assert view.revision == 6u64
+                assert brex.layout.focus(view) is .Some(f) && f.block_id == "b2"
+                assert blocks.len_linear() == 1u64 && blocks[0] == "b"
+            }
+            .Done | .Close => assert false,
+        }
+        assert c.next_id == 3u64
+    }
+}
+
+test "a refused open rereads for not_found and conflict, but ends on other errors" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            ok(1, std.json.encode(view_of(6, "b1", brex.layout.TERMINAL, ["b1"]))),
+            ok(2, std.json.encode(view_of(7, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
+            failed(3, "session_not_found", "gone"),
+            failed(4, "permission_denied", "no"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let missing = brex.live.read_view(mut c, "s")?
+        assert missing is .Some(v) && v.revision == 6u64
+        assert brex.layout.focus(missing ?? fail_test_view()) is .Some(f) && f.creator_name == brex.layout.TERMINAL && f.block_id == "b1"
+
+        let conflict = brex.live.read_view(mut c, "s")?
+        assert conflict is .Some(v) && v.revision == 7u64
+        let focused = brex.layout.focus(conflict ?? fail_test_view())
+        assert !(focused is .Some(f) && f.creator_name == brex.layout.TERMINAL && f.block_id == "b1")
+        assert c.next_id == 3u64
+
+        assert brex.live.read_view(mut c, "s")? is .None
+        let code = try {
+            brex.live.read_view(mut c, "s")?
+            "read"
+        } catch {
+            Error.Refused { code, .. } => code,
+            Error.Io(_) => "io",
+            Error.Random(_) => "random",
+            Error.Json(_) => "json",
+            Error.Closed { .. } => "closed",
+            Error.Protocol(_) => "protocol",
+        }
+        assert code == "permission_denied"
+        assert c.next_id == 5u64
+    }
+}
+
+test "a refused step 6 request maps conflict, session loss, and other errors" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let t = test_terminal("b", (4, 12))?
+        let win = ui.Window.headless(.Dark)
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+        let (c, server) = test_replies([
+            failed(1, "conflict", "moved"),
+            ok(2, std.json.encode(view_of(7, "b2", brex.layout.TERMINAL, ["b1", "b2"]))),
+            failed(3, "session_not_found", "gone"),
+            failed(4, "permission_denied", "no"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let input = brex.window.Input.new((300.0, 160.0))
+        let _ = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b", |mut t: brex.terminal.Terminal| test_type(mut t, "x")))
+        match brex.live.load_splits(mut live.contents, live.state.session, mut c, input, 0u64)? {
+            .Refresh(view, blocks) => {
+                assert view.revision == 7u64
+                assert blocks.len_linear() == 1u64 && blocks[0] == "b"
+            }
+            .Done | .Close => assert false,
+        }
+        let _ = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b", |mut t: brex.terminal.Terminal| test_type(mut t, "x")))
+        match brex.live.load_splits(mut live.contents, live.state.session, mut c, input, 0u64)? {
+            .Close => {}
+            .Done | .Refresh(_, _) => assert false,
+        }
+        let _ = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b", |mut t: brex.terminal.Terminal| test_type(mut t, "x")))
+        let code = try {
+            brex.live.load_splits(mut live.contents, live.state.session, mut c, input, 0u64)?
+            "step"
+        } catch {
+            Error.Refused { code, .. } => code,
+            Error.Io(_) => "io",
+            Error.Random(_) => "random",
+            Error.Json(_) => "json",
+            Error.Closed { .. } => "closed",
+            Error.Protocol(_) => "protocol",
+        }
+        assert code == "permission_denied"
+        assert c.next_id == 5u64
+    }
+}
+
+test "sending what was typed cancels a scrollbar drag in a block whose load was refused" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let t = test_terminal("b", (4, 12))?
+        let win = ui.Window.headless(.Dark)
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+        let (c, server) = test_replies([
+            failed(1, "not_found", "closed"),
+            ok(2, std.json.encode(view_of(2u64, "b", brex.layout.TERMINAL, ["b"]))),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        for n in 0..20 {
+            live.contents.with_splits(|mut splits: brex.splits.Splits| {
+                test_splits_feed(mut splits, "b", "line $n\r\n")
+            })
+        }
+        live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_open_older(mut splits, "b"))
+        let (gx, gy) = test_splits_bar_grab(live.contents.splits, "b")
+        let down = pointer_event(ui.engine.EV_DOWN, gx, gy)
+        live.contents.with_splits(|mut splits: brex.splits.Splits| {
+            brex.splits.Splits.feed_event(mut splits, mut win, down, (gx, gy), 0u64)
+        })
+        assert test_splits_bar_dragging(live.contents.splits, "b")
+        let _ = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b", |mut t: brex.terminal.Terminal| test_type(mut t, "x")))
+
+        let input = brex.window.Input.new((300.0, 160.0))
+        assert live.send_typed(mut win, mut c, input, 0u64, test_open)? is .Continue
+        assert !test_splits_bar_dragging(live.contents.splits, "b")
+        assert test_splits_bar_captured(live.contents.splits, "b")
+    }
+}
+
+test "the title names the tab and its places, and the session label when the view has none" {
+    let view = view_of(1, "b1", brex.layout.TERMINAL, ["b1"])
+    let program = "vim"
+    assert brex.live.title_text("fallback", view, program) is .Some(text) && text == "vim — dev · tab 1/1 · block 1/1"
+
+    let changed = view_of(2, "b1", brex.layout.TERMINAL, ["b1", "b2"])
+    assert brex.live.title_text("fallback", changed, program) is .Some(text) && text == "vim — dev · tab 1/1 · block 1/2"
+
+    let unnamed = SessionView {
+        revision: 1u64,
+        session_id: .Some("s"),
+        active_window_id: .Some("w1"),
+        windows: .Some([Window {
+            window_id: "w1",
+
+            label: "work",
+            focused_block_id: .Some("b1"),
+            layers: .Some([Layer { blocks: .Some([Block { block_id: .Some("b1"), creator_name: brex.layout.TERMINAL }]) }]),
+        }]),
+    }
+    assert brex.live.title_text("fallback", unnamed, "work") is .Some(text) && text == "work — fallback · tab 1/1 · block 1/1"
+}
+
+test "the session name follows the title, the program, and a switched session" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "session-name", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let t = test_terminal("b1", (24, 80))?
+
+        let view = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "fallback",
+            view,
+            shown: "",
+        }
+        let live = live_of_bar(mut win, move state, move t, (300.0, 160.0), empty_bar(300.0, 0.0))
+        defer live.contents.close()
+        brex.live.test_update_title(mut live, mut win)
+        let dev_w = win.measure_text("dev", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
+        let dev_drawn = bar_drawn(live.contents.tabs_bar)
+        assert dev_drawn.texts.contains("dev")
+        assert dev_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, dev_w, brex.tabbar.HEIGHT).name_w
+        assert dev_w > 0.0
+        assert brex.contents.Contents.needs_draw(live.contents)
+
+        test_clear_redraws(mut live, mut win, "b1")
+        let (rex, rex_peer) = test_replies([ok(1, "{\"title\":\"vim\"}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move rex_peer)
+        defer rex.close()
+        // The user's label, `work`, would name the tab before its title does.
+        let unlabelled = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let windows = unlabelled.windows ?? []
+        windows[0u64].label = ""
+        unlabelled.windows = .Some(move windows)
+        brex.live.test_set_view(mut live, move unlabelled)
+        let _ = brex.contents.Contents.follow(mut live.contents, live.state.view, mut win, (300.0, 160.0), 0u64)
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+        brex.contents.Contents.draw(mut live.contents, mut win, mut scene)
+        live.contents.read_names(mut rex, "s", live.state.view, 1u64)?
+        brex.live.test_update_title(mut live, mut win)
+        assert live.state.shown == "vim — dev · tab 1/1 · block 1/1"
+        let program_drawn = bar_drawn(live.contents.tabs_bar)
+        assert program_drawn.texts.contains("dev")
+        assert program_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, dev_w, brex.tabbar.HEIGHT).name_w
+
+        let switched = SessionView {
+            revision: 2u64,
+            session_id: .Some("t"),
+            label: "notes",
+            active_window_id: .Some("w2"),
+            windows: .Some([Window {
+                window_id: "w2",
+                label: "work",
+                focused_block_id: .Some("b2"),
+
+                layers: .Some([Layer {
+                    layer_id: .Some("l1"),
+                    kind: "tiled",
+                    state: "normal",
+                    blocks: .Some([Block { block_id: .Some("b2"), creator_name: brex.layout.TERMINAL }]),
+                }]),
+            }]),
+        }
+        let next = brex.live.SessionState {
+            path: "/other",
+            session: "t",
+            label: "fallback2",
+            view: switched,
+            shown: "",
+        }
+        let next_contents = contents_with_bar(empty_bar(300.0, 0.0))
+        defer next_contents.close()
+        brex.live.update_title(mut next, mut win, mut next_contents)
+        let notes_w = win.measure_text("notes", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
+        let notes_drawn = bar_drawn(next_contents.tabs_bar)
+        assert notes_drawn.texts.contains("notes")
+        assert notes_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, notes_w, brex.tabbar.HEIGHT).name_w
+        assert notes_w > dev_w
+        assert brex.contents.Contents.needs_draw(next_contents)
+
+        let unnamed = SessionView {
+            revision: 3u64,
+            session_id: .Some("u"),
+            label: "",
+            active_window_id: .None,
+            windows: .None,
+        }
+        test_clear_redraws(mut live, mut win, "b1")
+        let fallback = brex.live.SessionState {
+            path: "/other",
+            session: "u",
+            label: "scratch",
+            view: unnamed,
+            shown: "",
+        }
+        let fallback_contents = contents_with_bar(empty_bar(300.0, 0.0))
+        defer fallback_contents.close()
+        let scratch_w = win.measure_text("scratch", brex.terminal.FONT_SIZE, ui.FACE_MONO, "")
+        brex.live.update_title(mut fallback, mut win, mut fallback_contents)
+        let scratch_drawn = bar_drawn(fallback_contents.tabs_bar)
+        assert scratch_drawn.texts.contains("scratch")
+        assert scratch_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, scratch_w, brex.tabbar.HEIGHT).name_w
+        assert brex.contents.Contents.needs_draw(fallback_contents)
+    }
+}
+
+test "a follow with no stream change keeps the window watches, and following after control watches the streams again" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "watches keep", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let t = test_terminal("b", (24, 80))?
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer live.close()
+
+        assert live.follow_view(mut win, mut c, input, test_open)? is .Continue
+        assert live.watches.wakes.len() == 2u64
+        let kept = live.watches.wakes[0]
+        assert live.follow_view(mut win, mut c, input, test_open)? is .Continue
+        assert live.watches.wakes.len() == 2u64
+        assert kept.rearm()
+
+        brex.live.test_watch_control(mut live, win, c)
+        assert live.watches.wakes.len() == 1u64
+        assert live.follow_view(mut win, mut c, input, test_open)? is .Continue
+        assert live.watches.wakes.len() == 2u64
+    }
+}
+
+test "a swap moves the window watches to the new stream" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.open(300.0, 160.0, "watches", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+
+        let t = test_terminal("b1", (24, 80))?
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer live.close()
+
+        assert live.follow_view(mut win, mut c, input, test_open)? is .Continue
+        let old_fd = test_splits_stream_fd(live.contents.splits, "b1", c)
+        let old_wake = live.watches.wakes[0]
+
+        brex.live.test_set_view(mut live, view_of(2u64, "b2", brex.layout.TERMINAL, ["b2"]))
+        assert live.follow_view(mut win, mut c, input, test_open)? is .Continue
+        let new_fd = test_splits_stream_fd(live.contents.splits, "b2", c)
+        assert new_fd == old_fd
+        assert live.watches.wakes.len() == 2u64
+        assert !old_wake.rearm()
+    }
+}
+
+test "a label or active tab change redraws while the terminal stays" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let t = test_terminal("b1", (8, 20))?
+        let win = ui.Window.headless(.Dark)
+
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: two_tab_view("w1", TwoTabLabels { first: "work", second: "other" }),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer win.close()
+        defer live.close()
+
+        assert live.follow_view(mut win, mut c, input, gone_open)? is .Continue
+        test_clear_redraws(mut live, mut win, "b1")
+
+        brex.live.test_set_view(mut live, two_tab_view("w1", TwoTabLabels { first: "renamed", second: "other" }))
+        assert live.follow_view(mut win, mut c, input, gone_open)? is .Continue
+        assert brex.contents.Contents.needs_draw(live.contents)
+
+        test_clear_redraws(mut live, mut win, "b1")
+        assert live.follow_view(mut win, mut c, input, gone_open)? is .Continue
+        assert !brex.contents.Contents.needs_draw(live.contents)
+
+        brex.live.test_set_view(mut live, two_tab_view("w2", TwoTabLabels { first: "renamed", second: "other" }))
+        assert live.follow_view(mut win, mut c, input, gone_open)? is .Continue
+        assert brex.contents.Contents.needs_draw(live.contents)
+    }
+}
+
+test "following a swapped view opens its terminal and reveals the new active tab" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let labels: [str; 6] = ["tab 1", "tab 2", "tab 3", "tab 4", "tab 5", "tab 6"]
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let before = tabs_view_labels(1u64, "w1", ids, labels)
+        let bar = window_bar(before, 300.0, 0.0)
+        assert brex.tabbar.State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
+        assert bar_texts(bar).contains("tab 3")
+        assert !bar_texts(bar).contains("tab 2")
+
+        let t = test_terminal("b1", (8, 20))?
+        let win = ui.Window.headless(.Dark)
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: before,
+            shown: "",
+        }
+        let live = live_of_bar(mut win, move state, move t, (300.0, 160.0), move bar)
+        defer win.close()
+        defer live.contents.close()
+        brex.live.test_set_view(mut live, tabs_view_labels(2u64, "w6", ids, labels))
+
+        assert live.follow_view(mut win, mut c, input, test_open)? is .Continue
+        assert live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b6", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.block(t))) == .Some("b6")
+        assert bar_texts(live.contents.tabs_bar).contains("tab 4")
+        assert !bar_texts(live.contents.tabs_bar).contains("tab 3")
+    }
+}
+
+test "a view that shortens the name and switches tabs scrolls only as far as the new tab needs" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
+        let labels: [str; 6] = ["tab 1", "tab 2", "tab 3", "tab 4", "tab 5", "tab 6"]
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let t = test_terminal("b1", (8, 20))?
+        let win = ui.Window.open(400.0, 160.0, "name-and-tab", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+
+        let named_long = tabs_view_labels(1u64, "w1", ids, labels)
+        named_long.label = "a session with a very long name"
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: named_long,
+            shown: "",
+        }
+        let input = brex.window.Input.new((400.0, 160.0))
+        let live = live_of(mut win, move state, move t, (400.0, 160.0))
+        defer live.close()
+        test_resize_bar(mut live.contents, 400.0)
+        assert live.follow_view(mut win, mut c, input, sized_open)? is .Continue
+
+        let named_short = tabs_view_labels(2u64, "w5", ids, labels)
+        named_short.label = "x"
+        brex.live.test_set_view(mut live, named_short)
+        assert live.follow_view(mut win, mut c, input, sized_open)? is .Continue
+        assert live.contents.tabs_bar.first == 1u64
+    }
+}
+
+test "a refused block is not asked for again until the view changes" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+
+        let t = test_terminal("b1", (24, 80))?
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: split_view(1u64, "b1", "horizontal", ["b1", "b2"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer live.close()
+
+        assert live.follow_view(mut win, mut c, input, refuse_once_open)? is .Continue
+        assert live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b2", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.block(t))) is .None
+        assert live.follow_view(mut win, mut c, input, refuse_once_open)? is .Continue
+
+        brex.live.test_set_view(mut live, split_view(2u64, "b1", "horizontal", ["b1", "b2"]))
+        assert live.follow_view(mut win, mut c, input, refuse_once_open)? is .Gone
+    }
+}
+
+test "a tab whose only block is refused ends" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = brex.live.Live.new(move state)
+        defer live.close()
+
+        assert live.follow_view(mut win, mut c, input, refuse_open)? is .Gone
+    }
+}
+
+/// Opens block "b" against a server that answers with `replies`, and says how the attempt ended.
+priv fn attempt_on(replies: Vec<str>) -> str
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
+    fails { brex.rex.Error } {
+    let (c, server) = test_replies(replies)?
+    defer std.sys.Net.close_quiet(move server)
+    defer c.close()
+
+    let win = ui.Window.headless(.Dark)
+    defer win.close()
+    let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+
+    match brex.live.attempt_open("/nope", "s", mut win, mut c, "b", faces, brex.theme.builtin(), 12.0) {
+        .Opened(t) => { t.close(); "opened" }
+        .Retry(seen) => "retry at revision ${seen.revision}",
+        .Unavailable => "unavailable",
+        .Gone => "gone",
+        .Failed(err) => match err {
+            brex.rex.Error.Refused { code, message: _ } => "refused: $code",
+            _ => "failed",
+        },
+    }
+}
+
+/// What Rex answers when the ticket to open a block is refused with `code`.
+priv fn refused_ticket(code: str) -> Vec<str> {
+    [failed(1, code, "no")]
+}
+
+priv fn answer_view(move replies: Vec<str>, view: SessionView) -> Vec<str> {
+    replies.push(ok(2, std.json.encode(view)))
+    replies
+}
+
+test "a refused block that the view no longer has is tried again with the new view" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        for code in ["not_found", "conflict"] {
+            let newer = view_of(2u64, "other", brex.layout.TERMINAL, ["other"])
+            assert attempt_on(answer_view(refused_ticket(code), newer))? == "retry at revision 2"
+        }
+    }
+}
+
+test "a refused block that the view still has is unavailable" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let same = view_of(2u64, "b", brex.layout.TERMINAL, ["b"])
+        assert attempt_on(answer_view(refused_ticket("conflict"), same))? == "unavailable"
+    }
+}
+
+test "a block whose session is gone says the session is gone" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        assert attempt_on(refused_ticket("session_not_found"))? == "gone"
+
+        // The session ended between the refusal and the reread.
+        let replies = refused_ticket("not_found")
+        replies.push(failed(2, "session_not_found", "gone"))
+        assert attempt_on(replies)? == "gone"
+    }
+}
+
+test "any other error opening a block fails with it" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        assert attempt_on(refused_ticket("internal"))? == "refused: internal"
+
+        // A ticket reply that says nothing is an error that is no refusal.
+        assert attempt_on([ok(1, "{}")])? == "failed"
+
+        // The reread after a refusal fails too.
+        let replies = refused_ticket("not_found")
+        replies.push(failed(2, "internal", "no"))
+        assert attempt_on(replies)? == "refused: internal"
+    }
+}
+
+test "catching up with a newer view opens the new block and keeps the others" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, std.json.encode(split_view(2u64, "b1", "horizontal", ["b1", "b2"])))])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        c.events.push(SessionEvent.ViewChanged { revision: 2 })
+
+        let t = test_terminal("b1", (24, 80))?
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer live.close()
+
+        assert live.catch_up(mut win, mut c, input, sized_open)? is .Continue
+        assert live.state.view.revision == 2u64
+        assert live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b1", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.block(t))) == .Some("b1")
+        assert live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b2", |mut t: brex.terminal.Terminal| brex.terminal.Terminal.block(t))) == .Some("b2")
+    }
+}
+
+test "a session destroyed or no longer found ends catching up, rereading, and sending" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            failed(1, "session_not_found", "gone"),
+            failed(2, "session_not_found", "gone"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+
+        let t = test_terminal("b1", (24, 80))?
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let input = brex.window.Input.new((300.0, 160.0))
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer live.close()
+
+        assert live.reread_view(mut win, mut c, input, gone_open)? is .Gone
+        let _ = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b1", |mut t: brex.terminal.Terminal| test_type(mut t, "x")))
+        assert live.send_typed(mut win, mut c, input, 0u64, gone_open)? is .Gone
+        c.events.push(SessionEvent.Destroyed)
+        assert live.catch_up(mut win, mut c, input, gone_open)? is .Gone
+    }
+}
+
+test "a program that ends in a session no longer found leaves no output to show" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let (t, peer) = pass_terminal("b1", (24, 80))?
+        defer std.sys.Net.close_quiet(move peer)
+        program_ended(peer)
+        let win = ui.Window.open(300.0, 160.0, "ended session", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+            shown: "",
+        }
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer live.close()
+
+        let replies: Vec<Vec<str>> = [[failed(1, "session_not_found", "gone")]]
+        scope {
+            let srv: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                serve_replies(server, replies)?
+            }
+            let result: Result<Option<brex.splits.Output>, brex.rex.Error> = try live.read_output(mut win, mut c)
+            match std.tasks.Task.join<Vec<str>, std.sys.IoError>(move srv) {
+                .Ok(seen) => assert seen.len() == 1u64,
+                .Err(_) => assert false,
+            }
+            assert result? is .None
+        }
+    }
+}
