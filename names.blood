@@ -99,6 +99,7 @@ priv struct Facts {
 priv struct Report {
     mark: Mark,
     msg: Option<str> = .None,
+    updated_at: str = "",
 }
 
 /// A finished report that has been looked at, told from a newer one by its time.
@@ -162,15 +163,20 @@ priv fn given(text: Option<str>) -> Option<str> {
 /// The process's working directory, with the home directory written as `~`.
 priv fn folder_name(process: brex.rex.Process, home: Option<str>) -> Option<str> {
     let cwd = given(process.cwd) ?? return .None
+    .Some(under_home(cwd, home))
+}
+
+/// A directory with the home directory written as `~`.
+priv fn under_home(cwd: str, home: Option<str>) -> str {
     // A home of `/` would write every folder as under `~`.
     if home is .Some(dir) && dir.len() > 1u64 {
-        if cwd == dir { return .Some("~") }
+        if cwd == dir { return "~" }
         if cwd.starts_with("$dir/") {
             let below = cwd[dir.len()..cwd.len()]
-            return .Some(clean("~$below"))
+            return clean("~$below")
         }
     }
-    .Some(clean(cwd))
+    clean(cwd)
 }
 
 /// A program's title as we keep it, without the spaces around it, or none when nothing of it
@@ -289,6 +295,17 @@ priv struct Terminal {
     facts: Facts,
     folder: Option<str> = .None, // the last directory its program was seen in
     asked: bool = false,
+}
+
+/// What is known of one terminal, for the list of a tab's blocks.
+pub struct About {
+    /// The most telling first; empty while nothing is known to run.
+    pub programs: Vec<str>,
+    /// Its program's title, unless that program has ended.
+    pub title: Option<str>,
+    pub folder: Option<str>,
+    /// What its programs report, and when Rex got that report.
+    pub status: Option<(Mark, str)>,
 }
 
 /// What runs in one terminal, for its block's header.
@@ -454,16 +471,57 @@ pub fn Names.tabs(n: Names, view: brex.rex.SessionView) -> Vec<Named> {
 priv fn Names.report(n: Names, window: brex.rex.Window) -> Option<Report> {
     let best: Option<Report> = .None
     for block_id in brex.layout.window_terminals(window) {
-        let at = Names.find(n, block_id) ?? continue
-        for record in n.terminals[at].facts.records {
-            let mark = mark_of(record) ?? continue
-            if mark.over() && Names.was_seen(n, block_id, record) { continue }
-
-            let msg: Option<str> = if mark == .Blocked { kept_title(record.msg ?? "") } else { .None }
-            best = .Some(more_telling(best, Report { mark, msg }))
-        }
+        let next = Names.block_report(n, block_id) ?? continue
+        best = .Some(more_telling(best, next))
     }
     best
+}
+
+/// What one terminal reports, leaving out what was looked at.
+priv fn Names.block_report(n: Names, block_id: str) -> Option<Report> {
+    let at = Names.find(n, block_id) ?? return .None
+    let best: Option<Report> = .None
+    for record in n.terminals[at].facts.records {
+        let mark = mark_of(record) ?? continue
+        if mark.over() && Names.was_seen(n, block_id, record) { continue }
+
+        let msg: Option<str> = if mark == .Blocked { kept_title(record.msg ?? "") } else { .None }
+        best = .Some(more_telling(best, Report { mark, msg, updated_at: record.updated_at.clone() }))
+    }
+    best
+}
+
+/// What is known of one terminal, in any tab.
+pub fn Names.about(n: Names, block_id: str) -> Option<About> {
+    let at = Names.find(n, block_id) ?? return .None
+    let facts = n.terminals[at].facts
+    let process = facts.foreground.clone()
+    let folder = match process {
+        .Some(running) => folder_name(running, facts.home),
+        .None => Option<str>.None,
+    }
+    let title: Option<str> = if left_behind(facts) { .None } else { facts.title.clone() }
+    let report = Names.block_report(n, block_id)
+
+    .Some(About {
+        programs: match process {
+            .Some(running) => program_names(running),
+            .None => [],
+        },
+        title,
+        folder: match folder {
+            .Some(folder) => .Some(folder),
+            // The program ended: the folder it was last seen in.
+            .None => match n.terminals[at].folder {
+                .Some(cwd) => .Some(under_home(cwd, facts.home)),
+                .None => .None,
+            },
+        },
+        status: match report {
+            .Some(shown) => .Some((shown.mark, shown.updated_at.clone())),
+            .None => .None,
+        },
+    })
 }
 
 priv fn Names.was_seen(n: Names, block_id: str, record: brex.rex.ProgramRecord) -> bool {
@@ -982,6 +1040,25 @@ test "a blocked program's message is one clean line, cut when long, and dropped 
     report(mut n, "b1", saying("blocked", " \u{a0}\n "))
     assert name_shown(n, view) == "1"
     assert mark_shown(n, view) == .Some(.Blocked)
+}
+
+test "a block's folder is kept, with its home as `~`, after its program ended" {
+    let names = Names.new()
+    let facts = Facts {
+        foreground: .Some(brex.rex.Process { name: "nvim", cwd: .Some("/home/u/app") }),
+        home: .Some("/home/u"),
+    }
+    let ended = Facts { home: .Some("/home/u") }
+    names.terminals = [
+        Terminal { block_id: "runs", facts: move facts },
+        Terminal { block_id: "ended", facts: move ended, folder: .Some("/home/u/old") },
+    ]
+
+    let .Some(running) = Names.about(names, "runs") else { assert false }
+    assert running.folder == .Some("~/app") && running.programs == ["nvim"]
+    let .Some(gone) = Names.about(names, "ended") else { assert false }
+    assert gone.folder == .Some("~/old") && gone.programs.is_empty()
+    assert Names.about(names, "unknown") is .None
 }
 
 namespace brex.rex
