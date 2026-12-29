@@ -121,7 +121,7 @@ pub fn Contents.follow(mut c: Contents, view: brex.rex.SessionView, mut win: ui.
     let (shown_count, missing) = relayout(mut c, view, mut win, window, now)
     brex.names.Names.follow(mut c.names, view)
     note_first_terminal(mut c, view)
-    if brex.tabbar.State.update(mut c.tabs_bar, view) {
+    if brex.tabbar.State.update(mut c.tabs_bar, view, now, c.look.animations) {
         c.tabs_dirty = true
     }
     name_tabs(mut c, view)
@@ -190,6 +190,7 @@ pub fn Contents.set_look(mut c: Contents, look: brex.look.Look, view: brex.rex.S
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     // Any change to the settings shows its final state at once.
     brex.splits.Splits.end_animations(mut c.splits)
+    if brex.tabbar.State.end_slide(mut c.tabs_bar) { c.tabs_dirty = true }
     if look == c.look { return }
     c.look = look
     c.tabs_bar.sizes = brex.look.sizes(look.density)
@@ -246,7 +247,7 @@ pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Even
     now: u64) -> Heard needs { ui.WindowHost } {
     if event.raw.kind == ui.engine.EV_BLUR {
         brex.splits.Splits.set_focus(mut c.splits, mut win, false, now)
-        end_drag(mut c)
+        end_drag(mut c, now)
         brex.splits.Splits.release_headers(mut c.splits)
     }
     if event.raw.kind == ui.engine.EV_FOCUS {
@@ -259,11 +260,11 @@ pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Even
     }
     if dismisses { dismiss_popup(mut c) }
     if covered {
-        end_drag(mut c)
+        end_drag(mut c, now)
         brex.splits.Splits.release_headers(mut c.splits)
         return .Pass
     }
-    if take_escape(mut c, event.raw) { return .Done }
+    if take_escape(mut c, event.raw, now) { return .Done }
 
     match event.decoded {
         .Position { x, y } => {
@@ -286,17 +287,17 @@ pub fn Contents.tick(mut c: Contents, mut win: ui.Window, now: u64) needs { ui.W
     if brex.tabbar.State.tick(mut c.tabs_bar, now, dots) { c.tabs_dirty = true }
 }
 
-priv fn end_drag(mut c: Contents) {
-    if brex.tabbar.State.end_drag(mut c.tabs_bar) { c.tabs_dirty = true }
+priv fn end_drag(mut c: Contents, now: u64) {
+    if brex.tabbar.State.end_drag(mut c.tabs_bar, now, c.look.animations) { c.tabs_dirty = true }
 }
 
 /// Whether this key event is the Escape that puts a dragged tab back, or the rest of that press.
-priv fn take_escape(mut c: Contents, event: ui.engine.HostEvent) -> bool {
+priv fn take_escape(mut c: Contents, event: ui.engine.HostEvent, now: u64) -> bool {
     let key = event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_KEY_UP
     if !key || event.a != ui.engine.HOST_KEY_ESCAPE { return false }
 
     if brex.tabbar.State.dragging(c.tabs_bar) {
-        brex.tabbar.State.cancel_drag(mut c.tabs_bar)
+        brex.tabbar.State.cancel_drag(mut c.tabs_bar, now, c.look.animations)
         c.tabs_dirty = true
         c.escape_taken = true
         return true
@@ -351,7 +352,9 @@ pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.Loop
         let popup = brex.popup.Popup.wait_ms(c.popup, now) ?? blocks
         std.num.min(std.num.min(blocks, header), std.num.min(popup, std.num.min(bar, names)))
     }
-    std.num.min(other, brex.splits.Splits.animation_wait_ms(c.splits, now) ?? other)
+    let glide = brex.splits.Splits.animation_wait_ms(c.splits, now) ?? other
+    let slide = brex.tabbar.State.slide_wait_ms(c.tabs_bar, now) ?? other
+    std.num.min(other, std.num.min(glide, slide))
 }
 
 priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
@@ -371,9 +374,9 @@ priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window
 
 /// The one place that decides who owns a press, the moves after it and the release. The bar
 /// sees every event, to keep its hover.
-priv fn owner(mut c: Contents, kind: u32, button: ui.Button) -> Owner {
+priv fn owner(mut c: Contents, kind: u32, button: ui.Button, now: u64) -> Owner {
     let (x, y) = c.pointer
-    match brex.tabbar.State.pointer_event(mut c.tabs_bar, kind, button, x, y) {
+    match brex.tabbar.State.pointer_event(mut c.tabs_bar, kind, button, x, y, now, c.look.animations) {
         .Swallowed => bar_unless_held(c, kind, button),
         .Dragged { redraw, dropped } => {
             if redraw { c.tabs_dirty = true }
@@ -408,7 +411,7 @@ priv fn bar_unless_held(c: Contents, kind: u32, button: ui.Button) -> Owner {
 priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.HostEvent, now: u64)
     -> Heard needs { ui.WindowHost } {
     let button = ui.engine.button_from_mods(event.mods)
-    match owner(mut c, event.kind, button) {
+    match owner(mut c, event.kind, button, now) {
         .Bar(clicked) => match clicked {
             .Some(brex.tabbar.Clicked.Tab(window_id)) => .SelectTab(window_id),
             .Some(brex.tabbar.Clicked.Plus) => .NewTab,
@@ -562,6 +565,11 @@ priv fn test_set_bar_height(mut c: Contents, height: f32) {
     c.tabs_bar.sizes.bar_h = height
 }
 
+/// Keeps the tabs from sliding, so that they are drawn at their places and nothing wakes for them.
+priv fn test_stop_slides(mut c: Contents) {
+    c.look.animations = false
+}
+
 /// Sizes the bar alone, leaving the blocks and the need to draw as they were.
 priv fn test_resize_bar(mut c: Contents, width: f32) {
     let _ = brex.tabbar.State.resize(mut c.tabs_bar, width)
@@ -584,6 +592,10 @@ priv fn test_marks(c: brex.contents.Contents, view: SessionView) -> Vec<Option<b
 
 priv fn test_set_bar_height(mut c: brex.contents.Contents, height: f32) {
     brex.contents.test_set_bar_height(mut c, height)
+}
+
+priv fn test_stop_slides(mut c: brex.contents.Contents) {
+    brex.contents.test_stop_slides(mut c)
 }
 
 priv fn test_resize_bar(mut c: brex.contents.Contents, width: f32) {
@@ -1262,8 +1274,9 @@ test "a held tab keeps the wheel on the bar, and the loop wakes to scroll under 
         defer scene.close()
         let contents = contents_with_tabs(mut win, ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"])?
         defer contents.close()
-        // No terminal left to ask about, so only the drag sets the wait.
+        // No terminal left to ask about, and no slide, so only the drag sets the wait.
         test_forget_names(mut contents)
+        test_stop_slides(mut contents)
         let calm = brex.terminal.LoopWait { drained: true, changed: false }
         let idle = brex.contents.Contents.wait_ms(contents, false, calm, 250_000_000u64, 1_000u64)
 
@@ -1827,6 +1840,45 @@ test "splits glide in the tab on screen unless animations are off, and not for a
         moved.windows = .Some(move windows)
         moved.active_window_id = .Some("w2")
         let _ = brex.contents.Contents.follow(mut contents, moved, mut win, (400.0, 160.0), now)
+        assert test_wait(contents, now) != 16u64
+    }
+}
+
+test "tabs slide as the view reorders them, under a panel too, unless animations are off" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-slide", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let view = named_tabs_view("")
+        let swapped = named_tabs_view("")
+        let windows = swapped.windows ?? []
+        swapped.windows = .Some([windows[1u64].clone(), windows[0u64].clone()])
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let now = 1_000_000_000u64
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), now)
+        assert test_wait(contents, now) != 16u64
+
+        let _ = brex.contents.Contents.follow(mut contents, swapped, mut win, (300.0, 160.0), now)
+        assert test_wait(contents, now) == 16u64
+        assert brex.contents.Contents.wait_ms(contents, false, brex.terminal.LoopWait { drained: true, changed: false }, now, 1_000u64, .Some(500u64)) == 16u64
+        brex.contents.Contents.tick(mut contents, mut win, now + 200u64 * 1_000_000u64)
+        assert test_wait(contents, now + 200u64 * 1_000_000u64) != 16u64
+
+        // A new look or window width shows the final places at once.
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), now)
+        brex.contents.Contents.set_look(mut contents, brex.look.Look { density: .Comfortable }, view, mut win, (300.0, 160.0), false, now)
+        assert test_wait(contents, now) != 16u64
+        let _ = brex.contents.Contents.follow(mut contents, swapped, mut win, (300.0, 160.0), now)
+        assert test_wait(contents, now) == 16u64
+        brex.contents.Contents.resize(mut contents, swapped, mut win, (400.0, 160.0), false, now)
+        assert test_wait(contents, now) != 16u64
+
+        // Turning the setting off ends a slide and starts no more.
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), now)
+        assert test_wait(contents, now) == 16u64
+        brex.contents.Contents.set_look(mut contents, brex.look.Look { animations: false }, view, mut win, (300.0, 160.0), false, now)
+        assert test_wait(contents, now) != 16u64
+        let _ = brex.contents.Contents.follow(mut contents, swapped, mut win, (300.0, 160.0), now)
         assert test_wait(contents, now) != 16u64
     }
 }
