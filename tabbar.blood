@@ -39,8 +39,9 @@ priv const DRAG_SLOP: f32 = 5.0
 priv const EDGE_W: f32 = 24.0
 /// Time between the tabs the strip scrolls by under a dragged tab.
 priv const SCROLL_STEP_NS: u64 = 250_000_000
-/// Time between the steps a ring without progress turns by: 4 a second.
-priv const TURN_STEP_NS: u64 = 250_000_000
+/// Time between two frames of the working dots: under a thirtieth of a second, so that waking a
+/// little late still draws 30 a second.
+priv const DOT_FRAME_NS: u64 = 30_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 
 /// How much of the text's colour a folder keeps over the tab behind it.
@@ -114,9 +115,8 @@ pub struct State {
     sizes: brex.look.Sizes = brex.look.sizes(brex.look.DEFAULT),
     drag: Option<Drag> = .None,
     tabs_named: Vec<brex.names.Named> = [],
-    /// How far the rings without progress have turned, and when they last did.
-    turn: u64 = 0u64,
-    turned_at: Option<u64> = .None,
+    /// The time the working dots are drawn at.
+    dots_at: u64 = 0u64,
 }
 
 pub fn State.new() -> State { State {} }
@@ -324,27 +324,17 @@ pub fn State.end_drag(mut s: State) -> bool {
     moving
 }
 
-/// Lets time pass: scrolls the strip under a tab held near one of its ends, and turns the rings
-/// without progress. Returns whether the bar needs drawing.
+/// Lets time pass: scrolls the strip under a tab held near one of its ends, and moves the working
+/// dots. Returns whether the bar needs drawing.
 pub fn State.tick(mut s: State, now: u64) -> bool {
-    let turned = State.turn_rings(mut s, now)
+    let moved = State.move_dots(mut s, now)
     let scrolled = State.scroll_held(mut s, now)
-    turned || scrolled
+    moved || scrolled
 }
 
-priv fn State.turn_rings(mut s: State, now: u64) -> bool {
-    if !State.ring_turns(s) {
-        s.turned_at = .None
-        return false
-    }
-    let .Some(last) = s.turned_at else {
-        s.turned_at = .Some(now)
-        return false
-    }
-    if now < last + TURN_STEP_NS { return false }
-
-    s.turn = (s.turn + 1u64) % brex.icons.RING_TURNS
-    s.turned_at = .Some(now)
+priv fn State.move_dots(mut s: State, now: u64) -> bool {
+    if now < s.dots_at + DOT_FRAME_NS || !State.dots_shown(s) { return false }
+    s.dots_at = now
     true
 }
 
@@ -370,13 +360,13 @@ priv fn State.scroll_held(mut s: State, now: u64) -> bool {
     moved
 }
 
-/// How long the loop may wait before the strip has to scroll again or a ring has to turn, when
-/// either is going on.
+/// How long the loop may wait before the strip has to scroll again or the working dots have to
+/// move, when either is going on.
 pub fn State.wait_ms(s: State, now: u64) -> Option<u64> {
-    let turn = State.turn_wait_ms(s, now)
+    let dots = State.dots_wait_ms(s, now)
     let scroll = State.scroll_wait_ms(s, now)
-    let waited = scroll ?? return turn
-    .Some(std.num.min(waited, turn ?? waited))
+    let waited = scroll ?? return dots
+    .Some(std.num.min(waited, dots ?? waited))
 }
 
 priv fn State.scroll_wait_ms(s: State, now: u64) -> Option<u64> {
@@ -385,10 +375,9 @@ priv fn State.scroll_wait_ms(s: State, now: u64) -> Option<u64> {
     .Some(ms_until(at, now))
 }
 
-priv fn State.turn_wait_ms(s: State, now: u64) -> Option<u64> {
-    if !State.ring_turns(s) { return .None }
-    let last = s.turned_at ?? now
-    .Some(ms_until(last + TURN_STEP_NS, now))
+priv fn State.dots_wait_ms(s: State, now: u64) -> Option<u64> {
+    if !State.dots_shown(s) { return .None }
+    .Some(ms_until(s.dots_at + DOT_FRAME_NS, now))
 }
 
 /// The milliseconds the loop may wait from `now` without passing `at`.
@@ -397,8 +386,8 @@ pub fn ms_until(at: u64, now: u64) -> u64 {
     (at - now + NS_PER_MS - 1u64) / NS_PER_MS
 }
 
-/// Whether a ring without progress is on the visible part of the strip.
-priv fn State.ring_turns(s: State) -> bool {
+/// Whether working dots are on the visible part of the strip.
+priv fn State.dots_shown(s: State) -> bool {
     let m = State.metrics(s)
     let mark_at = m.tab_w - s.sizes.tab_gap - s.sizes.tab_pad - s.sizes.status
     for place in m.first..s.tabs.len() {
@@ -673,7 +662,7 @@ priv struct TabStyles {
     active_names: NameStyles,
     quiet_names: NameStyles,
     font: ui.Font,
-    turn: u64,
+    dots_at: u64,
 }
 
 /// The styles of a name in `color` on a tab filled with `behind`.
@@ -685,7 +674,7 @@ priv fn name_styles<Msg>(color: ui.Color, behind: ui.Color, font: ui.Font, mut v
     }
 }
 
-priv fn tab_styles<Msg>(sizes: brex.look.Sizes, p: Palette, font: ui.Font, turn: u64, mut v: ui.View<Msg>) -> TabStyles {
+priv fn tab_styles<Msg>(sizes: brex.look.Sizes, p: Palette, font: ui.Font, dots_at: u64, mut v: ui.View<Msg>) -> TabStyles {
     let base = ui.Style { clip_children: true, ..ui.Style.plain().with_pad_xy(sizes.tab_pad, 0.0) }
     TabStyles {
         plain: v.style(base),
@@ -694,7 +683,7 @@ priv fn tab_styles<Msg>(sizes: brex.look.Sizes, p: Palette, font: ui.Font, turn:
         active_names: name_styles(p.fg, p.active, font, mut v),
         quiet_names: name_styles(p.quiet_fg, p.track, font, mut v),
         font,
-        turn,
+        dots_at,
     }
 }
 
@@ -778,7 +767,7 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
     let sizes = state.sizes
     let m = State.metrics(state)
     let viewport = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
-    let styles = tab_styles(sizes, p, font, state.turn, mut v)
+    let styles = tab_styles(sizes, p, font, state.dots_at, mut v)
     let slot_w = ui.Sizing.Fixed { pt: m.tab_w }
 
     v.stack("brex_tab_viewport", ui.Box {
@@ -845,7 +834,7 @@ priv fn draw_tab<Msg>(named: brex.names.Named, look: Look, sizes: brex.look.Size
         if named.status is .Some(mark) {
             let left = width - sizes.tab_pad - sizes.status
             let top = (sizes.tab_h - sizes.status) / 2.0
-            brex.icons.draw_status(mark, left, top, sizes.status, styles.turn, p.mark, p.line, colors, mut v)
+            brex.icons.draw_status(mark, left, top, sizes.status, styles.dots_at, p.mark, p.line, colors, mut v)
         }
         brex.icons.draw(named.programs, sizes.badge, p.fg, p.bg, colors, mut v)
         v.spacer("brex_tab_icon_gap", ui.Sizing.Fixed { pt: sizes.badge_gap }, ui.Sizing.Fill)
@@ -2288,20 +2277,13 @@ priv fn Drawn.within(d: Drawn, r: ui.Rect, color: ui.Color) -> Vec<[f32; 4]> {
     out
 }
 
-/// The quads of `color` in the first tab's mark.
-priv fn mark_dots(bar: State, colors: brex.theme.Colors, color: ui.Color) -> Vec<[f32; 4]> needs { ui.WindowHost } {
-    let sizes = bar.sizes
-    let out = drawn(bar, 600.0, colors)
-    out.within(mark_square(out.tabs[0u64], sizes), color)
-}
-
 test "each mark is drawn at its tab's end in its color, in both densities" {
     provide { ui.WindowHost } {
         let accent = ui.Color.srgb(10u8, 20u8, 200u8, 1.0)
         let colors = accented(accent)
         for density in [brex.look.Density.Compact, brex.look.Density.Comfortable] {
             let sizes = brex.look.sizes(density)
-            for (status, color) in [(brex.names.Mark.Working { progress: .None }, accent), (.Blocked, colors.ansi(3u64)),
+            for (status, color) in [(brex.names.Mark.Working { progress: .Some(100u64) }, accent), (.Blocked, colors.ansi(3u64)),
                 (.Done, colors.ansi(2u64)), (.Error, colors.ansi(1u64))] {
                 let out = drawn(marked(density, status), 600.0, colors.clone())
                 assert out.within(mark_square(out.tabs[0u64], sizes), color).len() > 8u64
@@ -2352,20 +2334,58 @@ test "a working ring fills as far as the program says" {
     }
 }
 
-test "a ring without progress turns 4 times a second at most, and only it wakes the bar" {
+/// Each quad in the first tab's mark, with its fill, in a bar whose accent is `accent`.
+priv fn mark_quads(bar: State, accent: ui.Color) -> Vec<([f32; 4], [f16; 4])> needs { ui.WindowHost } {
+    let out = drawn(bar, 600.0, accented(accent))
+    let square = mark_square(out.tabs[0u64], bar.sizes)
+    let quads: Vec<([f32; 4], [f16; 4])> = []
+    for (rect, fill, _, _) in out.quads {
+        let across = rect[0u64] >= square.x - 0.01 && rect[0u64] + rect[2u64] <= square.x + square.w + 0.01
+        let down = rect[1u64] >= square.y - 0.01 && rect[1u64] + rect[3u64] <= square.y + square.h + 0.01
+        if across && down { quads.push((rect, fill)) }
+    }
+    quads
+}
+
+test "a tab that says no progress shows three dots in a row, in both densities" {
     provide { ui.WindowHost } {
         let accent = ui.Color.srgb(10u8, 20u8, 200u8, 1.0)
-        let colors = accented(accent)
-        let bar = marked(brex.look.DEFAULT, .Working { progress: .None })
-        let first = mark_dots(bar, colors.clone(), accent)
-        assert first.len() < 48u64
+        for density in [brex.look.Density.Compact, .Comfortable] {
+            let quads = mark_quads(marked(density, .Working { progress: .None }), accent)
+            assert quads.len() == 3u64
+            let first = quads[0u64].0
+            for i in 0u64..3u64 {
+                let rect = quads[i].0
+                assert rect[2u64] == rect[3u64] && rect[1u64] == first[1u64] && rect[2u64] == first[2u64]
+                assert (rect[0u64] - first[0u64] - i.to_f32() * 4.0).abs() < 0.01
+            }
+        }
+    }
+}
 
-        assert !State.tick(mut bar, 1_000_000_000u64)
-        assert State.wait_ms(bar, 1_000_000_000u64) == .Some(250u64)
-        assert !State.tick(mut bar, 1_249_999_999u64)
-        assert State.tick(mut bar, 1_250_000_000u64)
-        assert mark_dots(bar, colors.clone(), accent) != first
-        assert State.wait_ms(bar, 1_300_000_000u64) == .Some(200u64)
+test "a late tick draws the dots where the clock says, however many frames were missed" {
+    provide { ui.WindowHost } {
+        let accent = ui.Color.srgb(10u8, 20u8, 200u8, 1.0)
+        let bar = marked(brex.look.DEFAULT, .Working { progress: .None })
+        assert State.tick(mut bar, 1_200_000_000u64)
+
+        // 0.3 s into the third cycle: the first dot at its peak, the second on its way up.
+        assert State.tick(mut bar, 2_700_000_000u64)
+        let quads = mark_quads(bar, accent)
+        for (i, opacity) in [(0u64, 1.0f32), (1u64, 0.5), (2u64, 0.3333)] {
+            assert same_ink(quads[i].1, ui.Color { a: opacity, ..accent })
+        }
+    }
+}
+
+test "the dots ask for 30 frames a second at least, and only they wake the bar" {
+    provide { ui.WindowHost } {
+        let bar = marked(brex.look.DEFAULT, .Working { progress: .None })
+        assert State.tick(mut bar, 1_000_000_000u64)
+        assert State.wait_ms(bar, 1_000_000_000u64) == .Some(30u64)
+        assert !State.tick(mut bar, 1_029_999_999u64)
+        assert State.tick(mut bar, 1_030_000_000u64)
+        assert State.wait_ms(bar, 1_040_000_000u64) == .Some(20u64)
 
         for still in [brex.names.Mark.Working { progress: .Some(40u64) }, .Blocked, .Done, .Error] {
             let other = marked(brex.look.DEFAULT, still)
@@ -2375,17 +2395,17 @@ test "a ring without progress turns 4 times a second at most, and only it wakes 
     }
 }
 
-test "a ring scrolled out of the strip doesn't turn" {
+test "working dots scrolled out of the strip ask for no wait" {
     let bar = bar_for(view_of(.Some(0u64), ["0", "1", "2", "3", "4", "5", "6", "7"]), 300.0, 0.0)
     let last = running("w7", "a", "vim")
     last.status = .Some(.Working { progress: .None })
     let _ = State.set_tab_names(mut bar, [last])
-    assert !State.tick(mut bar, 0u64) && !State.tick(mut bar, 1_000_000_000u64)
+    assert !State.tick(mut bar, 1_000_000_000u64)
     assert State.wait_ms(bar, 1_000_000_000u64) is .None
 
     let _ = State.scroll(mut bar, 8i64)
-    assert !State.tick(mut bar, 2_000_000_000u64)
-    assert State.tick(mut bar, 3_000_000_000u64)
+    assert State.tick(mut bar, 2_000_000_000u64)
+    assert State.wait_ms(bar, 2_000_000_000u64) == .Some(30u64)
 }
 
 test "the session's name is bold, after an icon" {

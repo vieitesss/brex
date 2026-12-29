@@ -30,12 +30,22 @@ priv const STAR_SIZE: f32 = 14.0
 priv const STROKE: f32 = 1.4
 priv const DOT_GAP: f32 = 0.5
 
-/// The dots of a whole ring, the first at the top and the rest clockwise, and how many the ring
-/// without progress has, the others being its gap.
+/// The dots of a whole ring, the first at the top and the rest clockwise.
 priv const RING_DOTS: u64 = 48u64
-priv const OPEN_DOTS: u64 = 36u64
-/// The turns a ring without progress goes through before it is back where it began.
-pub const RING_TURNS: u64 = 8u64
+
+/// The working dots, in a row. The distance between two centres is whole, so that all three fall
+/// on the pixels the same way.
+priv const DOTS: u64 = 3u64
+priv const DOT_SIZE: f32 = 2.5
+priv const DOT_PITCH: f32 = 4.0
+
+/// The dots' timing, as the Mac client has it: in each cycle every dot pulses once, each starting
+/// a delay after the one to its left.
+priv const CYCLE_NS: u64 = 1_200_000_000
+priv const PULSE_NS: u64 = 600_000_000
+priv const DELAY_NS: u64 = 200_000_000
+/// The opacity of a dot at rest; at the peak of its pulse it is opaque.
+priv const REST_OPACITY: f32 = 0.33333334
 
 priv const TAU: f32 = 6.2831853
 
@@ -208,11 +218,11 @@ pub fn draw_session<Msg>(side: f32, fg: ui.Color, fill: ui.Color, mut v: ui.View
     })
 }
 
-/// Draws a tab's status mark in a square `side` points wide at `left` and `top`: a ring while
-/// it works, turned `turn` steps when it says no progress, a warning triangle while it waits for
-/// you, and a circled check or cross for done and failed. `track` is the part of a ring that is
-/// yet to fill.
-pub fn draw_status<Msg>(mark: brex.names.Mark, left: f32, top: f32, side: f32, turn: u64, accent: ui.Color,
+/// Draws a tab's status mark in a square `side` points wide at `left` and `top`: while it works, a
+/// ring that fills, or three pulsing dots as they are at the time `now` when it says no progress; a
+/// warning triangle while it waits for you; and a circled check or cross for done and failed.
+/// `track` is the part of a ring that is yet to fill.
+pub fn draw_status<Msg>(mark: brex.names.Mark, left: f32, top: f32, side: f32, now: u64, accent: ui.Color,
     track: ui.Color, colors: brex.theme.Colors, mut v: ui.View<Msg>) {
     let square = Square { left: left + STROKE / 2.0, top: top + STROKE / 2.0, span: side - STROKE }
     let whole = Ring { center: square.at(0.5, 0.5), radius: square.span / 2.0 }
@@ -220,10 +230,10 @@ pub fn draw_status<Msg>(mark: brex.names.Mark, left: f32, top: f32, side: f32, t
     match mark {
         .Working { progress } => match progress {
             .Some(done) => {
-                draw_ring(whole, 0u64, RING_DOTS, track, mut v)
-                draw_ring(whole, 0u64, done * RING_DOTS / brex.names.PROGRESS_WHOLE, accent, mut v)
+                draw_ring(whole, RING_DOTS, track, mut v)
+                draw_ring(whole, done * RING_DOTS / brex.names.PROGRESS_WHOLE, accent, mut v)
             }
-            .None => draw_ring(whole, turn * (RING_DOTS / RING_TURNS), OPEN_DOTS, accent, mut v),
+            .None => draw_working((left + side / 2.0, top + side / 2.0), now, accent, mut v),
         },
         .Blocked => {
             let color = colors.ansi(YELLOW)
@@ -235,13 +245,13 @@ pub fn draw_status<Msg>(mark: brex.names.Mark, left: f32, top: f32, side: f32, t
         }
         .Done => {
             let color = colors.ansi(GREEN)
-            draw_ring(whole, 0u64, RING_DOTS, color, mut v)
+            draw_ring(whole, RING_DOTS, color, mut v)
             line(square.at(0.28, 0.52), square.at(0.44, 0.68), color, mut v)
             line(square.at(0.44, 0.68), square.at(0.72, 0.34), color, mut v)
         }
         .Error => {
             let color = colors.ansi(RED)
-            draw_ring(whole, 0u64, RING_DOTS, color, mut v)
+            draw_ring(whole, RING_DOTS, color, mut v)
             line(square.at(0.33, 0.33), square.at(0.67, 0.67), color, mut v)
             line(square.at(0.67, 0.33), square.at(0.33, 0.67), color, mut v)
         }
@@ -267,14 +277,35 @@ priv struct Ring {
     radius: f32,
 }
 
-/// `count` dots of the ring, clockwise from the `from`th past the top.
-priv fn draw_ring<Msg>(ring: Ring, from: u64, count: u64, color: ui.Color, mut v: ui.View<Msg>) {
-    for i in from..from + count {
-        let angle = (i % RING_DOTS).to_f32() * TAU / RING_DOTS.to_f32()
+/// `count` dots of the ring, clockwise from the top.
+priv fn draw_ring<Msg>(ring: Ring, count: u64, color: ui.Color, mut v: ui.View<Msg>) {
+    for i in 0u64..count {
+        let angle = i.to_f32() * TAU / RING_DOTS.to_f32()
         let x = ring.center.0 + ring.radius * std.f32.sin(angle)
         let y = ring.center.1 - ring.radius * std.f32.cos(angle)
         dot((x, y), color, mut v)
     }
+}
+
+/// The three working dots around `center`, each as bright as its pulse is at the time `now`.
+priv fn draw_working<Msg>(center: (f32, f32), now: u64, color: ui.Color, mut v: ui.View<Msg>) {
+    let first = center.0 - DOT_PITCH * (DOTS - 1u64).to_f32() / 2.0
+    for i in 0u64..DOTS {
+        let x = first + DOT_PITCH * i.to_f32()
+        let at = ui.Rect.new(x - DOT_SIZE / 2.0, center.1 - DOT_SIZE / 2.0, DOT_SIZE, DOT_SIZE)
+        let opacity = REST_OPACITY + (1.0 - REST_OPACITY) * dot_level(now, i)
+        solid(at, DOT_SIZE / 2.0, ui.Color { a: color.a * opacity, ..color }, mut v)
+    }
+}
+
+/// How far into its pulse's brightness the `dot`th working dot is at the time `now`, from 0 at
+/// rest to 1 at the peak: a raised cosine.
+priv fn dot_level(now: u64, dot: u64) -> f32 {
+    let since = (now % CYCLE_NS + CYCLE_NS - dot * DELAY_NS) % CYCLE_NS
+    if since >= PULSE_NS { return 0.0 }
+
+    let part = since.to_f32() / PULSE_NS.to_f32()
+    (1.0 - std.f32.cos(part * TAU)) / 2.0
 }
 
 /// A straight line between two points, both ends included.
@@ -357,4 +388,21 @@ test "the icon's ink is the one of the theme's two that stands out more" {
         assert ink_on(pale, fg, bg) == black
         assert ink_on(deep, fg, bg) == white
     }
+}
+
+test "a dot rests, rises to its peak half way through its pulse, and rests again" {
+    for (ms, level) in [(0u64, 0.0f32), (150u64, 0.5), (300u64, 1.0), (450u64, 0.5), (600u64, 0.0), (900u64, 0.0),
+        (1_199u64, 0.0), (1_500u64, 1.0)] {
+        assert (dot_level(ms * 1_000_000u64, 0u64) - level).abs() < 0.001
+    }
+}
+
+test "each dot pulses 0.2 s after the one to its left" {
+    for dot in 0u64..DOTS {
+        let after = dot * 200_000_000u64
+        assert dot_level(after, dot) < 0.001
+        assert (dot_level(after + 300_000_000u64, dot) - 1.0).abs() < 0.001
+    }
+    // The last is still in its pulse when the next cycle starts.
+    assert (dot_level(1_500_000_000u64, 2u64) - dot_level(300_000_000u64, 2u64)).abs() < 0.001
 }

@@ -57,7 +57,7 @@ right end:
 
 | Report | Mark | Color |
 |---|---|---|
-| working | an open ring that turns; with progress, a ring filled that far | the accent (a strong gray without one) |
+| working | three dots in a row that pulse one after another; with progress, a ring filled that far | the accent (a strong gray without one) |
 | blocked | a warning triangle | slot 3, yellow |
 | done | a check in a circle | slot 2, green |
 | error | a cross in a circle | slot 1, red |
@@ -94,7 +94,7 @@ Preconditions:
 - **Program ends.** Run `$d key exit -k Return`, then `$d title`: `tab 1/1`.
 - **Start on a tab.** Press ctrl+shift+t once more, then run `$d close` and `$d open -s alpha -w 1`. The title says `tab 1/2`.
 - **Icons.** Run `$d key "exec -a claude sleep 60" -k Return` in one tab and `$d key "exec -a nvim sleep 60" -k Return` in another, then `$d shot icons`. The first has a red square with `*`, the second a blue one with `< >`, and a shell's is magenta with `>_`.
-- **Status.** A report is an escape the shell can print: `$d key "printf '\\033]7501;state=blocked:msg=aGVsbG8=\\a'" -k Return`. Fields are separated by `:`, `msg` is base64, and `id=NAME` gives a record of its own. `done` and `error` go at once on the tab you're typing in, so report them into a background tab with `$d rex send` as under *Name of a background tab*, or from the shown one after a delay: `sleep 2; printf ...`, then switch away. `$d rex api call com.superlogical.terminal.program_status '{"session_id":"SESSION","block_id":"BLOCK"}'` shows what Rex holds. `state=working` turns, `state=working:progress=40` fills two fifths, and `printf '\033c'` clears every record.
+- **Status.** A report is an escape the shell can print: `$d key "printf '\\033]7501;state=blocked:msg=aGVsbG8=\\a'" -k Return`. Fields are separated by `:`, `msg` is base64, and `id=NAME` gives a record of its own. `done` and `error` go at once on the tab you're typing in, so report them into a background tab with `$d rex send` as under *Name of a background tab*, or from the shown one after a delay: `sleep 2; printf ...`, then switch away. `$d rex api call com.superlogical.terminal.program_status '{"session_id":"SESSION","block_id":"BLOCK"}'` shows what Rex holds. `state=working` pulses, `state=working:progress=40` fills two fifths, and `printf '\033c'` clears every record.
 - **Themes.** Copy a `colors.toml` from `/usr/share/omarchy/themes/NAME/` to `/tmp/brex-verify-$UID/$RUN/home/.local/state/omarchy/current/theme/`, then `$d close` and `$d open -s alpha`. With no file, brex uses its own dark colors.
 - **Unknown tab.** Run `$d close`, then `$d open -s alpha -w 9`. It exits 1 and lists the tabs there are.
 - **Names.** In a new session, `$d title` starts with `zsh` and the folder. `$d key "vi notes" -k Return` makes it start with `vi`. For a title that goes away with its program, run `$d key "sh -c 'printf \"\033]0;fix the login\007\"; sleep 4'" -k Return`: the title starts with `fix the login`, and after four seconds with `zsh` again.
