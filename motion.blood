@@ -1,0 +1,502 @@
+/// What brex animates: the clock the focus fade and a movement share, and where each block is
+/// drawn while splits open, close or zoom.
+namespace brex.splits
+
+/// How long a movement takes, and the time between an animation's frames.
+priv const MOTION_NS: u64 = 220_000_000
+priv const ANIMATION_FRAME_NS: u64 = 16_000_000
+
+/// The time an animation runs, and the moment of the last frame drawn of it.
+@derive(Copy)
+priv struct Timeline {
+    started: u64,
+    stepped: u64,
+    length: u64,
+}
+
+priv fn timeline(now: u64, length: u64) -> Timeline { Timeline { started: now, stepped: now, length } }
+
+/// How far along the frame drawn last is, from 0 to 1: fast at first and then slower.
+priv fn progress(t: Timeline) -> f32 {
+    let left = 1.0 - (t.stepped - t.started).to_f32() / t.length.to_f32()
+    1.0 - left * left
+}
+
+/// Moves on to `now`. Returns whether it still runs, and whether a frame is due. It follows the
+/// clock, so a late step lands where an earlier one would have led.
+priv fn advance(mut t: Timeline, now: u64) -> (bool, bool) {
+    if now >= t.started + t.length { return (false, true) }
+
+    let due = now >= t.stepped + ANIMATION_FRAME_NS
+    if due { t.stepped = now }
+    (true, due)
+}
+
+/// How long the loop may wait before the next frame.
+priv fn next_frame_ms(t: Timeline, now: u64) -> u64 {
+    let at = std.num.min(t.stepped + ANIMATION_FRAME_NS, t.started + t.length)
+    brex.tabbar.ms_until(at, now)
+}
+
+/// Blocks on their way to the places a split that opened, closed or zoomed gave them. A block's
+/// frame is its content with the header above it.
+priv struct Motion {
+    time: Timeline,
+    /// Where each moving block's frame started.
+    from: Vec<(str, brex.terminal.Rect)>,
+    /// The block zooming in or out, drawn over the others of its layer.
+    front: Option<str>,
+}
+
+priv fn zoomed(slots: Vec<Slot>) -> Option<str> {
+    for i in 0u64..slots.len_linear() {
+        if slots[i].shown.zoomed { return .Some(slots[i].shown.block_id.clone()) }
+    }
+    .None
+}
+
+priv fn same_frames(old: Vec<Slot>, next: Vec<Slot>) -> bool {
+    for i in 0u64..next.len_linear() {
+        let .Some(ix) = slot_index(old, next[i].shown.block_id) else { return false }
+        if !same_rect(brex.look.frame_of(old[ix].shown), brex.look.frame_of(next[i].shown)) { return false }
+    }
+    true
+}
+
+/// The movement from what is on screen to `next`, when a split opened, closed or zoomed and
+/// something has a way to go. Blocks whose places only changed size, as on a resize, don't move.
+priv fn motion_to(motion: Option<Motion>, old: Vec<Slot>, next: Vec<Slot>, now: u64) -> Option<Motion> {
+    let zoom = zoomed(old) != zoomed(next)
+    if !zoom && same_blocks(old, next) { return .None }
+
+    let from: Vec<(str, brex.terminal.Rect)> = []
+    for i in 0u64..next.len_linear() {
+        let shown = next[i].shown
+        // A zoom only hides and reveals blocks, so none grows.
+        let start: Option<brex.terminal.Rect> = match slot_index(old, shown.block_id) {
+            .Some(ix) => .Some(drawn_frame(motion, old[ix].shown)),
+            .None => if zoom { .None } else { grows_from(old, next, shown) },
+        }
+        if start is .Some(start) && !same_rect(start, brex.look.frame_of(shown)) {
+            from.push((shown.block_id.clone(), start))
+        }
+    }
+    if from.is_empty() { return .None }
+
+    let front: Option<str> = if !zoom { .None } else if zoomed(next) is .Some(block) { .Some(block) } else { zoomed(old) }
+    .Some(Motion { time: timeline(now, MOTION_NS), from: move from, front })
+}
+
+/// Where a block that opened grows from: nothing, at the border it shares with the split it came
+/// from, which starts over there. None for a floating block, which shares no border.
+priv fn grows_from(old: Vec<Slot>, next: Vec<Slot>, opened: brex.layout.ShownBlock) -> Option<brex.terminal.Rect> {
+    if opened.floating { return .None }
+
+    let to = brex.look.frame_of(opened)
+    for i in 0u64..old.len_linear() {
+        let was = old[i].shown
+        if was.floating || !inside(brex.look.frame_of(was), to.x + to.width / 2.0, to.y + to.height / 2.0) { continue }
+        let .Some(ix) = slot_index(next, was.block_id) else { continue }
+        let source = brex.look.frame_of(next[ix].shown)
+
+        if source.x + source.width <= to.x { return .Some(brex.terminal.Rect { x: to.x + to.width, width: 0.0, ..to }) }
+        if source.x >= to.x + to.width { return .Some(brex.terminal.Rect { width: 0.0, ..to }) }
+        if source.y + source.height <= to.y { return .Some(brex.terminal.Rect { y: to.y + to.height, height: 0.0, ..to }) }
+        if source.y >= to.y + to.height { return .Some(brex.terminal.Rect { height: 0.0, ..to }) }
+    }
+    .None
+}
+
+/// The frame a block is drawn in: its own, or on the way there.
+priv fn drawn_frame(motion: Option<Motion>, shown: brex.layout.ShownBlock) -> brex.terminal.Rect {
+    let to = brex.look.frame_of(shown)
+    let .Some(running) = motion else { return to }
+    let done = progress(running.time)
+
+    for (block, from) in running.from {
+        if block != shown.block_id { continue }
+        return brex.terminal.Rect {
+            x: between(from.x, to.x, done),
+            y: between(from.y, to.y, done),
+            width: between(from.width, to.width, done),
+            height: between(from.height, to.height, done),
+        }
+    }
+    to
+}
+
+/// On whole points, so that text stays sharp as it moves.
+priv fn between(from: f32, to: f32, done: f32) -> f32 {
+    std.f32.trunc(from + (to - from) * done + 0.5)
+}
+
+/// The block with its content and header where its drawn frame puts them.
+priv fn drawn_block(motion: Option<Motion>, shown: brex.layout.ShownBlock) -> brex.layout.ShownBlock {
+    let out = shown.clone()
+    let frame = drawn_frame(motion, shown)
+    if same_rect(frame, brex.look.frame_of(shown)) { return out }
+
+    out.rect = frame
+    if shown.header is .Some(header) {
+        let height = std.num.min(header.rect.height, frame.height)
+        let over = brex.terminal.Rect { height, ..frame }
+        out.header = .Some(brex.look.Header { rect: over, sizes: header.sizes })
+        if shown.headed {
+            out.rect = brex.terminal.Rect { y: frame.y + height, height: frame.height - height, ..frame }
+        }
+    }
+    out
+}
+
+/// The slots' places, front-most first, with `front` brought over the other blocks of its layer.
+priv fn draw_order(slots: Vec<Slot>, front: Option<str>) -> Vec<u64> {
+    let lifted: Option<u64> = if front is .Some(block) { slot_index(slots, block) } else { .None }
+    let order: Vec<u64> = []
+    let placed = false
+
+    for i in 0u64..slots.len_linear() {
+        if lifted is .Some(ix) && !placed && (slots[ix].shown.floating || !slots[i].shown.floating) {
+            order.push(ix)
+            placed = true
+        }
+        if lifted != .Some(i) { order.push(i) }
+    }
+    if lifted is .Some(ix) && !placed { order.push(ix) }
+    order
+}
+
+namespace brex.rex
+
+priv const TEST_MOTION_START: u64 = 1_000_000_000
+
+/// Labels in unframed rectangles, with `zoomed` zoomed.
+priv fn test_motion_shown(blocks: [(str, brex.terminal.Rect)], zoomed: str = "") -> brex.layout.Shown {
+    let out: Vec<brex.layout.ShownBlock> = []
+    for (id, rect) in blocks {
+        let block = test_splits_block(id, id, false, false, rect)
+        block.zoomed = id == zoomed
+        out.push(move block)
+    }
+    test_splits_shown(move out)
+}
+
+/// The frame drawn `ms` after the start.
+priv fn test_motion_frame(mut s: brex.splits.Splits, mut win: ui.Window, ms: u64) -> ui.engine.FrameBuffers
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    s.animate(TEST_MOTION_START + ms * TEST_MS)
+    s.prepare_frames(mut win)
+    let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+    defer scene.close()
+    test_splits_frame(s, mut win, mut scene)
+}
+
+/// The quad that fills exactly `r`, such as a block's background.
+priv fn test_motion_quad(fb: ui.engine.FrameBuffers, r: brex.terminal.Rect) -> Option<u64> {
+    test_splits_fill_at(fb, r.x, r.y, r.width, r.height)
+}
+
+/// Whether two blocks side by side are drawn as `a` and `b` wide.
+priv fn test_motion_pair_at(fb: ui.engine.FrameBuffers, a: f32, b_x: f32, b: f32) -> bool {
+    test_motion_quad(fb, test_splits_rect(10.0, 30.0, a, 120.0)) is .Some(_)
+        && test_motion_quad(fb, test_splits_rect(b_x, 30.0, b, 120.0)) is .Some(_)
+}
+
+priv fn test_motion_lone() -> brex.layout.Shown {
+    test_motion_shown([("a", test_splits_rect(10.0, 30.0, 280.0, 120.0))])
+}
+
+priv fn test_motion_split(zoomed: str = "") -> brex.layout.Shown {
+    test_motion_shown([
+        ("a", test_splits_rect(10.0, 30.0, 140.0, 120.0)),
+        ("b", test_splits_rect(150.0, 30.0, 140.0, 120.0)),
+    ], zoomed)
+}
+
+priv fn test_motion_zoom() -> brex.layout.Shown {
+    test_motion_shown([("b", test_splits_rect(10.0, 30.0, 280.0, 120.0))], "b")
+}
+
+test "a split that opens grows out of the shared border as its neighbour makes room, fast at first" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let _ = s.update(mut win, test_motion_lone(), 0u64)
+        let _ = s.update(mut win, test_motion_split(), TEST_MOTION_START)
+        assert s.animation_wait_ms(TEST_MOTION_START) == .Some(16u64)
+
+        // Nothing of `b` shows yet, and `a` still has all the room.
+        let start = test_motion_frame(mut s, mut win, 0u64)
+        assert test_motion_quad(start, test_splits_rect(10.0, 30.0, 280.0, 120.0)) is .Some(_)
+        assert test_motion_quad(start, test_splits_rect(150.0, 30.0, 140.0, 120.0)) is .None
+
+        // Halfway in time, three quarters of the way there.
+        assert test_motion_pair_at(test_motion_frame(mut s, mut win, 110u64), 175.0, 185.0, 105.0)
+        assert test_motion_pair_at(test_motion_frame(mut s, mut win, 220u64), 140.0, 150.0, 140.0)
+        assert s.animation_wait_ms(TEST_MOTION_START + 220u64 * TEST_MS) is .None
+        assert s.needs_redraw() is false
+    }
+}
+
+test "a new split grows from whichever side the split it came from is on" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let whole = test_splits_rect(10.0, 30.0, 280.0, 120.0)
+        let left = test_splits_rect(10.0, 30.0, 140.0, 120.0)
+        let right = test_splits_rect(150.0, 30.0, 140.0, 120.0)
+        let top = test_splits_rect(10.0, 30.0, 280.0, 60.0)
+        let bottom = test_splits_rect(10.0, 90.0, 280.0, 60.0)
+        // Where `a` goes, where `b` opens, and where `b` is drawn three quarters of the way.
+        let cases = [
+            (right, left, test_splits_rect(10.0, 30.0, 105.0, 120.0)),
+            (top, bottom, test_splits_rect(10.0, 105.0, 280.0, 45.0)),
+            (bottom, top, test_splits_rect(10.0, 30.0, 280.0, 45.0)),
+        ]
+        for (source, opened, halfway) in cases {
+            let s = brex.splits.Splits.new()
+            defer s.close()
+            let _ = s.update(mut win, test_motion_shown([("a", whole)]), 0u64)
+            let _ = s.update(mut win, test_motion_shown([("a", source), ("b", opened)]), TEST_MOTION_START)
+            assert test_motion_quad(test_motion_frame(mut s, mut win, 110u64), halfway) is .Some(_)
+        }
+    }
+}
+
+test "a split that closes is gone at once, and its neighbour glides over its place" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let _ = s.update(mut win, test_motion_split(), 0u64)
+        let _ = s.update(mut win, test_motion_lone(), TEST_MOTION_START)
+
+        let start = test_motion_frame(mut s, mut win, 0u64)
+        assert test_motion_quad(start, test_splits_rect(10.0, 30.0, 140.0, 120.0)) is .Some(_)
+        assert test_motion_quad(start, test_splits_rect(150.0, 30.0, 140.0, 120.0)) is .None
+
+        let middle = test_motion_frame(mut s, mut win, 110u64)
+        assert test_motion_quad(middle, test_splits_rect(10.0, 30.0, 245.0, 120.0)) is .Some(_)
+        let end = test_motion_frame(mut s, mut win, 220u64)
+        assert test_motion_quad(end, test_splits_rect(10.0, 30.0, 280.0, 120.0)) is .Some(_)
+        assert s.animation_wait_ms(TEST_MOTION_START + 220u64 * TEST_MS) is .None
+    }
+}
+
+test "a zoom grows over the splits it hides, and an unzoom shrinks back over them" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let a = test_splits_rect(10.0, 30.0, 140.0, 120.0)
+        let b = test_splits_rect(150.0, 30.0, 140.0, 120.0)
+        let _ = s.update(mut win, test_motion_split(), 0u64)
+        let _ = s.update(mut win, test_motion_zoom(), TEST_MOTION_START)
+
+        let start = test_motion_frame(mut s, mut win, 0u64)
+        assert test_motion_quad(start, a) is .Some(_)
+        assert test_motion_quad(start, b) is .Some(_)
+
+        let middle = test_motion_frame(mut s, mut win, 110u64)
+        let .Some(under) = test_motion_quad(middle, a) else { assert false; return }
+        let .Some(over) = test_motion_quad(middle, test_splits_rect(45.0, 30.0, 245.0, 120.0)) else { assert false; return }
+        assert under < over
+
+        let end = test_motion_frame(mut s, mut win, 220u64)
+        assert test_motion_quad(end, a) is .None
+
+        // `a` is back at once, and `b` shrinks over it though it is drawn before it at rest.
+        let _ = s.update(mut win, test_motion_split(), TEST_MOTION_START + 300u64 * TEST_MS)
+        let shrinking = test_motion_frame(mut s, mut win, 410u64)
+        let .Some(revealed) = test_motion_quad(shrinking, a) else { assert false; return }
+        let .Some(lifted) = test_motion_quad(shrinking, test_splits_rect(115.0, 30.0, 175.0, 120.0)) else { assert false; return }
+        assert revealed < lifted
+        let done = test_motion_frame(mut s, mut win, 520u64)
+        assert test_motion_quad(done, b) is .Some(_)
+        assert s.animation_wait_ms(TEST_MOTION_START + 520u64 * TEST_MS) is .None
+    }
+}
+
+test "a change midway carries on from what is on screen, and a late frame ends it" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let _ = s.update(mut win, test_motion_lone(), 0u64)
+        let _ = s.update(mut win, test_motion_split(), TEST_MOTION_START)
+        let _ = test_motion_frame(mut s, mut win, 110u64)
+
+        // Told the same places again, as for a new focus or title, it goes on.
+        let _ = s.update(mut win, test_motion_split(), TEST_MOTION_START + 120u64 * TEST_MS)
+        assert s.animation_wait_ms(TEST_MOTION_START + 120u64 * TEST_MS) is .Some(_)
+
+        let _ = s.update(mut win, test_motion_lone(), TEST_MOTION_START + 120u64 * TEST_MS)
+        let turned = test_motion_frame(mut s, mut win, 120u64)
+        assert test_motion_quad(turned, test_splits_rect(10.0, 30.0, 175.0, 120.0)) is .Some(_)
+        let onward = test_motion_frame(mut s, mut win, 230u64)
+        assert test_motion_quad(onward, test_splits_rect(10.0, 30.0, 254.0, 120.0)) is .Some(_)
+
+        let late = test_motion_frame(mut s, mut win, 5_000u64)
+        assert test_motion_quad(late, test_splits_rect(10.0, 30.0, 280.0, 120.0)) is .Some(_)
+        assert s.animation_wait_ms(TEST_MOTION_START + 5_000u64 * TEST_MS) is .None
+    }
+}
+
+test "nothing moves on opening, another tab, a resize, a floating block or when told not to" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let now = TEST_MOTION_START
+        let small = test_splits_rect(10.0, 30.0, 100.0, 80.0)
+
+        let _ = s.update(mut win, test_motion_split(), now)
+        assert s.animation_wait_ms(now) is .None // brex opening
+
+        let _ = s.update(mut win, test_motion_shown([("c", small), ("d", small)]), now)
+        assert s.animation_wait_ms(now) is .None // another tab or session
+
+        let _ = s.update(mut win, test_motion_split(), now)
+        let resized = test_motion_shown([("a", small), ("b", test_splits_rect(110.0, 30.0, 180.0, 120.0))])
+        let _ = s.update(mut win, resized, now)
+        assert s.animation_wait_ms(now) is .None // a border or the window
+
+        let floating = test_splits_shown([test_splits_block("f", "f", false, false, small)])
+        floating.blocks[0u64].floating = true
+        for block in resized.blocks { floating.blocks.push(block.clone()) }
+        let _ = s.update(mut win, floating, now)
+        assert s.animation_wait_ms(now) is .None // a floating block opening
+        floating.blocks[0u64].rect = test_splits_rect(50.0, 50.0, 100.0, 80.0)
+        let _ = s.update(mut win, floating, now)
+        assert s.animation_wait_ms(now) is .None // and moving
+
+        let _ = s.update(mut win, test_motion_lone(), now, brex.splits.Animate { glide: false })
+        assert s.animation_wait_ms(now) is .None
+
+        // A resize also ends a movement under way.
+        let _ = s.update(mut win, test_motion_split(), now)
+        assert s.animation_wait_ms(now) is .Some(_)
+        let _ = s.update(mut win, resized, now)
+        assert s.animation_wait_ms(now) is .None
+    }
+}
+
+test "a moving terminal keeps its final size, cut to where it is, with its scrollbar at that edge" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let whole = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let lone = test_splits_shown([test_splits_block("a", "a", true, true, whole)])
+        let _ = s.update(mut win, test_splits_shown([
+            test_splits_block("a", "a", true, true, test_splits_rect(0.0, 24.0, 100.0, 136.0)),
+            test_splits_block("b", "b", true, false, test_splits_rect(101.0, 24.0, 199.0, 136.0)),
+        ]), 0u64)
+        s.add(mut win, test_terminal("a", (4, 40))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed_shown(mut s, "a", "line $n\r\n") }
+        test_splits_feed_shown(mut s, "a", "widewidewidewidewidewidewidewidewidewide")
+        test_splits_open_older(mut s, "a")
+
+        // `b` closes, so `a` goes from 100 points wide to 300.
+        let _ = s.update(mut win, lone, TEST_MOTION_START)
+        s.animate(TEST_MOTION_START + 110u64 * TEST_MS)
+        s.prepare_frames(mut win)
+        let fb = test_splits_frame(s, mut win, mut scene)
+
+        let seen = false
+        for i in 0u64..fb.runs.len() {
+            if !test_splits_run_text(scene, fb, i).contains("widewide") { continue }
+            seen = true
+            let clip = test_splits_run_clip(fb, i)
+            assert clip[0u64] + clip[2u64] == 250.0
+            assert std.simd.f32x4.to_array(fb.runs[i].rect)[2u64] > 250.0
+        }
+        assert seen
+        assert test_splits_bar_at(fb, 240.0) is .Some(_)
+    }
+}
+
+test "the header and the border follow the moving block" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let lone = test_splits_arranged(test_view(1u64, "a", brex.layout.TERMINAL, ["a"]), .Compact)
+        let _ = s.update(mut win, lone, 0u64)
+        let _ = s.update(mut win, test_splits_pair("a", false, .Compact), TEST_MOTION_START)
+
+        s.animate(TEST_MOTION_START + 110u64 * TEST_MS)
+        s.prepare_frames(mut win)
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let fb = test_splits_frame(s, mut win, mut scene)
+
+        // `b`, on its way from the right edge to 151, is 111 wide at 188.
+        let faint = test_splits_faint(s)
+        assert test_splits_border_at(fb, 187.0, 24.0, 113.0, 136.0, faint) is .Some(_)
+        // Its header's name is 25 points in from where it is drawn, not from where it ends up.
+        // Beside the label in the middle of the block.
+        let named = false
+        for i in 0u64..fb.runs.len() {
+            if test_splits_run_text(scene, fb, i) != "right" { continue }
+            if std.simd.f32x4.to_array(fb.runs[i].rect)[0u64] == 213.0 { named = true }
+        }
+        assert named
+    }
+}
+
+/// The color of a border without the focus.
+priv fn test_splits_faint(s: brex.splits.Splits) -> ui.Color {
+    let (fg, bg) = brex.splits.Splits.colors(s, test_colors())
+    ui.Color.over_srgb(bg, fg, 0.20)
+}
+
+test "Rex is told a terminal's final size once, when the movement starts" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let half = test_splits_shown([
+            test_splits_block("a", "a", true, true, test_splits_rect(0.0, 24.0, 150.0, 136.0)),
+            test_splits_block("b", "b", true, false, test_splits_rect(151.0, 24.0, 149.0, 136.0)),
+        ])
+        let _ = s.update(mut win, half, 0u64)
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}"), ok(5, "{}"), ok(6, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        errdefer rex.close()
+        let _ = s.load_and_type(mut rex, true, 0u64)?
+
+        let lone = test_splits_shown([test_splits_block("a", "a", true, true, test_splits_rect(0.0, 24.0, 300.0, 136.0))])
+        let _ = s.update(mut win, lone, TEST_MOTION_START)
+        for ms in [0u64, 110u64, 220u64, 1_000u64] {
+            let now = TEST_MOTION_START + ms * TEST_MS
+            s.animate(now)
+            s.prepare_frames(mut win)
+            let _ = s.load_and_type(mut rex, true, now)?
+        }
+        rex.close()
+
+        let sizes = 0u64
+        while test_splits_next_frame(server) is .Some(sent) {
+            if sent.method == "com.superlogical.terminal.resize" && std.json.encode(sent.payload).contains("\"block_id\":\"a\"") {
+                sizes += 1u64
+            }
+        }
+        // One for the first size, one for the new one.
+        assert sizes == 2u64
+    }
+}
