@@ -72,6 +72,13 @@ shows in every open brex window within about a second.
 | `highlight_split` | `true` draws an accent border on the focused split | `true` |
 | `dim_splits` | `true` dims the other splits | `true` |
 | `split_headers` | `true` shows headers beside other splits, and on hover | `true` |
+| `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"never"` |
+
+`"automatic"` asks when a program other than the shell runs in what would close. A terminal
+whose program brex doesn't know yet counts as running one. The question takes Enter for the
+chosen button, at first Close, and Escape to cancel; the arrows and Tab move between the buttons,
+and a click outside the panel cancels. brex doesn't ask when a program ends by itself or when
+another client closes something.
 
 A tab name you give by hand is used whatever `tab_names` says. brex ignores a key it doesn't know.
 A bad value counts as that key's default, and brex names the line on stderr.
