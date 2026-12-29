@@ -1,8 +1,12 @@
 /// Keeps all the live terminals of the active tab together, each in its own place.
 namespace brex.splits
 
-priv const LINE_FAINT: f32 = 0.20
-priv const LINE_FOCUS: f32 = 0.65
+priv const BORDER_FAINT: f32 = 0.20
+priv const BORDER_FOCUS: f32 = 0.65
+/// How much of their strength the blocks without the focus keep. The renderer blends in linear
+/// light, where these two look alike: as 0.7 would when blending sRGB values.
+priv const UNFOCUSED_OPACITY_DARK: f32 = 0.5
+priv const UNFOCUSED_OPACITY_LIGHT: f32 = 0.83
 priv const LABEL_TINT: f32 = 0.85
 priv const POINTER_OUTSIDE: f32 = -1.0
 
@@ -58,7 +62,6 @@ pub struct LoadRefusal {
 pub struct Splits {
     priv theme: brex.theme.Colors = brex.theme.builtin(),
     priv slots: Vec<Slot> = Vec.new_linear<Slot>(),
-    priv lines: Vec<brex.layout.ShownLine> = [],
     priv app_focused: bool = true,
     priv pending_keys: Vec<str> = [],
     priv pointer_block: Option<str> = .None,
@@ -77,12 +80,10 @@ pub fn Splits.new() -> Splits {
 pub fn Splits.streams_version(s: Splits) -> u64 { s.stream_epoch }
 
 /// Follows the active tab's blocks: closes terminals no longer shown, moves the rest to their
-/// new rectangles, adopts the new separation lines, and returns the blocks whose terminal must
+/// new rectangles, and returns the blocks whose terminal must
 /// be opened.
 pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown, now: u64) -> Vec<str>
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
-    let lines = shown.lines.clone()
-    let old_lines = std.mem.replace(mut s.lines, lines)
     let old_slots: Vec<Slot> = std.mem.replace(mut s.slots, Vec.new_linear<Slot>())
     let next: Vec<Slot> = Vec.new_linear<Slot>()
     let open: Vec<str> = []
@@ -121,12 +122,13 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
             focused: block.focused,
             rect: block.rect,
             floating: block.floating,
+            framed: block.framed,
         }
         let slot = Slot { shown: slot_shown, content: carried.content, told_focus: carried.told_focus, drained: carried.drained }
         next.push_linear(move slot)
     }
 
-    if layout_differs(old_slots, next, old_lines, s.lines) {
+    if layout_differs(old_slots, next) {
         if s.laid_out { s.dirty = true }
     }
     s.laid_out = true
@@ -365,31 +367,70 @@ pub fn Splits.presented(mut s: Splits) {
     each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.presented(mut t))
 }
 
-/// Draws all shown blocks, each clipped to its own rectangle, with each layer's separation lines
-/// under its own blocks and over the layers behind it. The area starts `top` points down the window,
-/// the frame the rectangles are in.
+/// Draws all shown blocks, each clipped to its own rectangle, with its border around it and
+/// those without the focus dimmed. The area starts `top` points down the window, the frame the
+/// rectangles are in.
 pub fn Splits.draw<Msg>(s: Splits, top: f32, mut v: ui.View<Msg>) {
     let (fg, bg) = Splits.colors(s)
     let area_style = v.style(ui.Style { bg: .Some(bg), ..ui.Style.plain() })
-    let block_style = v.style(ui.Style { clip_children: true, bg: .Some(bg), ..ui.Style.plain() })
     let label = ui.Color.over_srgb(bg, fg, LABEL_TINT)
-    let label_style = v.style(ui.Style.plain().with_color(label).with_font(ui.Font.sized(brex.terminal.FONT_SIZE, ui.FACE_REGULAR)))
-    let faint = ui.Color.over_srgb(bg, fg, LINE_FAINT)
-    let strong = ui.Color.over_srgb(bg, fg, LINE_FOCUS)
-    let frame: Option<ui.Color> = if s.slots.len() > 1u64 { .Some(s.theme.accent ?? strong) } else { .None }
+    let opacity = match s.theme.kind {
+        .Dark => UNFOCUSED_OPACITY_DARK,
+        .Light => UNFOCUSED_OPACITY_LIGHT,
+    }
+    let styles = SlotStyles {
+        block: v.style(ui.Style { clip_children: true, bg: .Some(bg), ..ui.Style.plain() }),
+        label: v.style(ui.Style.plain().with_color(label).with_font(ui.Font.sized(brex.terminal.FONT_SIZE, ui.FACE_REGULAR))),
+        dimmed: v.style(ui.Style { opacity, ..ui.Style.plain() }),
+        plain: v.style(ui.Style.plain()),
+    }
+
+    let several = s.slots.len() > 1u64
+    let faint = ui.Color.over_srgb(bg, fg, BORDER_FAINT)
+    let strong = ui.Color.over_srgb(bg, fg, BORDER_FOCUS)
+    // A lone block has nothing to be told apart from.
+    let mark = if several { s.theme.accent ?? strong } else { faint }
+
+    // The focused border goes over the lines it shares, so it is drawn after the last of those.
+    let focused = focused_index(s.slots)
+    let focus_after: Option<u64> = match focused {
+        .Some(ix) => .Some(last_drawn_beside(s.slots, ix)),
+        .None => .None,
+    }
 
     v.stack("brex_splits", ui.Box { style: area_style, ..ui.Box.fill() }, { mut v =>
         for n in 0u64..s.slots.len_linear() {
             let i = s.slots.len_linear() - 1u64 - n
             let slot = s.slots[i]
-            let mark: Option<ui.Color> = if slot.shown.focused && frame is .Some(_) { frame }
-                else if slot.shown.floating { .Some(faint) }
-                else { .None }
-            draw_lines_at(s, i + 1u64, top, faint, mut v)
-            draw_slot(slot, i, top, block_style, label_style, mark, mut v)
+            let dimmed = several && !slot.shown.focused
+            draw_slot(slot, i, top, styles, dimmed, mut v)
+            if slot.shown.framed && !slot.shown.focused {
+                draw_border("brex_border", i, slot.shown.rect, top, faint, mut v)
+            }
+            if focus_after == .Some(i) && focused is .Some(ix) && s.slots[ix].shown.framed {
+                draw_border("brex_focus_border", ix, s.slots[ix].shown.rect, top, mark, mut v)
+            }
         }
-        draw_lines_at(s, 0u64, top, faint, mut v)
     })
+}
+
+/// The front-most block that shares a line with the block at `ix`, or `ix` itself.
+priv fn last_drawn_beside(slots: Vec<Slot>, ix: u64) -> u64 {
+    for i in 0u64..ix {
+        if shares_line(slots[i].shown, slots[ix].shown) { return i }
+    }
+    ix
+}
+
+/// Whether the borders of two blocks are one line where they meet.
+priv fn shares_line(a: brex.layout.ShownBlock, b: brex.layout.ShownBlock) -> bool {
+    if !a.framed || !b.framed || a.floating != b.floating { return false }
+
+    let first = brex.look.border_of(a.rect)
+    let second = brex.look.border_of(b.rect)
+    let across = std.num.min(first.x + first.width, second.x + second.width) - std.num.max(first.x, second.x)
+    let down = std.num.min(first.y + first.height, second.y + second.height) - std.num.max(first.y, second.y)
+    std.num.min(across, down) == brex.look.BORDER
 }
 
 /// Sets brex's colors, for what the blocks draw around their terminals.
@@ -412,25 +453,31 @@ pub fn Splits.colors(s: Splits) -> (ui.Color, ui.Color) {
     brex.theme.fg_bg(s.theme.terminal)
 }
 
-priv fn draw_lines_at<Msg>(s: Splits, under: u64, top: f32, faint: ui.Color, mut v: ui.View<Msg>) {
-    for i in 0u64..s.lines.len() {
-        let line = s.lines[i]
-        if line.under == under {
-            v.stack_at("brex_line", i, ui.Box.fill(), { mut v =>
-                let rect = line.rect
-                let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect.new(rect.x, rect.y - top, rect.width, rect.height),
-                    fill: faint,
-                    radius: 0.0,
-                    pin_x: ui.Pin.Start,
-                    pin_y: ui.Pin.Start,
-                })
-            })
-        }
-    }
+priv fn draw_border<Msg>(name: str, i: u64, content: brex.terminal.Rect, top: f32, color: ui.Color,
+    mut v: ui.View<Msg>) {
+    let rect = brex.look.border_of(content)
+    v.stack_at(name, i, ui.Box.fill(), { mut v =>
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(rect.x, rect.y - top, rect.width, rect.height),
+            fill: ui.Color.clear(),
+            radius: 0.0,
+            pin_x: ui.Pin.Start,
+            pin_y: ui.Pin.Start,
+            border_w: brex.look.BORDER,
+            border_color: color,
+        })
+    })
 }
 
-priv fn draw_slot<Msg>(slot: Slot, i: u64, top: f32, block_style: ui.StyleId, label_style: ui.StyleId, frame: Option<ui.Color>, mut v: ui.View<Msg>) {
+@derive(Copy)
+priv struct SlotStyles {
+    block: ui.StyleId,
+    label: ui.StyleId,
+    dimmed: ui.StyleId,
+    plain: ui.StyleId,
+}
+
+priv fn draw_slot<Msg>(slot: Slot, i: u64, top: f32, styles: SlotStyles, dimmed: bool, mut v: ui.View<Msg>) {
     let left = slot.shown.rect.x
     let below = slot.shown.rect.y - top
 
@@ -439,22 +486,24 @@ priv fn draw_slot<Msg>(slot: Slot, i: u64, top: f32, block_style: ui.StyleId, la
         v.row("brex_block_line", ui.Box { h: ui.Sizing.Fixed { pt: slot.shown.rect.height } }, { mut v =>
             v.spacer("brex_block_left", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: slot.shown.rect.height })
             v.col_at("brex_block", i, ui.Box {
-                style: block_style,
+                style: styles.block,
                 w: ui.Sizing.Fixed { pt: slot.shown.rect.width },
                 h: ui.Sizing.Fixed { pt: slot.shown.rect.height },
-                align: ui.Align.Center,
-                justify: ui.Justify.Center,
             }, { mut v =>
-                match slot.content {
-                    .Terminal(.Some(t)) => brex.terminal.Terminal.draw_named(t, i, frame, mut v),
-                    .Terminal(.None) => {},
-                    .Label => {
-                        if frame is .Some(color) {
-                            brex.terminal.draw_focus_frame(slot.shown.rect.width, slot.shown.rect.height, color, mut v)
-                        }
-                        v.text("brex_block_label", slot.shown.label, label_style)
-                    }
+                // Inside the block's own color, so dimming never shows what is behind the block.
+                let content = ui.Box {
+                    style: if dimmed { styles.dimmed } else { styles.plain },
+                    align: ui.Align.Center,
+                    justify: ui.Justify.Center,
+                    ..ui.Box.fill()
                 }
+                v.col("brex_block_content", content, { mut v =>
+                    match slot.content {
+                        .Terminal(.Some(t)) => brex.terminal.Terminal.draw_named(t, i, mut v),
+                        .Terminal(.None) => {},
+                        .Label => { v.text("brex_block_label", slot.shown.label, styles.label) }
+                    }
+                })
             })
         })
     })
@@ -811,16 +860,11 @@ priv fn same_rect(a: brex.terminal.Rect, b: brex.terminal.Rect) -> bool {
     a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
 }
 
-priv fn layout_differs(old: Vec<Slot>, next: Vec<Slot>,
-    old_lines: Vec<brex.layout.ShownLine>, new_lines: Vec<brex.layout.ShownLine>) -> bool {
+priv fn layout_differs(old: Vec<Slot>, next: Vec<Slot>) -> bool {
     if old.len_linear() != next.len_linear() { return true }
-    if old_lines.len() != new_lines.len() { return true }
     for i in 0u64..old.len_linear() {
         if old[i].shown != next[i].shown { return true }
         if content_is_terminal(old[i].content) != content_is_terminal(next[i].content) { return true }
-    }
-    for i in 0u64..old_lines.len() {
-        if old_lines[i] != new_lines[i] { return true }
     }
     false
 }
@@ -849,7 +893,7 @@ priv fn test_splits_floating_block(id: str, label: str, terminal: bool, focused:
 }
 
 priv fn test_splits_shown(move blocks: Vec<brex.layout.ShownBlock>) -> brex.layout.Shown {
-    brex.layout.Shown { blocks, lines: [] }
+    brex.layout.Shown { blocks, }
 }
 
 priv fn test_splits_layer(kind: str, bounds: Vec<f32>, block_id: str, terminal: bool) -> brex.rex.Layer {
@@ -2204,11 +2248,14 @@ test "loading skips an ended terminal" {
 
 @derive(Copy) priv struct TestSplitsApp {}
 
+/// Where the test boards start, whatever height the bar has.
+priv const TEST_SPLITS_TOP: f32 = 24.0
+
 priv fn test_splits_app_draw(s: brex.splits.Splits, mut v: ui.View<TestSplitsMsg>) {
     v.col("test_splits_screen", ui.Box.fill(), { mut v =>
-        v.spacer("test_splits_bar", ui.Sizing.Fill, ui.Sizing.Fixed { pt: brex.tabbar.HEIGHT })
+        v.spacer("test_splits_bar", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TEST_SPLITS_TOP })
         v.col("test_splits_area", ui.Box.fill(), { mut v =>
-            brex.splits.Splits.draw(s, brex.tabbar.HEIGHT, mut v)
+            brex.splits.Splits.draw(s, TEST_SPLITS_TOP, mut v)
         })
     })
 }
@@ -2302,18 +2349,7 @@ priv fn test_splits_run_clip(fb: ui.engine.FrameBuffers, i: u64) -> [f32; 4] {
     raw
 }
 
-priv fn test_splits_line_sum(fb: ui.engine.FrameBuffers, y: f32) -> f32 {
-    for q in fb.quads {
-        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
-        if (r[0u64] - 0.0).abs() < 0.01 && (r[1u64] - y).abs() < 0.01 && (r[2u64] - 300.0).abs() < 0.01 && (r[3u64] - 1.0).abs() < 0.01 {
-            let f: [f16; 4] = std.simd.f16x4.to_array(q.fill)
-            return f[0u64].to_f32() + f[1u64].to_f32() + f[2u64].to_f32()
-        }
-    }
-    -1.0
-}
-
-test "floating blocks draw over the tiled block with their own line and focus frame" {
+test "floating blocks draw over the tiled block with their own border" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         defer win.close()
@@ -2322,15 +2358,16 @@ test "floating blocks draw over the tiled block with their own line and focus fr
         let s = brex.splits.Splits.new()
         defer s.close()
 
-        let tiled_rect = test_splits_rect(0.0, 24.0, 300.0, 136.0)
-        let float_rect = test_splits_rect(60.0, 50.0, 120.0, 80.0)
+        let tiled_rect = test_splits_rect(1.0, 25.0, 298.0, 134.0)
+        let float_rect = test_splits_rect(61.0, 51.0, 118.0, 78.0)
         let initial = brex.layout.Shown {
             blocks: [
                 test_splits_floating_block("f", "float", false, false, float_rect),
                 test_splits_block("a", "tiled", false, true, tiled_rect),
             ],
-            lines: [],
         }
+        initial.blocks[0].framed = true
+        initial.blocks[1].framed = true
         assert s.update(mut win, initial, 0u64).len() == 0u64
 
         let fb = test_splits_frame(s, mut win, mut scene)
@@ -2361,8 +2398,9 @@ test "floating blocks draw over the tiled block with their own line and focus fr
                 test_splits_floating_block("f", "float", false, true, float_rect),
                 test_splits_block("a", "tiled", false, false, tiled_rect),
             ],
-            lines: [],
         }
+        focused.blocks[0].framed = true
+        focused.blocks[1].framed = true
         assert s.update(mut win, focused, 0u64).len() == 0u64
         let scene_focused = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
         defer scene_focused.close()
@@ -2374,7 +2412,7 @@ test "floating blocks draw over the tiled block with their own line and focus fr
     }
 }
 
-test "a floating layer's split line is painted after the tiled block behind it" {
+test "a floating block's border is painted over the tiled block behind it" {
     provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         defer win.close()
@@ -2384,40 +2422,25 @@ test "a floating layer's split line is painted after the tiled block behind it" 
         defer s.close()
 
         let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", false)
-        let floating = brex.rex.Layer {
-            kind: "floating",
-            state: "normal",
-            bounds: [0.2, 0.25, 0.4, 0.5],
-            blocks: .Some([
-                brex.rex.Block { block_id: .Some("f1"), label: "f1", creator_name: "other.app" },
-                brex.rex.Block { block_id: .Some("f2"), label: "f2", creator_name: "other.app" },
-            ]),
-            layout: .Some(brex.rex.Layout {
-                rect: [0.0, 0.0, 1.0, 1.0],
-                split: .Some(brex.rex.Split {
-                    split_id: "s",
-                    direction: "vertical",
-                    ratio: 0.5,
-                    before: brex.rex.Layout { rect: [0.0, 0.0, 1.0, 0.5], block_id: .Some("f1") },
-                    after: brex.rex.Layout { rect: [0.0, 0.5, 1.0, 0.5], block_id: .Some("f2") },
-                }),
-            }),
-        }
-        let view = test_splits_view("f1", [tiled, floating])
-        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
-        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 0u64
+        let floating = test_splits_layer("floating", [0.2, 0.25, 0.4, 0.5], "f", false)
+        let view = test_splits_view("a", [tiled, floating])
+        assert s.update(mut win, test_splits_arranged(view, .Compact), 0u64).len() == 0u64
 
         let fb = test_splits_frame(s, mut win, mut scene)
-        let tiled_at = test_splits_solid_at(fb, 0.0, 24.0, 300.0, 136.0)
-        let line_at = test_splits_solid_at(fb, 60.0, 92.0, 120.0, 1.0)
-        let f1_at = test_splits_solid_at(fb, 60.0, 58.0, 120.0, 34.0)
-        let f2_at = test_splits_solid_at(fb, 60.0, 93.0, 120.0, 33.0)
-        assert tiled_at < line_at
-        assert line_at < f1_at && line_at < f2_at
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        let faint = ui.Color.over_srgb(bg, fg, 0.20)
+        let strong = ui.Color.over_srgb(bg, fg, 0.65)
+        let tiled_at = test_splits_solid_at(fb, 1.0, 25.0, 298.0, 134.0)
+        let tiled_border = test_splits_border_at(fb, 0.0, 24.0, 300.0, 136.0, strong)
+        let float_border = test_splits_border_at(fb, 60.0, 58.0, 120.0, 68.0, faint)
+        match (tiled_border, float_border) {
+            (.Some(behind), .Some(over)) => assert tiled_at < behind && behind < over,
+            (_, _) => assert false,
+        }
     }
 }
 
-test "a back floating layer's split line stays under a front floating block" {
+test "a back floating block's border stays under a front floating block" {
     provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         defer win.close()
@@ -2426,35 +2449,20 @@ test "a back floating layer's split line stays under a front floating block" {
         let s = brex.splits.Splits.new()
         defer s.close()
 
-        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", false)
-        let back = brex.rex.Layer {
-            kind: "floating",
-            state: "normal",
-            bounds: [0.0, 0.0, 1.0, 1.0],
-            blocks: .Some([
-                brex.rex.Block { block_id: .Some("f1"), label: "f1", creator_name: "other.app" },
-                brex.rex.Block { block_id: .Some("f2"), label: "f2", creator_name: "other.app" },
-            ]),
-            layout: .Some(brex.rex.Layout {
-                rect: [0.0, 0.0, 1.0, 1.0],
-                split: .Some(brex.rex.Split {
-                    split_id: "s",
-                    direction: "vertical",
-                    ratio: 0.5,
-                    before: brex.rex.Layout { rect: [0.0, 0.0, 1.0, 0.5], block_id: .Some("f1") },
-                    after: brex.rex.Layout { rect: [0.0, 0.5, 1.0, 0.5], block_id: .Some("f2") },
-                }),
-            }),
-        }
-        let front = test_splits_layer("floating", [0.25, 0.25, 0.5, 0.5], "g", false)
-        let view = test_splits_view("g", [tiled, back, front])
-        let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
-        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 0u64
+        let back = test_splits_layer("floating", [0.0, 0.0, 1.0, 1.0], "b", false)
+        let front = test_splits_layer("floating", [0.2, 0.25, 0.4, 0.5], "f", false)
+        let view = test_splits_view("b", [back, front])
+        assert s.update(mut win, test_splits_arranged(view, .Compact), 0u64).len() == 0u64
 
         let fb = test_splits_frame(s, mut win, mut scene)
-        let line_at = test_splits_solid_at(fb, 0.0, 92.0, 300.0, 1.0)
-        let front_at = test_splits_solid_at(fb, 75.0, 58.0, 150.0, 68.0)
-        assert line_at < front_at
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        let strong = ui.Color.over_srgb(bg, fg, 0.65)
+        let back_border = test_splits_border_at(fb, 0.0, 24.0, 300.0, 136.0, strong)
+        let front_at = test_splits_solid_at(fb, 61.0, 59.0, 118.0, 66.0)
+        match back_border {
+            .Some(border) => assert border < front_at,
+            .None => assert false,
+        }
     }
 }
 
@@ -2470,7 +2478,9 @@ test "a lone focused floating block keeps its faint frame" {
         let floating = test_splits_layer("floating", [0.2, 0.2, 0.5, 0.5], "f", false)
         let view = test_splits_view("f", [floating])
         let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
-        assert s.update(mut win, brex.layout.shown(view, board), 0u64).len() == 0u64
+        let sizes = brex.look.sizes(.Compact)
+        let shown = brex.look.arrange(brex.layout.shown(view, board), board, sizes)
+        assert s.update(mut win, shown, 0u64).len() == 0u64
 
         let fb = test_splits_frame(s, mut win, mut scene)
         let (fg, bg) = brex.splits.Splits.colors(s)
@@ -2715,7 +2725,97 @@ priv fn test_splits_bar_at(fb: ui.engine.FrameBuffers, x: f32) -> Option<u64> {
     .None
 }
 
-test "separator lines stay faint and only the focused block has a strong frame" {
+/// A horizontal split of blocks `a` and `b`, with `focus` focused, laid out as the app does.
+priv fn test_splits_pair(focus: str, terminal: bool, density: brex.look.Density) -> brex.layout.Shown {
+    test_splits_arranged(test_splits_pair_view(focus, terminal), density)
+}
+
+priv fn test_splits_pair_view(focus: str, terminal: bool) -> brex.rex.SessionView {
+    let creator: str = if terminal { brex.layout.TERMINAL.clone() } else { "other.app" }
+    let layer = brex.rex.Layer {
+        kind: "tiled",
+        state: "normal",
+        bounds: [0.0, 0.0, 1.0, 1.0],
+        blocks: .Some([
+            brex.rex.Block { block_id: .Some("a"), label: "left", creator_name: creator.clone() },
+            brex.rex.Block { block_id: .Some("b"), label: "right", creator_name: creator.clone() },
+        ]),
+        layout: .Some(brex.rex.Layout {
+            rect: [0.0, 0.0, 1.0, 1.0],
+            split: .Some(brex.rex.Split {
+                split_id: "s",
+                direction: "horizontal",
+                ratio: 0.5,
+                before: brex.rex.Layout { rect: [0.0, 0.0, 0.5, 1.0], block_id: .Some("a") },
+                after: brex.rex.Layout { rect: [0.5, 0.0, 0.5, 1.0], block_id: .Some("b") },
+            }),
+        }),
+    }
+    test_splits_view(focus, [layer])
+}
+
+/// What the app shows of `view` on a 300 by 136 board.
+priv fn test_splits_arranged(view: brex.rex.SessionView, density: brex.look.Density) -> brex.layout.Shown {
+    let board = test_splits_rect(0.0, TEST_SPLITS_TOP, 300.0, 136.0)
+    brex.look.arrange(brex.layout.shown(view, board), board, brex.look.sizes(density))
+}
+
+priv fn test_splits_borders(fb: ui.engine.FrameBuffers) -> u64 {
+    let found = 0u64
+    for q in fb.quads {
+        if std.simd.f16x4.to_array(q.border)[0u64].to_f32() > 0.0 { found += 1u64 }
+    }
+    found
+}
+
+/// The opacity the text `wanted` is drawn with, 0 to 255.
+priv fn test_splits_text_alpha(scene: ui.Scene<TestSplitsMsg>, fb: ui.engine.FrameBuffers, wanted: str) -> u8 {
+    for i in 0u64..fb.runs.len() {
+        if test_splits_run_text(scene, fb, i).contains(wanted) { return fb.runs[i].rgba[3u64] }
+    }
+    assert false
+    0u8
+}
+
+test "the focused block's border is whole, over the shared line too, and the other's is faint" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let accent = ui.terminal.srgb_to_ui(ui.terminal.Srgb { r: 137u8, g: 180u8, b: 250u8 }, 1.0)
+        s.set_theme(brex.theme.test_accent_theme(accent))
+
+        for focus in ["a", "b"] {
+            assert s.update(mut win, test_splits_pair(focus, false, .Compact), 0u64).len() == 0u64
+            let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+            defer scene.close()
+            let fb = test_splits_frame(s, mut win, mut scene)
+            let (fg, bg) = brex.splits.Splits.colors(s)
+            let faint = ui.Color.over_srgb(bg, fg, 0.20)
+
+            // The two borders overlap in the column at 150, the one line between the blocks.
+            let left = test_splits_border_at(fb, 0.0, 24.0, 151.0, 136.0, if focus == "a" { accent } else { faint })
+            let right = test_splits_border_at(fb, 150.0, 24.0, 150.0, 136.0, if focus == "b" { accent } else { faint })
+            match (left, right) {
+                (.Some(left_at), .Some(right_at)) => {
+                    assert if focus == "a" { right_at < left_at } else { left_at < right_at }
+                }
+                (_, _) => assert false,
+            }
+        }
+
+        assert s.update(mut win, test_splits_pair("a", false, .Comfortable), 0u64).len() == 0u64
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let fb = test_splits_frame(s, mut win, mut scene)
+        let (fg, bg) = brex.splits.Splits.colors(s)
+        assert test_splits_border_at(fb, 4.0, 28.0, 145.0, 128.0, accent) is .Some(_)
+        assert test_splits_border_at(fb, 153.0, 28.0, 143.0, 128.0, ui.Color.over_srgb(bg, fg, 0.20)) is .Some(_)
+    }
+}
+
+test "without an accent the focused border is as strong as the focus frame was" {
     provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         defer win.close()
@@ -2724,67 +2824,72 @@ test "separator lines stay faint and only the focused block has a strong frame" 
         let s = brex.splits.Splits.new()
         defer s.close()
 
-        let rect_a = test_splits_rect(0.0, 24.0, 300.0, 45.0)
-        let rect_b = test_splits_rect(0.0, 70.0, 300.0, 45.0)
-        let rect_c = test_splits_rect(0.0, 116.0, 300.0, 44.0)
-        let line_a = test_splits_rect(0.0, 69.0, 300.0, 1.0)
-        let line_b = test_splits_rect(0.0, 115.0, 300.0, 1.0)
-        let lines: Vec<brex.layout.ShownLine> = [
-            brex.layout.ShownLine { rect: line_a, under: 3u64 },
-            brex.layout.ShownLine { rect: line_b, under: 3u64 },
-        ]
-
-        let shown_a = brex.layout.Shown {
-            blocks: [
-                test_splits_block("a", "a", false, true, rect_a),
-                test_splits_block("b", "b", false, false, rect_b),
-                test_splits_block("c", "c", false, false, rect_c),
-            ],
-            lines: lines.clone(),
-        }
-        assert s.update(mut win, shown_a, 0u64).len() == 0u64
-        let fb_a = test_splits_frame(s, mut win, mut scene)
-        let top_a = test_splits_line_sum(fb_a, 69.0)
-        let bottom_a = test_splits_line_sum(fb_a, 115.0)
+        assert s.update(mut win, test_splits_pair("a", false, .Compact), 0u64).len() == 0u64
+        let fb = test_splits_frame(s, mut win, mut scene)
         let (fg, bg) = brex.splits.Splits.colors(s)
-        let faint = ui.Color.over_srgb(bg, fg, 0.20)
         let strong = ui.Color.over_srgb(bg, fg, 0.65)
-        assert test_splits_near(top_a, faint.r + faint.g + faint.b)
-        assert test_splits_near(bottom_a, top_a)
-        assert test_splits_border_at(fb_a, 0.0, 24.0, 300.0, 45.0, strong) is .Some(_)
-        assert test_splits_border_at(fb_a, 0.0, 70.0, 300.0, 45.0, strong) is .None
-        assert test_splits_border_at(fb_a, 0.0, 116.0, 300.0, 44.0, strong) is .None
-
-        let shown_c = brex.layout.Shown {
-            blocks: [
-                test_splits_block("a", "a", false, false, rect_a),
-                test_splits_block("b", "b", false, false, rect_b),
-                test_splits_block("c", "c", false, true, rect_c),
-            ],
-            lines: lines.clone(),
-        }
-        assert s.update(mut win, shown_c, 0u64).len() == 0u64
-        let scene_c = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
-        defer scene_c.close()
-        let fb_c = test_splits_frame(s, mut win, mut scene_c)
-        let top_c = test_splits_line_sum(fb_c, 69.0)
-        let bottom_c = test_splits_line_sum(fb_c, 115.0)
-        assert test_splits_near(top_c, top_a) && test_splits_near(bottom_c, top_a)
-        assert test_splits_border_at(fb_c, 0.0, 116.0, 300.0, 44.0, strong) is .Some(_)
-        assert test_splits_border_at(fb_c, 0.0, 24.0, 300.0, 45.0, strong) is .None
-        assert test_splits_border_at(fb_c, 0.0, 70.0, 300.0, 45.0, strong) is .None
-
-        let one = test_splits_shown([test_splits_block("only", "only", false, true, test_splits_rect(0.0, 24.0, 300.0, 136.0))])
-        assert s.update(mut win, one, 0u64).len() == 0u64
-        let scene_one = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
-        defer scene_one.close()
-        let fb_one = test_splits_frame(s, mut win, mut scene_one)
-        assert test_splits_line_sum(fb_one, 69.0) < 0.0 && test_splits_line_sum(fb_one, 115.0) < 0.0
-        assert test_splits_border_at(fb_one, 0.0, 24.0, 300.0, 136.0, strong) is .None
+        assert test_splits_border_at(fb, 0.0, 24.0, 151.0, 136.0, strong) is .Some(_)
+        assert test_splits_border_at(fb, 150.0, 24.0, 150.0, 136.0, strong) is .None
     }
 }
 
-test "a focused terminal frame is drawn under its scrollbar" {
+test "a block alone has no border" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let tiled = test_splits_layer("tiled", [0.0, 0.0, 1.0, 1.0], "a", false)
+
+        for density in [brex.look.Density.Compact, brex.look.Density.Comfortable] {
+            let view = test_splits_view("a", [tiled.clone()])
+            assert s.update(mut win, test_splits_arranged(view, density), 0u64).len() == 0u64
+            let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+            defer scene.close()
+            let fb = test_splits_frame(s, mut win, mut scene)
+            assert test_splits_borders(fb) == 0u64
+        }
+    }
+}
+
+test "only the blocks without the focus are dimmed, and the app losing focus dims nothing more" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        assert s.update(mut win, test_splits_pair("a", true, .Compact), 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed_shown(mut s, "a", "alpha")
+        test_splits_feed_shown(mut s, "b", "beta")
+
+        // The renderer blends in linear light, so a dark theme needs a lower opacity than a light one
+        // to look as dimmed.
+        for (light, app_focused) in [(false, true), (false, false), (true, true)] {
+            if light { s.set_theme(brex.theme.test_light_theme()) }
+            s.set_focus(mut win, app_focused, 0u64)
+            s.prepare_frames(mut win)
+            let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+            defer scene.close()
+            let fb = test_splits_frame(s, mut win, mut scene)
+            assert test_splits_text_alpha(scene, fb, "alpha") == 255u8
+            let dimmed = test_splits_text_alpha(scene, fb, "beta")
+            assert if light { dimmed >= 208u8 && dimmed <= 216u8 } else { dimmed >= 124u8 && dimmed <= 131u8 }
+        }
+
+        let alone = test_splits_shown([test_splits_block("b", "b", true, false, test_splits_rect(0.0, 24.0, 300.0, 136.0))])
+        assert s.update(mut win, alone, 0u64).len() == 0u64
+        s.prepare_frames(mut win)
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let fb = test_splits_frame(s, mut win, mut scene)
+        assert test_splits_text_alpha(scene, fb, "beta") == 255u8
+    }
+}
+
+test "Rex is told the size of the area inside the border, and the text stays in it" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         defer win.close()
@@ -2793,13 +2898,67 @@ test "a focused terminal frame is drawn under its scrollbar" {
         let s = brex.splits.Splits.new()
         defer s.close()
 
-        let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
-        let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
-        let initial = test_splits_shown([
-            test_splits_block("a", "a", true, true, rect_a),
-            test_splits_block("b", "b", true, false, rect_b),
-        ])
-        assert s.update(mut win, initial, 0u64).len() == 2u64
+        assert s.update(mut win, test_splits_pair("a", true, .Comfortable), 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 40))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed_shown(mut s, "a", "widewidewidewidewidewidewidewidewidewide")
+        s.prepare_frames(mut win)
+        let fb = test_splits_frame(s, mut win, mut scene)
+        for i in 0u64..fb.runs.len() {
+            if test_splits_run_text(scene, fb, i).contains("widewide") {
+                let clip = test_splits_run_clip(fb, i)
+                assert clip[0u64] >= 5.0 && clip[0u64] + clip[2u64] <= 148.0
+                assert clip[1u64] >= 29.0 && clip[1u64] + clip[3u64] <= 155.0
+            }
+        }
+
+        let (cols, rows) = test_splits_grid(s, "a")
+        assert test_splits_placed(s, "a", test_splits_rect(5.0, 29.0, 143.0, 126.0))
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+        assert s.load_and_type(mut rex, true, 0u64)?.len() == 0u64
+        let resize = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize.contains("\"block_id\":\"a\"") && resize.contains("\"columns\":${cols},\"rows\":${rows}")
+    }
+}
+
+test "a block takes the pointer up to each edge of its content, and its border and the gaps none" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        assert s.update(mut win, test_splits_pair("a", true, .Comfortable), 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..20 { test_splits_feed(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+
+        // "a" shows from 5 to 148 across and from 29 to 155 down.
+        assert test_splits_at(s, 5.0, 29.0, "a") && test_splits_at(s, 147.5, 154.5, "a")
+        assert s.block_at(4.5, 80.0) is .None && s.block_at(148.5, 80.0) is .None
+        assert s.block_at(80.0, 28.5) is .None && s.block_at(80.0, 155.5) is .None
+        assert s.block_at(151.0, 80.0) is .None && s.block_at(2.0, 80.0) is .None
+
+        let (_, grab_y) = test_splits_bar_grab(s, "a")
+        let edge: (f32, f32) = (147.5, grab_y)
+        s.feed_event(mut win, test_splits_pointer_event(ui.engine.EV_DOWN, edge.0, edge.1), edge, 0u64)
+        assert test_splits_bar_dragging(s, "a")
+    }
+}
+
+test "the scrollbar draws inside the focused block's border" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        assert s.update(mut win, test_splits_pair("a", true, .Compact), 0u64).len() == 2u64
         s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
         s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
         for n in 0..20 { test_splits_feed_shown(mut s, "a", "line $n\r\n") }
@@ -2807,15 +2966,8 @@ test "a focused terminal frame is drawn under its scrollbar" {
         s.prepare_frames(mut win)
 
         let fb = test_splits_frame(s, mut win, mut scene)
-        let (fg, bg) = brex.splits.Splits.colors(s)
-        let strong = ui.Color.over_srgb(bg, fg, 0.65)
-        let frame = test_splits_border_at(fb, 0.0, 24.0, 150.0, 136.0, strong)
-        let bar = test_splits_bar_at(fb, 140.0)
-        match (frame, bar) {
-            (.Some(frame_at), .Some(bar_at)) => assert frame_at < bar_at,
-            (_, _) => assert false,
-        }
-        assert test_splits_border_at(fb, 151.0, 24.0, 149.0, 136.0, strong) is .None
+        // "a" shows up to 150, where its border is, and the bar is 6 wide.
+        assert test_splits_bar_at(fb, 140.0) is .Some(_)
     }
 }
 
@@ -2856,14 +3008,12 @@ test "layout changes ask for a redraw that only preparing frames clears, and unc
 
         let rect_a = test_splits_rect(0.0, 24.0, 150.0, 136.0)
         let rect_b = test_splits_rect(151.0, 24.0, 149.0, 136.0)
-        let line = brex.layout.ShownLine { rect: test_splits_rect(150.0, 24.0, 1.0, 136.0), under: 2u64 }
 
         let initial = brex.layout.Shown {
             blocks: [
                 test_splits_block("a", "a", false, true, rect_a),
                 test_splits_block("b", "b", false, false, rect_b),
             ],
-            lines: [line],
         }
         assert s.update(mut win, initial, 0u64).len() == 0u64
         assert !s.needs_redraw()
@@ -2873,7 +3023,6 @@ test "layout changes ask for a redraw that only preparing frames clears, and unc
                 test_splits_block("a", "a", false, true, rect_a),
                 test_splits_block("b", "b", false, false, rect_b),
             ],
-            lines: [line],
         }
         assert s.update(mut win, same, 0u64).len() == 0u64
         assert !s.needs_redraw()
@@ -2883,7 +3032,6 @@ test "layout changes ask for a redraw that only preparing frames clears, and unc
                 test_splits_block("a", "a", false, false, rect_a),
                 test_splits_block("b", "b", false, true, rect_b),
             ],
-            lines: [line],
         }
         assert s.update(mut win, moved_focus, 0u64).len() == 0u64
         assert s.needs_redraw()
@@ -2895,21 +3043,18 @@ test "layout changes ask for a redraw that only preparing frames clears, and unc
                 test_splits_block("a", "renamed", false, false, rect_a),
                 test_splits_block("b", "b", false, true, rect_b),
             ],
-            lines: [line],
         }
         assert s.update(mut win, renamed, 0u64).len() == 0u64
         assert s.needs_redraw()
         s.prepare_frames(mut win)
         assert !s.needs_redraw()
 
-        let moved_line = brex.layout.Shown {
-            blocks: [
-                test_splits_block("a", "renamed", false, false, rect_a),
-                test_splits_block("b", "b", false, true, rect_b),
-            ],
-            lines: [brex.layout.ShownLine { rect: test_splits_rect(149.0, 24.0, 1.0, 136.0), under: 2u64 }],
-        }
-        assert s.update(mut win, moved_line, 0u64).len() == 0u64
+        let framed = test_splits_shown([
+            test_splits_block("a", "renamed", false, false, rect_a),
+            test_splits_block("b", "b", false, true, rect_b),
+        ])
+        framed.blocks[0].framed = true
+        assert s.update(mut win, framed, 0u64).len() == 0u64
         assert s.needs_redraw()
         s.prepare_frames(mut win)
         assert !s.needs_redraw()
@@ -2919,14 +3064,13 @@ test "layout changes ask for a redraw that only preparing frames clears, and unc
                 test_splits_block("a", "renamed", false, false, rect_a),
                 test_splits_block("b", "b", false, true, test_splits_rect(152.0, 24.0, 148.0, 136.0)),
             ],
-            lines: [brex.layout.ShownLine { rect: test_splits_rect(149.0, 24.0, 1.0, 136.0), under: 2u64 }],
         }
         assert s.update(mut win, moved_block, 0u64).len() == 0u64
         assert s.needs_redraw()
         s.prepare_frames(mut win)
         assert !s.needs_redraw()
 
-        let _ = s.update(mut win, moved_line, 0u64)
+        let _ = s.update(mut win, initial, 0u64)
         assert s.needs_redraw()
         s.presented()
         assert s.needs_redraw()
@@ -2991,4 +3135,18 @@ test "visiting terminals does not copy slot state" {
 
         test_splits_begin_events_no_heap(mut s)
     }
+}
+
+namespace brex.theme
+
+priv fn test_accent_theme(accent: ui.Color) -> Colors {
+    let colors = builtin()
+    colors.accent = .Some(accent)
+    colors
+}
+
+priv fn test_light_theme() -> Colors {
+    let colors = builtin()
+    colors.kind = .Light
+    colors
 }

@@ -4,7 +4,7 @@ namespace brex.layout
 pub const TERMINAL: str = "com.superlogical.terminal"
 priv const TILED: str = "tiled"
 priv const MINIMIZED: str = "minimized"
-priv const LINE_W: i64 = 1
+priv const SPACE_W: i64 = 1
 priv const BOUNDS_COORDS: u64 = 4
 priv const RESIZE_STEP: f32 = 0.05
 priv const MIN_RATIO: f32 = 0.05
@@ -241,24 +241,18 @@ pub struct ShownBlock {
     pub focused: bool,
     pub rect: brex.terminal.Rect,
     pub floating: bool,
+    /// Whether it has a border: not when it is the only block, or zoomed.
+    pub framed: bool = false,
 }
 
-/// A one-point separation line, painted under the first `under` blocks in `Shown.blocks`.
-@derive(Copy, Eq)
-pub struct ShownLine {
-    pub rect: brex.terminal.Rect,
-    pub under: u64,
-}
-
-/// The active tab's blocks from front to back, and the one-point lines that separate neighbours.
+/// The active tab's blocks from front to back. Split neighbours are one point apart.
 pub struct Shown {
     pub blocks: Vec<ShownBlock>,
-    pub lines: Vec<ShownLine>,
 }
 
-/// The blocks the active tab shows and the lines between them, in app window points.
+/// The blocks the active tab shows, in app window points.
 pub fn shown(view: brex.rex.SessionView, area: brex.terminal.Rect) -> Shown {
-    let out = Shown { blocks: [], lines: [] }
+    let out = Shown { blocks: [] }
     let (window, _, _) = active_window(view) ?? return out
     let focus = window.focused_block_id.clone()
     let frame = whole_frame(area)
@@ -274,19 +268,19 @@ pub fn shown(view: brex.rex.SessionView, area: brex.terminal.Rect) -> Shown {
         for n in 0u64..layers.len() {
             let li = layers.len() - 1u64 - n
             let layer = layers[li].clone()
-            let line_start = out.lines.len()
 
             if layer.kind == TILED {
                 place_tiled(layer, focus, tiled_zoom, skip, frame, mut out)
             } else if layer.state != MINIMIZED {
                 place_floating(layer, focus, skip, area, mut out)
             }
-
-            let under = out.blocks.len()
-            for i in line_start..out.lines.len() {
-                out.lines[i].under = under
-            }
         }
+    }
+
+    let crowded = out.blocks.len() > 1u64
+    for i in 0u64..out.blocks.len() {
+        let id: Option<str> = .Some(out.blocks[i].block_id.clone())
+        out.blocks[i].framed = id != zoom && id != tiled_zoom && (crowded || out.blocks[i].floating)
     }
     out
 }
@@ -521,8 +515,8 @@ priv fn place_split(split: brex.rex.Split, layer: brex.rex.Layer, focus: Option<
     frame: Frame, skip: Option<str>, floating: bool, mut out: Shown) {
     let horizontal = split.direction == "horizontal"
     let total = if horizontal { frame.w } else { frame.h }
-    let line_len = if total > 0 { LINE_W } else { 0 }
-    let usable = total - line_len
+    let space = if total > 0 { SPACE_W } else { 0 }
+    let usable = total - space
 
     let ratio = split.ratio
     let part = if ratio <= 0.0 {
@@ -534,22 +528,19 @@ priv fn place_split(split: brex.rex.Split, layer: brex.rex.Layer, focus: Option<
     }
     let rest = usable - part
 
-    let (before, line, after) = if horizontal {
+    let (before, after) = if horizontal {
         (
             Frame { x: frame.x, y: frame.y, w: part, h: frame.h },
-            Frame { x: frame.x + part, y: frame.y, w: line_len, h: frame.h },
-            Frame { x: frame.x + part + line_len, y: frame.y, w: rest, h: frame.h },
+            Frame { x: frame.x + part + space, y: frame.y, w: rest, h: frame.h },
         )
     } else {
         (
             Frame { x: frame.x, y: frame.y, w: frame.w, h: part },
-            Frame { x: frame.x, y: frame.y + part, w: frame.w, h: line_len },
-            Frame { x: frame.x, y: frame.y + part + line_len, w: frame.w, h: rest },
+            Frame { x: frame.x, y: frame.y + part + space, w: frame.w, h: rest },
         )
     }
 
     walk(split.before, layer, focus, before, skip, floating, mut out)
-    out.lines.push(ShownLine { rect: rect_of(line), under: 0u64 })
     walk(split.after, layer, focus, after, skip, floating, mut out)
 }
 
@@ -743,9 +734,6 @@ test "the real view places one block left and two stacked on the right" {
     assert shown.blocks[2].focused
     assert same_rect(shown.blocks[2].rect, 501.0, 363.0, 500.0, 338.0)
 
-    assert shown.lines.len() == 2u64
-    assert same_rect(shown.lines[0].rect, 500.0, 24.0, 1.0, 677.0)
-    assert same_rect(shown.lines[1].rect, 501.0, 362.0, 500.0, 1.0)
 }
 
 priv fn leaf(id: str) -> brex.rex.Layout {
@@ -789,7 +777,8 @@ priv fn view_of_layers(layers: Vec<brex.rex.Layer>, focus: str) -> brex.rex.Sess
     view_with_zoom(layers, focus, .None, .None)
 }
 
-// Every rectangle and line stays inside the area and together they cover it exactly.
+// Every block stays inside the area, and with the point after it towards each neighbour they
+// cover the area exactly.
 priv fn assert_partition(shown: Shown, area: brex.terminal.Rect) {
     let right = area.x + area.width
     let bottom = area.y + area.height
@@ -799,15 +788,9 @@ priv fn assert_partition(shown: Shown, area: brex.terminal.Rect) {
         assert block.rect.x >= area.x && block.rect.y >= area.y
         assert block.rect.x + block.rect.width <= right
         assert block.rect.y + block.rect.height <= bottom
-        covered += block.rect.width * block.rect.height
-    }
-    for line in shown.lines {
-        let rect = line.rect
-        assert rect.width >= 0.0 && rect.height >= 0.0
-        assert rect.x >= area.x && rect.y >= area.y
-        assert rect.x + rect.width <= right
-        assert rect.y + rect.height <= bottom
-        covered += rect.width * rect.height
+        let wide = block.rect.width + if block.rect.x + block.rect.width < right { 1.0 } else { 0.0 }
+        let tall = block.rect.height + if block.rect.y + block.rect.height < bottom { 1.0 } else { 0.0 }
+        covered += wide * tall
     }
     assert covered == area.width * area.height
 }
@@ -825,13 +808,10 @@ test "a nested split at an odd size keeps whole points with no gaps or overlaps"
     assert same_rect(shown.blocks[0].rect, 13.0, 29.0, 500.0, 677.0)
     assert same_rect(shown.blocks[1].rect, 514.0, 29.0, 500.0, 169.0)
     assert same_rect(shown.blocks[2].rect, 514.0, 199.0, 500.0, 507.0)
-    assert shown.lines.len() == 2u64
-    assert same_rect(shown.lines[0].rect, 513.0, 29.0, 1.0, 677.0)
-    assert same_rect(shown.lines[1].rect, 514.0, 198.0, 500.0, 1.0)
     assert_partition(shown, board)
 }
 
-test "three blocks in a row share whole points and separator lines" {
+test "three blocks in a row share whole points with one between neighbours" {
     let tree = split_node("horizontal", 1.0 / 3.0,
         leaf("a"),
         split_node("horizontal", 0.5, leaf("b"), leaf("c")))
@@ -844,9 +824,6 @@ test "three blocks in a row share whole points and separator lines" {
     assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 333.0, 677.0)
     assert same_rect(shown.blocks[1].rect, 334.0, 24.0, 333.0, 677.0)
     assert same_rect(shown.blocks[2].rect, 668.0, 24.0, 333.0, 677.0)
-    assert shown.lines.len() == 2u64
-    assert same_rect(shown.lines[0].rect, 333.0, 24.0, 1.0, 677.0)
-    assert same_rect(shown.lines[1].rect, 667.0, 24.0, 1.0, 677.0)
     assert_partition(shown, board)
 }
 
@@ -862,7 +839,6 @@ test "a zoomed tiled block fills the area and hides the others" {
     assert shown.blocks[0].focused
     assert shown.blocks[0].terminal
     assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 1000.0, 600.0)
-    assert shown.lines.len() == 0u64
     assert_partition(shown, board)
 }
 
@@ -903,7 +879,6 @@ test "a tiled layer without a layout shows its focused block over the whole area
     assert shown.blocks[0].focused
     assert shown.blocks[0].terminal
     assert same_rect(shown.blocks[0].rect, 7.0, 24.0, 900.0, 500.0)
-    assert shown.lines.len() == 0u64
     assert_partition(shown, board)
 }
 
@@ -926,8 +901,6 @@ test "a floating layer without bounds fills the area in front of the tiled block
     assert same_rect(shown.blocks[1].rect, 7.0, 24.0, 450.0, 500.0)
     assert shown.blocks[2].block_id == "b" && !shown.blocks[2].floating
     assert same_rect(shown.blocks[2].rect, 458.0, 24.0, 449.0, 500.0)
-    assert shown.lines.len() == 1u64
-    assert same_rect(shown.lines[0].rect, 457.0, 24.0, 1.0, 500.0)
 }
 
 test "a floating focused block fills the area when the tab has no tiled layer" {
@@ -941,7 +914,6 @@ test "a floating focused block fills the area when the tab has no tiled layer" {
     assert shown.blocks[0].terminal
     assert shown.blocks[0].focused
     assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 800.0, 600.0)
-    assert shown.lines.len() == 0u64
     assert_partition(shown, board)
 }
 
@@ -959,8 +931,6 @@ test "a tiled focused block keeps its splits behind a floating layer" {
     assert shown.blocks[2].block_id == "b" && !shown.blocks[2].floating && shown.blocks[2].focused
     assert same_rect(shown.blocks[0].rect, 0.0, 24.0, 800.0, 600.0)
     assert same_rect(shown.blocks[2].rect, 401.0, 24.0, 399.0, 600.0)
-    assert shown.lines.len() == 1u64
-    assert same_rect(shown.lines[0].rect, 400.0, 24.0, 1.0, 600.0)
 }
 
 test "a floating layer sits inside its bounds over the tiled blocks" {
@@ -978,7 +948,6 @@ test "a floating layer sits inside its bounds over the tiled blocks" {
     assert shown.blocks[1].block_id == "a" && !shown.blocks[1].focused
     assert shown.blocks[2].block_id == "b" && shown.blocks[2].focused
     assert same_rect(shown.blocks[2].rect, 401.0, 24.0, 399.0, 600.0)
-    assert shown.lines.len() == 1u64
 }
 
 test "a layer of an unknown kind is drawn as floating" {
@@ -1027,7 +996,6 @@ test "a zoomed tiled block fills the area behind the floating layers" {
     assert same_rect(shown.blocks[0].rect, 200.0, 174.0, 400.0, 300.0)
     assert shown.blocks[1].block_id == "a" && !shown.blocks[1].floating && !shown.blocks[1].focused
     assert same_rect(shown.blocks[1].rect, 0.0, 24.0, 800.0, 600.0)
-    assert shown.lines.len() == 0u64
 }
 
 test "a zoomed floating block fills the area in front of every layer" {
@@ -1048,7 +1016,6 @@ test "a zoomed floating block fills the area in front of every layer" {
     assert same_rect(shown.blocks[1].rect, 200.0, 174.0, 400.0, 300.0)
     assert shown.blocks[2].block_id == "a" && !shown.blocks[2].floating && !shown.blocks[2].focused
     assert same_rect(shown.blocks[2].rect, 0.0, 24.0, 800.0, 600.0)
-    assert shown.lines.len() == 0u64
 }
 
 test "a zoomed block equal to the tiled zoom is drawn once behind floating layers" {
@@ -1065,7 +1032,6 @@ test "a zoomed block equal to the tiled zoom is drawn once behind floating layer
     assert same_rect(shown.blocks[0].rect, 200.0, 174.0, 400.0, 300.0)
     assert shown.blocks[1].block_id == "a" && !shown.blocks[1].floating && shown.blocks[1].focused
     assert same_rect(shown.blocks[1].rect, 0.0, 24.0, 800.0, 600.0)
-    assert shown.lines.len() == 0u64
 }
 
 test "a floating layer's split layout is laid out inside its bounds" {
@@ -1084,8 +1050,6 @@ test "a floating layer's split layout is laid out inside its bounds" {
     assert same_rect(shown.blocks[1].rect, 400.0, 325.0, 400.0, 299.0)
     assert shown.blocks[2].block_id == "a" && !shown.blocks[2].floating
     assert same_rect(shown.blocks[2].rect, 0.0, 24.0, 800.0, 600.0)
-    assert shown.lines.len() == 1u64
-    assert same_rect(shown.lines[0].rect, 400.0, 324.0, 400.0, 1.0)
 }
 
 test "resize moves the nearest horizontal border one step each way" {
@@ -1271,6 +1235,5 @@ test "a tiny area keeps every edge inside it and no rectangle negative" {
     let shown = shown(view, board)
 
     assert shown.blocks.len() == 3u64
-    assert shown.lines.len() == 2u64
     assert_partition(shown, board)
 }

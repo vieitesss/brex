@@ -22,6 +22,7 @@ pub struct Contents {
     priv tabs_bar: brex.tabbar.State = brex.tabbar.State.new(),
     priv splits: brex.splits.Splits = brex.splits.Splits.new(),
     priv tabs_dirty: bool = false,
+    priv density: brex.look.Density = brex.look.DEFAULT,
     priv pointer: (f32, f32),
     /// Escape ended a drag, so its repeats and release are not the terminal's either.
     priv escape_taken: bool = false,
@@ -159,6 +160,15 @@ pub fn Contents.resize(mut c: Contents, view: brex.rex.SessionView, mut win: ui.
     c.tabs_dirty = true
 }
 
+/// Takes a new density: the bar gets its height and everything is laid out as for a resize.
+priv fn Contents.set_density(mut c: Contents, density: brex.look.Density, view: brex.rex.SessionView,
+    mut win: ui.Window, window: (f32, f32), covered: bool, now: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    c.density = density
+    c.tabs_bar.height = brex.look.sizes(density).bar_h
+    Contents.resize(mut c, view, mut win, window, covered, now)
+}
+
 /// Takes the app window's focus changes and, unless something covers the blocks, the pointer and
 /// the wheel.
 pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Event, covered: bool,
@@ -260,7 +270,8 @@ pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.Loop
 priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
     window: (f32, f32), now: u64) -> (u64, Vec<str>)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
-    let shown = brex.layout.shown(view, area_below(c.tabs_bar, window))
+    let area = area_below(c.tabs_bar, window)
+    let shown = brex.look.arrange(brex.layout.shown(view, area), area, brex.look.sizes(c.density))
     let shown_count = shown.blocks.len()
     let missing = brex.splits.Splits.update(mut c.splits, mut win, shown, now)
     (shown_count, missing)
@@ -384,7 +395,7 @@ priv fn test_forget_names(mut c: Contents) {
     c.names = brex.names.Names.new()
 }
 
-/// Sets the bar's height, which nothing changes while brex runs yet.
+/// Sets the bar's height to one no density has.
 priv fn test_set_bar_height(mut c: Contents, height: f32) {
     c.tabs_bar.height = height
 }
@@ -422,6 +433,48 @@ priv fn contents_showing(mut win: ui.Window, move t: brex.terminal.Terminal, win
     let _ = brex.contents.Contents.follow(mut contents, view, mut win, window, 0u64)
     brex.contents.Contents.add(mut contents, mut win, move t, 0u64)
     contents
+}
+
+test "a new density lays out the bar and the blocks again and tells Rex the new sizes" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-density", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let view = test_splits_pair_view("a", true)
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.add(mut contents, mut win, test_terminal("a", (4, 12))?, 0u64)
+        brex.contents.Contents.add(mut contents, mut win, test_terminal("b", (4, 12))?, 0u64)
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        // Compact: a 26 point bar, and blocks sharing one line.
+        assert placed_in(mut contents, "a", test_splits_rect(1.0, 27.0, 149.0, 132.0))
+        assert placed_in(mut contents, "b", test_splits_rect(151.0, 27.0, 148.0, 132.0))
+        assert brex.contents.Contents.load_and_type(mut contents, mut rex, true, 0u64)?.len() == 0u64
+        let _ = test_splits_sent(server, "com.superlogical.terminal.resize")
+        let _ = test_splits_sent(server, "com.superlogical.terminal.resize")
+
+        brex.contents.Contents.set_density(mut contents, .Comfortable, view, mut win, (300.0, 160.0),
+            false, 0u64)
+        assert brex.contents.Contents.needs_draw(contents)
+        assert placed_in(mut contents, "a", test_splits_rect(5.0, 37.0, 143.0, 118.0))
+        assert placed_in(mut contents, "b", test_splits_rect(154.0, 37.0, 141.0, 118.0))
+
+        assert brex.contents.Contents.load_and_type(mut contents, mut rex, true, 1_000_000_000u64)?.len() == 0u64
+        for block in ["a", "b"] {
+            let (cols, rows) = contents.with_splits(|mut splits: brex.splits.Splits| test_splits_grid(splits, block))
+            let resize = test_splits_sent(server, "com.superlogical.terminal.resize")
+            assert resize.contains("\"block_id\":\"${block}\"")
+            assert resize.contains("\"columns\":${cols},\"rows\":${rows}")
+        }
+    }
+}
+
+priv fn placed_in(mut c: brex.contents.Contents, block: str, rect: brex.terminal.Rect) -> bool {
+    c.with_splits(|mut splits: brex.splits.Splits| test_splits_placed(splits, block, rect))
 }
 
 test "a tab change, a name change and a resize ask for a draw, and drawing clears it" {
@@ -526,7 +579,8 @@ test "the blocks, a press on the bar and the drawing all follow another bar heig
 
         let .Some(placed) = brex.contents.Contents.with_splits(mut contents,
             |mut s: brex.splits.Splits| test_splits_slot_rect(s, "a")) else { assert false; return }
-        assert placed.y == 40.0 && placed.height == 60.0
+        // Inside the upper block's border.
+        assert placed.y == 41.0 && placed.height == 59.0
 
         let on_bar = brex.input.decode(pointer_event(ui.engine.EV_DOWN, 10.0, 30.0))
         assert brex.contents.Contents.take(mut contents, mut win, on_bar, false, 0u64) is .Pick
@@ -535,10 +589,12 @@ test "the blocks, a press on the bar and the drawing all follow another bar heig
         let fb = ui.engine.FrameBuffers.new()
         fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
         ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
-        // The upper block, the line between them, the lower block.
-        let _ = test_splits_solid_at(fb, 0.0, 40.0, 300.0, 60.0)
-        let _ = test_splits_solid_at(fb, 0.0, 100.0, 300.0, 1.0)
-        let _ = test_splits_solid_at(fb, 0.0, 101.0, 300.0, 59.0)
+        // The upper block, the lower block, and the lower one's border from the line they share.
+        let (fg, bg) = brex.contents.Contents.with_splits(mut contents,
+            |mut s: brex.splits.Splits| brex.splits.Splits.colors(s))
+        let _ = test_splits_solid_at(fb, 1.0, 41.0, 298.0, 59.0)
+        let _ = test_splits_solid_at(fb, 1.0, 101.0, 298.0, 58.0)
+        assert test_splits_border_at(fb, 0.0, 100.0, 300.0, 60.0, ui.Color.over_srgb(bg, fg, 0.20)) is .Some(_)
     }
 }
 
