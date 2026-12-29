@@ -30,7 +30,7 @@ To install to another directory or choose a specific release, set `BREX_PREFIX` 
 on `sh`:
 
 ```sh
-curl -fsSL https://github.com/vieitesss/brex/releases/latest/download/install.sh | BREX_PREFIX=/opt/brex BREX_VERSION=v0.1.0 sh
+curl -fsSL https://github.com/vieitesss/brex/releases/latest/download/install.sh | BREX_PREFIX=/opt/brex BREX_VERSION=v0.2.0 sh
 ```
 
 ## Use
@@ -133,7 +133,7 @@ and `⎿`, such as Adwaita Mono, and a color emoji font such as Noto Color Emoji
 dependencies in `package.blood` `.Blood` again, run `blood pkg lock` and `mise run check`, then delete
 the tool and these two paragraphs.
 
-To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.1.0`.
+To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.2.0`.
 
 ## License
 
