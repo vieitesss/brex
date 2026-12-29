@@ -22,14 +22,16 @@ priv fn progress(t: Timeline) -> f32 {
     1.0 - left * left
 }
 
-/// Moves on to `now`. Returns whether it still runs, and whether a frame is due. It follows the
-/// clock, so a late step lands where an earlier one would have led.
-priv fn advance(mut t: Timeline, now: u64) -> (bool, bool) {
-    if now >= t.started + t.length { return (false, true) }
+/// Moves on to `now`, asking `s` for a frame when one is due. Returns the timeline while it still
+/// runs. It follows the clock, so a late step lands where an earlier one would have led.
+priv fn advance(mut s: Splits, t: Timeline, now: u64) -> Option<Timeline> {
+    let ended = now >= t.started + t.length
+    let due = ended || now >= t.stepped + ANIMATION_FRAME_NS
+    if due { s.dirty = true }
+    if ended { return .None }
 
-    let due = now >= t.stepped + ANIMATION_FRAME_NS
-    if due { t.stepped = now }
-    (true, due)
+    let stepped = if due { now } else { t.stepped }
+    .Some(Timeline { stepped, ..t })
 }
 
 /// How long the loop may wait before the next frame.
@@ -65,8 +67,9 @@ priv fn same_frames(old: Vec<Slot>, next: Vec<Slot>) -> bool {
 
 /// The movement from what is on screen to `next`, when a split opened, closed or zoomed and
 /// something has a way to go. Blocks whose places only changed size, as on a resize, don't move.
-priv fn motion_to(motion: Option<Motion>, old: Vec<Slot>, next: Vec<Slot>, now: u64) -> Option<Motion> {
-    let zoom = zoomed(old) != zoomed(next)
+priv fn motion_to(motion: Option<Motion>, old: Vec<Slot>, next: Vec<Slot>, zoomed_was: Option<str>,
+    zoomed_now: Option<str>, now: u64) -> Option<Motion> {
+    let zoom = zoomed_was != zoomed_now
     if !zoom && same_blocks(old, next) { return .None }
 
     let from: Vec<(str, brex.terminal.Rect)> = []
@@ -83,7 +86,7 @@ priv fn motion_to(motion: Option<Motion>, old: Vec<Slot>, next: Vec<Slot>, now: 
     }
     if from.is_empty() { return .None }
 
-    let front: Option<str> = if !zoom { .None } else if zoomed(next) is .Some(block) { .Some(block) } else { zoomed(old) }
+    let front: Option<str> = if !zoom { .None } else if zoomed_now is .Some(block) { .Some(block.clone()) } else { zoomed_was.clone() }
     .Some(Motion { time: timeline(now, MOTION_NS), from: move from, front })
 }
 
@@ -148,9 +151,12 @@ priv fn drawn_block(motion: Option<Motion>, shown: brex.layout.ShownBlock) -> br
     out
 }
 
+/// Which slot is drawn `i`th: `order` is empty when each is in its own place.
+priv fn ordered(order: Vec<u64>, i: u64) -> u64 { if order.is_empty() { i } else { order[i] } }
+
 /// The slots' places, front-most first, with `front` brought over the other blocks of its layer.
-priv fn draw_order(slots: Vec<Slot>, front: Option<str>) -> Vec<u64> {
-    let lifted: Option<u64> = if front is .Some(block) { slot_index(slots, block) } else { .None }
+priv fn draw_order(slots: Vec<Slot>, front: str) -> Vec<u64> {
+    let lifted = slot_index(slots, front)
     let order: Vec<u64> = []
     let placed = false
 
@@ -170,11 +176,11 @@ namespace brex.rex
 priv const TEST_MOTION_START: u64 = 1_000_000_000
 
 /// Labels in unframed rectangles, with `zoomed` zoomed.
-priv fn test_motion_shown(blocks: [(str, brex.terminal.Rect)], zoomed: str = "") -> brex.layout.Shown {
+priv fn test_motion_shown(blocks: [(str, brex.terminal.Rect)], zoomed: Option<str> = .None) -> brex.layout.Shown {
     let out: Vec<brex.layout.ShownBlock> = []
     for (id, rect) in blocks {
         let block = test_splits_block(id, id, false, false, rect)
-        block.zoomed = id == zoomed
+        block.zoomed = zoomed == .Some(id.clone())
         out.push(move block)
     }
     test_splits_shown(move out)
@@ -205,15 +211,15 @@ priv fn test_motion_lone() -> brex.layout.Shown {
     test_motion_shown([("a", test_splits_rect(10.0, 30.0, 280.0, 120.0))])
 }
 
-priv fn test_motion_split(zoomed: str = "") -> brex.layout.Shown {
+priv fn test_motion_split() -> brex.layout.Shown {
     test_motion_shown([
         ("a", test_splits_rect(10.0, 30.0, 140.0, 120.0)),
         ("b", test_splits_rect(150.0, 30.0, 140.0, 120.0)),
-    ], zoomed)
+    ])
 }
 
 priv fn test_motion_zoom() -> brex.layout.Shown {
-    test_motion_shown([("b", test_splits_rect(10.0, 30.0, 280.0, 120.0))], "b")
+    test_motion_shown([("b", test_splits_rect(10.0, 30.0, 280.0, 120.0))], .Some("b"))
 }
 
 test "a split that opens grows out of the shared border as its neighbour makes room, fast at first" {

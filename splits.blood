@@ -222,26 +222,23 @@ priv fn level(fade: Option<Fade>, shown: brex.layout.ShownBlock) -> f32 {
 /// Moves the fade and the movement on to `now`, asking for a frame when one is due.
 pub fn Splits.animate(mut s: Splits, now: u64) needs { std.sys.Net, std.sys.Random } {
     if std.mem.replace(mut s.fade, .None) is .Some(fade) {
-        let time = fade.time
-        let (running, due) = advance(mut time, now)
-        if due { s.dirty = true }
-        if running { s.fade = .Some(Fade { time, ..move fade }) }
+        if advance(mut s, fade.time, now) is .Some(time) { s.fade = .Some(Fade { time, ..move fade }) }
     }
 
     if std.mem.replace(mut s.motion, .None) is .Some(motion) {
-        let time = motion.time
-        let (running, due) = advance(mut time, now)
-        if due { s.dirty = true }
-        if running { s.motion = .Some(Motion { time, ..move motion }) }
+        if advance(mut s, motion.time, now) is .Some(time) {
+            s.motion = .Some(Motion { time, ..move motion })
+        } else {
+            replace_motion(mut s, .None)
+        }
     }
-    if s.motion is .None { drop_leaving(mut s) }
 }
 
 /// Shows the final state of a fade and of a movement at once.
-pub fn Splits.end_animations(mut s: Splits) {
+pub fn Splits.end_animations(mut s: Splits) needs { std.sys.Net, std.sys.Random } {
     if s.fade is .None && s.motion is .None { return }
     s.fade = .None
-    s.motion = .None
+    replace_motion(mut s, .None)
     s.dirty = true
 }
 
@@ -258,13 +255,21 @@ pub fn Splits.animation_wait_ms(s: Splits, now: u64) -> Option<u64> {
 priv fn follow_motion(mut s: Splits, old: Vec<Slot>, next: Vec<Slot>, now: u64, glides: bool) -> bool
     needs { std.sys.Net, std.sys.Random } {
     // Such as a focus change or a new title: a movement under way goes on.
-    if zoomed(old) == zoomed(next) && same_blocks(old, next) && same_frames(old, next) { return false }
+    let zoomed_was = zoomed(old)
+    let zoomed_now = zoomed(next)
+    if zoomed_was == zoomed_now && same_blocks(old, next) && same_frames(old, next) { return false }
 
-    let motion: Option<Motion> = if glides { motion_to(s.motion, old, next, now) } else { .None }
-    s.motion = move motion
-    drop_leaving(mut s)
+    let motion: Option<Motion> = if glides { motion_to(s.motion, old, next, zoomed_was, zoomed_now, now) } else { .None }
+    replace_motion(mut s, move motion)
 
-    s.motion is .Some(_) && zoomed(next) is .Some(_) && zoomed(old) is .None
+    s.motion is .Some(_) && zoomed_now is .Some(_) && zoomed_was is .None
+}
+
+/// Puts `next` in place of the movement under way, which ends it: the splits a zoom hid under it
+/// close. Their unsent keys and streams were seen to when they were hidden.
+priv fn replace_motion(mut s: Splits, move next: Option<Motion>) needs { std.sys.Net, std.sys.Random } {
+    s.motion = move next
+    close_slots(std.mem.replace(mut s.leaving, Vec.new_linear<Slot>()))
 }
 
 /// Keeps the slots a zoom hid to be drawn, without their streams, and closes the rest.
@@ -289,11 +294,6 @@ priv fn park_slots(mut s: Splits, move slots: Vec<Slot>) needs { std.sys.Net, st
         s.leaving.push_linear(Slot { shown, content: move kept, told_focus, drained })
     }
     drop_slots(mut s, move gone)
-}
-
-priv fn drop_leaving(mut s: Splits) needs { std.sys.Net, std.sys.Random } {
-    let leaving = std.mem.replace(mut s.leaving, Vec.new_linear<Slot>())
-    drop_slots(mut s, move leaving)
 }
 
 /// Saves what was typed in a terminal about to close, for the one focused next.
@@ -648,12 +648,11 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, look: brex.look.Loo
 
     // Front-most first, where each is drawn: the slots, then those a zoom is hiding.
     let front: Option<str> = if s.motion is .Some(running) { running.front.clone() } else { .None }
-    let order = draw_order(s.slots, front)
+    let order: Vec<u64> = if front is .Some(block) { draw_order(s.slots, block) } else { [] }
+    let slots = s.slots.len_linear()
     let blocks: Vec<brex.layout.ShownBlock> = []
-    for i in order { blocks.push(drawn_block(s.motion, s.slots[i].shown)) }
-    if s.motion is .Some(_) {
-        for i in 0u64..s.leaving.len_linear() { blocks.push(s.leaving[i].shown.clone()) }
-    }
+    for i in 0u64..slots { blocks.push(drawn_block(s.motion, s.slots[ordered(order, i)].shown)) }
+    for i in 0u64..s.leaving.len_linear() { blocks.push(s.leaving[i].shown.clone()) }
 
     let several = blocks.len() > 1u64
     let faint = ui.Color.over_srgb(bg, fg, BORDER_FAINT)
@@ -674,10 +673,10 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, look: brex.look.Loo
             } else {
                 .None
             }
-            if i < order.len() {
-                draw_slot(s.slots[order[i]], shown.rect, i, top, styles, dim ?? styles.plain, mut v)
+            if i < slots {
+                draw_slot(s.slots[ordered(order, i)], shown.rect, i, top, styles, dim ?? styles.plain, mut v)
             } else {
-                draw_slot(s.leaving[i - order.len()], shown.rect, i, top, styles, dim ?? styles.plain, mut v)
+                draw_slot(s.leaving[i - slots], shown.rect, i, top, styles, dim ?? styles.plain, mut v)
             }
             let under_pointer: Option<brex.header.Part> = match over {
                 .Some(hit) if hit.block == shown.block_id => .Some(hit.part),
@@ -3693,6 +3692,39 @@ test "visiting terminals does not copy slot state" {
         defer std.sys.Net.close_quiet(move peer_b)
 
         test_splits_begin_events_no_heap(mut s)
+    }
+}
+
+test "a new theme or look in the middle of a zoom closes the splits the zoom hid" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+
+        // A new theme recolors the terminals, and a new look only ends the animations.
+        for recolors in [true, false] {
+            let s = brex.splits.Splits.new()
+            defer s.close()
+            let (hidden, zoomed) = test_splits_two(mut s, mut win,
+                test_splits_rect(0.0, 24.0, 150.0, 136.0), test_splits_rect(151.0, 24.0, 149.0, 136.0))?
+            defer std.sys.Net.close_quiet(move hidden)
+            defer std.sys.Net.close_quiet(move zoomed)
+
+            let zoom = test_splits_block("b", "b", true, true, test_splits_rect(0.0, 24.0, 300.0, 136.0))
+            zoom.zoomed = true
+            let _ = s.update(mut win, test_splits_shown([move zoom]), 0u64)
+            test_splits_send(hidden, "still open")?
+            let streams = s.streams_version()
+
+            if recolors { s.recolor(mut rex, test_colors())? } else { s.end_animations() }
+
+            let closed = try { test_splits_send(hidden, "gone")?; false } catch { brex.rex.Error.Io(_) => true, e => fail e }
+            assert closed
+            // Its stream was counted out when the zoom hid it.
+            assert s.streams_version() == streams
+        }
     }
 }
 
