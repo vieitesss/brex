@@ -52,9 +52,29 @@ Your Rex shortcuts work in brex too. It adds these, which your Rex config can ch
 | `ctrl+shift+w` | close the terminal |
 | `ctrl+=` or `ctrl++` | increase the terminal text size |
 | `ctrl+-` | decrease the terminal text size |
-| `ctrl+0` | reset the terminal text size to its default |
+| `ctrl+0` | reset the terminal text size to the one in your settings |
 
 brex connects to `$REX_SERVER` when it is set to a Unix socket, and to your own Rex server otherwise.
+
+## Settings
+
+brex reads `$XDG_CONFIG_HOME/brex/settings.toml`, or `~/.config/brex/settings.toml`. It works
+without the file and doesn't create it. Write one `key = value` a line, with `#` comments. A change
+shows in every open brex window within about a second.
+
+| Key | Values | Default |
+|---|---|---|
+| `font` | a font family name; `""` is the system's monospace | `""` |
+| `font_size` | 6 to 72, the terminal text size in points | `13` |
+| `colors` | `"omarchy"`, the current Omarchy theme, or `"brex"`, always the built-in palette | `"omarchy"` |
+| `tab_names` | `"titles"`, the title a program sets, or `"programs"`, always the program and folder | `"titles"` |
+| `look` | `"compact"` or `"comfortable"` | `"compact"` |
+| `highlight_split` | `true` draws an accent border on the focused split | `true` |
+| `dim_splits` | `true` dims the other splits | `true` |
+| `split_headers` | `true` shows headers beside other splits, and on hover | `true` |
+
+A tab name you give by hand is used whatever `tab_names` says. brex ignores a key it doesn't know.
+A bad value counts as that key's default, and brex names the line on stderr.
 
 ## Develop
 
