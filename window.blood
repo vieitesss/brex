@@ -892,6 +892,7 @@ priv enum Taken {
     Pick,
     FocusBlock { block: str, event: ui.engine.HostEvent },
     MoveTab(brex.tabbar.Move),
+    Header(brex.header.Ask),
 }
 
 priv fn draw_nothing(_state: Nothing, mut _v: ui.View<Nothing>) {}
@@ -929,6 +930,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
             .Pick => return Taken.Pick,
             .FocusBlock(block) => return Taken.FocusBlock { block, event: event.raw },
             .MoveTab(moved) => return Taken.MoveTab(moved),
+            .Header(ask) => return Taken.Header(ask),
         }
         if quiet_swallows(mut i, event.raw, now) { continue }
         match shortcuts.feed(brex.keys.event_to_bindings(event.raw)) {
@@ -1201,6 +1203,9 @@ fn drive_events(
             .Pick => brex.actions.Effect.Pick,
             .MoveTab(moved) => {
                 brex.actions.tab_move(mut rex, live.state.session, moved)?
+            }
+            .Header(ask) => {
+                brex.actions.perform_on(mut rex, live.state.session, live.state.view, ask)?
             }
             .FocusBlock { block, event } => {
                 match focus_clicked_block(mut live, mut win, mut rex, input, block, event, now, open)? {
@@ -1933,7 +1938,7 @@ priv fn live_of_bar(mut win: ui.Window, move state: brex.live.SessionState, move
     let view = live.state.view.clone()
     live.contents.with_splits(|mut splits: brex.splits.Splits| {
         let area = brex.contents.pane_rect(size)
-        let placed = brex.look.arrange(brex.layout.shown(view, area), area, brex.look.sizes(brex.look.DEFAULT))
+        let placed = brex.look.arrange(brex.layout.shown(view, area), area, brex.look.DEFAULT)
         let _ = brex.splits.Splits.update(mut splits, mut win, placed, 0u64)
     })
     live.contents.add(mut win, move t, 0u64)
@@ -1948,7 +1953,7 @@ priv fn live_of_two(mut win: ui.Window, move state: brex.live.SessionState,
     let view = live.state.view.clone()
     live.contents.with_splits(|mut splits: brex.splits.Splits| {
         let area = brex.contents.pane_rect(size)
-        let placed = brex.look.arrange(brex.layout.shown(view, area), area, brex.look.sizes(brex.look.DEFAULT))
+        let placed = brex.look.arrange(brex.layout.shown(view, area), area, brex.look.DEFAULT)
         let _ = brex.splits.Splits.update(mut splits, mut win, placed, 0u64)
     })
     live.contents.add(mut win, move first, 0u64)
@@ -2374,6 +2379,48 @@ test "a click focuses another block between keys before and keys after it" {
         assert step is .Continue
         expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b2\",\"args\":{\"data\":\"b\"}}")
         assert !brex.splits.Splits.has_unsent_keys(live.contents.splits)
+    }
+}
+
+test "a click on a header's button does its action for that block, after the keys typed before it" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let input = brex.window.Input.new((300.0, 160.0))
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: split_view(1u64, "b1", "horizontal", ["b1", "b2"]),
+            shown: "",
+        }
+        let (c, server) = test_replies([
+            ok(1, "{\"bytes_written\":1}"),
+            ok(2, "{\"revision\":2}"),
+            ok(3, "{\"revision\":3,\"active_window_id\":\"w1\",\"windows\":[]}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let bindings: Vec<brex.keys.Binding> = []
+        let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
+        let ((first, first_peer), (second, second_peer)) = pass_two_terminals("b1", "b2")?
+        defer std.sys.Net.close_quiet(move first_peer)
+        defer std.sys.Net.close_quiet(move second_peer)
+        let live = live_of_two(mut win, move state, move first, move second, (300.0, 160.0))
+        defer win.close()
+        defer live.contents.close()
+
+        let header = live.contents.with_splits(|mut s: brex.splits.Splits| test_splits_header_rect(s, "b2"))
+        // The close button, the last one.
+        let x = header.x + header.width - 12.0
+        let y = header.y + 9.5
+        input.script([text_host('a'), pointer_event(ui.engine.EV_DOWN, x, y), pointer_event(ui.engine.EV_UP, x, y)])
+        let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64,
+            test_open)?
+
+        expect_sent(server, "com.superlogical.terminal.write", "{\"session_id\":\"s\",\"block_id\":\"b1\",\"args\":{\"data\":\"a\"}}")
+        expect_sent(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b2\",\"undoable\":true}")
     }
 }
 

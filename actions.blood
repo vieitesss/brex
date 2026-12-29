@@ -237,6 +237,51 @@ pub fn perform(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionVi
     result
 }
 
+/// Does what a block's header asks for that block, as the action does it for the focused one.
+pub fn perform_on(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView, ask: brex.header.Ask)
+    -> Effect needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    let action = match ask.button {
+        .Some(.SplitRight) | .Some(.SplitDown) => PANE_SPLIT,
+        .Some(.Zoom) => PANE_ZOOM,
+        .Some(.Close) => PANE_CLOSE,
+        .None => PANE_FOCUS,
+    }
+    let result = try {
+        run_on(mut rex, session, view, ask)?
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
+            complain(action, detail)
+            // The block is probably gone, so look again.
+            Effect.View
+        }
+        e => fail e,
+    }
+    result
+}
+
+priv fn run_on(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView, ask: brex.header.Ask)
+    -> Effect needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    // Closing needs no focus, and leaves it where it is.
+    if ask.button is .Some(.Close) { return close_pane(mut rex, session, ask.block)? }
+
+    let focused = match brex.layout.focus(view) {
+        .Some(focused) => focused.block_id == ask.block,
+        .None => false,
+    }
+    // Rex splits and zooms the block that has the focus.
+    if !focused { rex.focus_block(session, ask.block)? }
+
+    let direction: brex.layout.Direction = match ask.button {
+        .Some(.SplitRight) => .Right,
+        .Some(.SplitDown) => .Down,
+        .Some(.Zoom) => return pane_zoom(mut rex, session)?,
+        _ => return if focused { Effect.None } else { Effect.View },
+    }
+    let cwd = cwd_of(mut rex, session, view, ask.block)?
+    return split_pane(mut rex, session, direction, cwd)?
+}
+
 /// Runs a binding's action, forwarding its key when it is `client.key.forward`.
 pub fn perform_bound(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     shortcuts: brex.actions.Shortcuts, action: str, args: Option<std.json.Value>,
@@ -516,8 +561,15 @@ priv fn pane_split(mut rex: brex.rex.Control, session: str, view: brex.rex.Sessi
     action: str, args: Option<std.json.Value>) -> Effect
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let direction = read_direction(action, args) ?? return Effect.None
-    let (axis, side) = split_side(direction)
     let cwd = focused_cwd(mut rex, session, view)?
+    return split_pane(mut rex, session, direction, cwd)?
+}
+
+/// Splits the focused block, giving the new shell `cwd`, the directory of that block.
+priv fn split_pane(mut rex: brex.rex.Control, session: str, direction: brex.layout.Direction,
+    cwd: Option<str>) -> Effect
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let (axis, side) = split_side(direction)
     rex.new_split(session, axis, side, shell_layout(cwd))?
     return Effect.View
 }
@@ -559,7 +611,12 @@ priv fn pane_close(mut rex: brex.rex.Control, session: str, view: brex.rex.Sessi
         .Some(focused) => focused,
         .None => return Effect.None,
     }
-    rex.close_block(session, focused.block_id, true)?
+    return close_pane(mut rex, session, focused.block_id)?
+}
+
+priv fn close_pane(mut rex: brex.rex.Control, session: str, block: str) -> Effect
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    rex.close_block(session, block, true)?
     return Effect.View
 }
 
@@ -667,9 +724,15 @@ priv fn focused_cwd(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
         .Some(focused) => focused,
         .None => return .None,
     }
-    if focused.creator_name != brex.layout.TERMINAL { return .None }
+    return cwd_of(mut rex, session, view, focused.block_id)?
+}
+
+/// The directory a terminal block's program is in, when Rex can say.
+priv fn cwd_of(mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView, block: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    if !brex.layout.terminal_ids(view).contains(block) { return .None }
     let cwd: Option<str> = try {
-        rex.process_cwd(session, focused.block_id)?
+        rex.process_cwd(session, block)?
     } catch {
         brex.rex.Error.Refused { .. } => .None,
         e => fail e,
@@ -1659,5 +1722,47 @@ test "a refused tab move is reported, and the view is read again" {
         let effect = brex.actions.tab_move(mut c, "s", brex.tabbar.Move { window_id: "w1", before: .None })?
         assert effect is .View
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: session.move_window: not_found: gone\n"
+    }
+}
+
+namespace brex.rex
+
+priv fn test_ask(block: str, button: Option<brex.header.Button>) -> brex.header.Ask {
+    brex.header.Ask { block: block.clone(), button }
+}
+
+test "a header's button acts on its own block, focusing it first where Rex acts on the focused one" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let moved: str = "{\"revision\":2}"
+        let (c, server) = test_replies([ok(1, moved), ok(2, moved), ok(3, "{}"), ok(4, moved),
+            ok(5, "{\"foreground\":{\"cwd\":\"/work\"}}"), ok(6, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let view = test_view(1u64, "b1", brex.layout.TERMINAL, ["b1", "b2"])
+
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b2", .Some(.Close)))? is .View
+        assert sent_at(server, "block.close", "{\"session_id\":\"s\",\"block_id\":\"b2\",\"undoable\":true}")
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b2", .Some(.Zoom)))? is .View
+        assert sent_at(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b2\"}")
+        assert sent_at(server, "session.zoom_block", "{\"session_id\":\"s\"}")
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b2", .Some(.SplitDown)))? is .View
+        assert sent_at(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b2\"}")
+        let _ = next_sent(server)
+        assert sent_at(server, "session.new_split", "{\"session_id\":\"s\",\"direction\":\"vertical\",\"side\":\"after\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":\"/work\"}}},\"focus\":true}")
+    }
+}
+
+test "a click on the focused block's header sends nothing, and a refused one reads the view again" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([failed(1, "not_found", "gone now")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let view = test_view(1u64, "b1", brex.layout.TERMINAL, ["b1", "b2"])
+
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b1", .None))? is .None
+        assert c.next_id == 1u64
+        assert brex.actions.perform_on(mut c, "s", view, test_ask("b2", .None))? is .View
+        assert sent_at(server, "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b2\"}")
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: pane.focus: not_found: gone now\n"
     }
 }

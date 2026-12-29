@@ -42,6 +42,8 @@ pub enum Heard {
     FocusBlock(str),
     /// A tab was dragged to another place: tell Rex.
     MoveTab(brex.tabbar.Move),
+    /// A block's header was used: do what it asks.
+    Header(brex.header.Ask),
 }
 
 /// Who a pointer event belongs to.
@@ -125,7 +127,9 @@ pub fn Contents.read_names(mut c: Contents, mut rex: brex.rex.Control, session: 
     name_tabs(mut c, view)
 }
 
+/// Gives the bar and the headers what is known to run.
 priv fn name_tabs(mut c: Contents, view: brex.rex.SessionView) {
+    brex.splits.Splits.set_running(mut c.splits, brex.names.Names.running(c.names))
     // The active tab of a focused window is looked at.
     if brex.splits.Splits.app_focused(c.splits) { brex.names.Names.look(mut c.names, view) }
 
@@ -179,12 +183,14 @@ pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Even
     if event.raw.kind == ui.engine.EV_BLUR {
         brex.splits.Splits.set_focus(mut c.splits, mut win, false, now)
         end_drag(mut c)
+        brex.splits.Splits.release_headers(mut c.splits)
     }
     if event.raw.kind == ui.engine.EV_FOCUS {
         brex.splits.Splits.set_focus(mut c.splits, mut win, true, now)
     }
     if covered {
         end_drag(mut c)
+        brex.splits.Splits.release_headers(mut c.splits)
         return .Pass
     }
     if take_escape(mut c, event.raw) { return .Done }
@@ -257,7 +263,7 @@ pub fn Contents.streams(c: Contents, rex: brex.rex.Control, seen: Option<u64>) -
 }
 
 /// How long the loop may wait: none while the picker holds unsent keys, else the shortest wait
-/// any terminal or a scrolling tab strip asks for.
+/// any terminal, a scrolling tab strip or a header over its block asks for.
 pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.LoopWait, now: u64,
     idle_ms: u64) -> u64 {
     if picker_open {
@@ -266,7 +272,8 @@ pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.Loop
         let blocks = brex.splits.Splits.loop_wait(c.splits, wait, now)
         let bar = brex.tabbar.State.wait_ms(c.tabs_bar, now) ?? blocks
         let names = brex.names.Names.wait_ms(c.names, now) ?? blocks
-        std.num.min(blocks, std.num.min(bar, names))
+        let header = brex.splits.Splits.header_wait_ms(c.splits, now) ?? blocks
+        std.num.min(std.num.min(blocks, header), std.num.min(bar, names))
     }
 }
 
@@ -274,7 +281,7 @@ priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window
     window: (f32, f32), now: u64) -> (u64, Vec<str>)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let area = area_below(c.tabs_bar, window)
-    let shown = brex.look.arrange(brex.layout.shown(view, area), area, brex.look.sizes(c.density))
+    let shown = brex.look.arrange(brex.layout.shown(view, area), area, c.density)
     let shown_count = shown.blocks.len()
     let missing = brex.splits.Splits.update(mut c.splits, mut win, shown, now)
     (shown_count, missing)
@@ -332,6 +339,14 @@ priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.Hos
             .Done
         }
         .Block => {
+            match brex.splits.Splits.header_event(mut c.splits, mut win, event, c.pointer, now) {
+                .Taken(ask) => return match ask {
+                    .Some(ask) => .Header(ask),
+                    .None => .Done,
+                },
+                .Miss => {}
+            }
+
             if event.kind == ui.engine.EV_DOWN {
                 let (x, y) = c.pointer
                 match brex.splits.Splits.unfocused_block_at(c.splits, x, y) {
@@ -481,8 +496,8 @@ test "a new density lays out the bar and the blocks again and tells Rex the new 
         defer rex.close()
 
         // Compact: a 26 point bar, and blocks sharing one line.
-        assert placed_in(mut contents, "a", test_splits_rect(1.0, 27.0, 149.0, 132.0))
-        assert placed_in(mut contents, "b", test_splits_rect(151.0, 27.0, 148.0, 132.0))
+        assert placed_in(mut contents, "a", test_splits_rect(1.0, 47.0, 149.0, 112.0))
+        assert placed_in(mut contents, "b", test_splits_rect(151.0, 47.0, 148.0, 112.0))
         assert brex.contents.Contents.load_and_type(mut contents, mut rex, true, 0u64)?.len() == 0u64
         let _ = test_splits_sent(server, "com.superlogical.terminal.resize")
         let _ = test_splits_sent(server, "com.superlogical.terminal.resize")
@@ -490,8 +505,8 @@ test "a new density lays out the bar and the blocks again and tells Rex the new 
         brex.contents.Contents.set_density(mut contents, .Comfortable, view, mut win, (300.0, 160.0),
             false, 0u64)
         assert brex.contents.Contents.needs_draw(contents)
-        assert placed_in(mut contents, "a", test_splits_rect(5.0, 37.0, 143.0, 118.0))
-        assert placed_in(mut contents, "b", test_splits_rect(154.0, 37.0, 141.0, 118.0))
+        assert placed_in(mut contents, "a", test_splits_rect(5.0, 61.0, 143.0, 94.0))
+        assert placed_in(mut contents, "b", test_splits_rect(154.0, 61.0, 141.0, 94.0))
 
         assert brex.contents.Contents.load_and_type(mut contents, mut rex, true, 1_000_000_000u64)?.len() == 0u64
         for block in ["a", "b"] {
@@ -633,8 +648,8 @@ test "the blocks, a press on the bar and the drawing all follow another bar heig
 
         let .Some(placed) = brex.contents.Contents.with_splits(mut contents,
             |mut s: brex.splits.Splits| test_splits_slot_rect(s, "a")) else { assert false; return }
-        // Inside the upper block's border.
-        assert placed.y == 41.0 && placed.height == 59.0
+        // Inside the upper block's border, under its header.
+        assert placed.y == 61.0 && placed.height == 39.0
 
         let on_bar = brex.input.decode(pointer_event(ui.engine.EV_DOWN, 10.0, 30.0))
         assert brex.contents.Contents.take(mut contents, mut win, on_bar, false, 0u64) is .Pick
@@ -646,8 +661,8 @@ test "the blocks, a press on the bar and the drawing all follow another bar heig
         // The upper block, the lower block, and the lower one's border from the line they share.
         let (fg, bg) = brex.contents.Contents.with_splits(mut contents,
             |mut s: brex.splits.Splits| brex.splits.Splits.colors(s, test_colors()))
-        let _ = test_splits_solid_at(fb, 1.0, 41.0, 298.0, 59.0)
-        let _ = test_splits_solid_at(fb, 1.0, 101.0, 298.0, 58.0)
+        let _ = test_splits_solid_at(fb, 1.0, 61.0, 298.0, 39.0)
+        let _ = test_splits_solid_at(fb, 1.0, 121.0, 298.0, 38.0)
         assert test_splits_border_at(fb, 0.0, 100.0, 300.0, 60.0, ui.Color.over_srgb(bg, fg, 0.20)) is .Some(_)
     }
 }

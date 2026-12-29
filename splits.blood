@@ -68,6 +68,9 @@ pub struct Splits {
     priv dirty: bool = false,
     priv laid_out: bool = false,
     priv stream_epoch: u64 = 0,
+    /// What runs in the terminals, for their headers.
+    priv running: Vec<brex.names.Running> = [],
+    priv headers: brex.header.Pointer = brex.header.Pointer.new(),
 }
 
 pub fn Splits.new() -> Splits {
@@ -121,6 +124,9 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
             rect: block.rect,
             floating: block.floating,
             framed: block.framed,
+            headed: block.headed,
+            zoomed: block.zoomed,
+            header: block.header,
         }
         let slot = Slot { shown: slot_shown, content: carried.content, told_focus: carried.told_focus, drained: carried.drained }
         next.push_linear(move slot)
@@ -128,6 +134,7 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
 
     if layout_differs(old_slots, next) {
         if s.laid_out { s.dirty = true }
+        brex.header.Pointer.leave(mut s.headers)
     }
     s.laid_out = true
 
@@ -137,6 +144,13 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
     adopt_pending(mut s)
     sync_focus(mut s, mut win, now)
     return open
+}
+
+/// Takes what runs in the terminals, for their headers.
+pub fn Splits.set_running(mut s: Splits, running: Vec<brex.names.Running>) {
+    if s.running == running { return }
+    s.running = running.clone()
+    s.dirty = true
 }
 
 /// Attaches a terminal the window opened for a shown terminal block.
@@ -344,9 +358,64 @@ priv fn each_live(mut s: Splits, visit: (mut brex.terminal.Terminal) -> ()) {
     }
 }
 
-/// Whether a block took the last press of `button` and has not had its release.
+/// Whether a block or a header took the last press of `button` and has not had its release.
 pub fn Splits.holds_pointer(s: Splits, button: ui.Button) -> bool {
-    s.pointer_block is .Some(_) && s.pointer_button == button
+    s.pointer_block is .Some(_) && s.pointer_button == button || brex.header.Pointer.holds(s.headers, button)
+}
+
+/// Gives a pointer event to the header under it, or to the one holding the pointer, before any
+/// block can have it.
+pub fn Splits.header_event(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32),
+    now: u64) -> brex.header.Took needs { ui.WindowHost } {
+    if event.kind == ui.engine.EV_MOVE { brex.header.Pointer.moved(mut s.headers, now) }
+
+    let hit = header_hit(s, mut win, pointer)
+    let before = brex.header.Pointer.over(s.headers)
+    let took = brex.header.Pointer.take(mut s.headers, event.kind, ui.engine.button_from_mods(event.mods), move hit,
+        s.pointer_block is .Some(_), now)
+
+    if brex.header.Pointer.over(s.headers) != before { s.dirty = true }
+    if took is .Taken(_) { clear_other_hover(mut s, s.slots.len_linear()) }
+    took
+}
+
+/// Forgets what the pointer was doing with the headers, as when its release goes unseen.
+pub fn Splits.release_headers(mut s: Splits) {
+    if brex.header.Pointer.over(s.headers) is .Some(_) { s.dirty = true }
+    brex.header.Pointer.release(mut s.headers)
+}
+
+/// When the header the pointer is on is to be put away: only one that lies over its block is.
+priv fn hover_expiry(s: Splits) -> Option<u64> {
+    let .Some(over) = brex.header.Pointer.over(s.headers) else { return .None }
+    for i in 0u64..s.slots.len_linear() {
+        let shown = s.slots[i].shown
+        if shown.block_id == over.block && shown.headed { return .None }
+    }
+    brex.header.Pointer.expires_at(s.headers)
+}
+
+/// How long the loop may wait before a header is to be put away, when one is.
+pub fn Splits.header_wait_ms(s: Splits, now: u64) -> Option<u64> {
+    let .Some(at) = hover_expiry(s) else { return .None }
+    .Some(brex.tabbar.ms_until(at, now))
+}
+
+/// The header under a point, unless a block in front of it has the point. A header that lies over
+/// its block counts whether or not it is drawn yet, but not once it was put away.
+priv fn header_hit(s: Splits, mut win: ui.Window, pointer: (f32, f32)) -> Option<brex.header.Hit>
+    needs { ui.WindowHost } {
+    let (x, y) = pointer
+    for i in 0u64..s.slots.len_linear() {
+        let shown = s.slots[i].shown
+        let there = shown.headed || !brex.header.Pointer.is_put_away(s.headers)
+        if shown.header is .Some(header) && there && inside(header.rect, x, y) {
+            let part = brex.header.part_at(mut win, header, shown, running_in(s.running, shown.block_id), x, y)
+            return .Some(brex.header.Hit { block: shown.block_id.clone(), part })
+        }
+        if inside(shown.rect, x, y) { return .None }
+    }
+    .None
 }
 
 /// Whether a block's scrollbar holds the pointer, even after its drag was cancelled.
@@ -396,6 +465,7 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, top: f32, mut v: ui
         .Dark => UNFOCUSED_OPACITY_DARK,
         .Light => UNFOCUSED_OPACITY_LIGHT,
     }
+    let over = brex.header.Pointer.over(s.headers)
     let styles = SlotStyles {
         block: v.style(ui.Style { clip_children: true, bg: .Some(bg), ..ui.Style.plain() }),
         label: v.style(ui.Style.plain().with_color(label).with_font(ui.Font.sized(brex.terminal.FONT_SIZE, ui.FACE_REGULAR))),
@@ -421,11 +491,29 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, top: f32, mut v: ui
             let slot = s.slots[i]
             let dimmed = several && !slot.shown.focused
             draw_slot(slot, i, top, styles, dimmed, mut v)
+            let under_pointer: Option<brex.header.Part> = match over {
+                .Some(hit) if hit.block == slot.shown.block_id => .Some(hit.part),
+                _ => .None,
+            }
+            if slot.shown.header is .Some(header) && (slot.shown.headed || under_pointer is .Some(_)) {
+                let hovered: Option<brex.header.Button> = match under_pointer {
+                    .Some(.Button(button)) => .Some(button),
+                    _ => .None,
+                }
+                let colors = brex.header.Colors { fg, bg, line: faint }
+                let dim: Option<ui.StyleId> = if dimmed { .Some(styles.dimmed) } else { .None }
+                v.col_at("brex_header_slot", i, down_to(header.rect, top), { mut v =>
+                    v.col_at("brex_header", i, sized(header.rect, styles.block), { mut v =>
+                        let running = running_in(s.running, slot.shown.block_id)
+                        brex.header.draw(header, slot.shown, running, hovered, colors, theme.clone(), dim, mut v)
+                    })
+                })
+            }
             if slot.shown.framed && !slot.shown.focused {
-                draw_border("brex_border", i, slot.shown.rect, top, faint, mut v)
+                draw_border("brex_border", i, brex.look.frame_of(slot.shown), top, faint, mut v)
             }
             if focus_after == .Some(i) && focused is .Some(ix) && s.slots[ix].shown.framed {
-                draw_border("brex_focus_border", ix, s.slots[ix].shown.rect, top, mark, mut v)
+                draw_border("brex_focus_border", ix, brex.look.frame_of(s.slots[ix].shown), top, mark, mut v)
             }
         }
     })
@@ -443,8 +531,8 @@ priv fn last_drawn_beside(slots: Vec<Slot>, ix: u64) -> u64 {
 priv fn shares_line(a: brex.layout.ShownBlock, b: brex.layout.ShownBlock) -> bool {
     if !a.framed || !b.framed || a.floating != b.floating { return false }
 
-    let first = brex.look.border_of(a.rect)
-    let second = brex.look.border_of(b.rect)
+    let first = brex.look.border_of(brex.look.frame_of(a))
+    let second = brex.look.border_of(brex.look.frame_of(b))
     let across = std.num.min(first.x + first.width, second.x + second.width) - std.num.max(first.x, second.x)
     let down = std.num.min(first.y + first.height, second.y + second.height) - std.num.max(first.y, second.y)
     std.num.min(across, down) == brex.look.BORDER
@@ -463,9 +551,9 @@ pub fn Splits.colors(s: Splits, theme: brex.theme.Colors) -> (ui.Color, ui.Color
     brex.theme.fg_bg(theme.terminal)
 }
 
-priv fn draw_border<Msg>(name: str, i: u64, content: brex.terminal.Rect, top: f32, color: ui.Color,
+priv fn draw_border<Msg>(name: str, i: u64, framed: brex.terminal.Rect, top: f32, color: ui.Color,
     mut v: ui.View<Msg>) {
-    let rect = brex.look.border_of(content)
+    let rect = brex.look.border_of(framed)
     v.stack_at(name, i, ui.Box.fill(), { mut v =>
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect.new(rect.x, rect.y - top, rect.width, rect.height),
@@ -488,35 +576,43 @@ priv struct SlotStyles {
 }
 
 priv fn draw_slot<Msg>(slot: Slot, i: u64, top: f32, styles: SlotStyles, dimmed: bool, mut v: ui.View<Msg>) {
-    let left = slot.shown.rect.x
-    let below = slot.shown.rect.y - top
+    let rect = slot.shown.rect
 
-    v.col_at("brex_block_slot", i, ui.Box.fill(), { mut v =>
-        v.spacer("brex_block_top", ui.Sizing.Fixed { pt: 0.0 }, ui.Sizing.Fixed { pt: below })
-        v.row("brex_block_line", ui.Box { h: ui.Sizing.Fixed { pt: slot.shown.rect.height } }, { mut v =>
-            v.spacer("brex_block_left", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: slot.shown.rect.height })
-            v.col_at("brex_block", i, ui.Box {
-                style: styles.block,
-                w: ui.Sizing.Fixed { pt: slot.shown.rect.width },
-                h: ui.Sizing.Fixed { pt: slot.shown.rect.height },
-            }, { mut v =>
-                // Inside the block's own color, so dimming never shows what is behind the block.
-                let content = ui.Box {
-                    style: if dimmed { styles.dimmed } else { styles.plain },
-                    align: ui.Align.Center,
-                    justify: ui.Justify.Center,
-                    ..ui.Box.fill()
+    v.col_at("brex_block_slot", i, down_to(rect, top), { mut v =>
+        v.col_at("brex_block", i, sized(rect, styles.block), { mut v =>
+            // Inside the block's own color, so dimming never shows what is behind the block.
+            let content = ui.Box {
+                style: if dimmed { styles.dimmed } else { styles.plain },
+                align: ui.Align.Center,
+                justify: ui.Justify.Center,
+                ..ui.Box.fill()
+            }
+            v.col("brex_block_content", content, { mut v =>
+                match slot.content {
+                    .Terminal(.Some(t)) => brex.terminal.Terminal.draw_named(t, i, mut v),
+                    .Terminal(.None) => {},
+                    .Label => { v.text("brex_block_label", slot.shown.label, styles.label) }
                 }
-                v.col("brex_block_content", content, { mut v =>
-                    match slot.content {
-                        .Terminal(.Some(t)) => brex.terminal.Terminal.draw_named(t, i, mut v),
-                        .Terminal(.None) => {},
-                        .Label => { v.text("brex_block_label", slot.shown.label, styles.label) }
-                    }
-                })
             })
         })
     })
+}
+
+/// A box over the whole area, which starts `top` points down the window, that puts what it holds
+/// where `rect` starts.
+priv fn down_to(rect: brex.terminal.Rect, top: f32) -> ui.Box {
+    ui.Box { pad: ui.Insets { left: rect.x, top: rect.y - top }, ..ui.Box.fill() }
+}
+
+priv fn sized(rect: brex.terminal.Rect, style: ui.StyleId) -> ui.Box {
+    ui.Box { style, w: ui.Sizing.Fixed { pt: rect.width }, h: ui.Sizing.Fixed { pt: rect.height } }
+}
+
+priv fn running_in(running: Vec<brex.names.Running>, block_id: str) -> Option<brex.names.Running> {
+    for known in running {
+        if known.block_id == block_id { return .Some(known.clone()) }
+    }
+    .None
 }
 
 /// Reads every live terminal within one shared time limit, rotating which one goes first.
@@ -617,9 +713,15 @@ pub fn Splits.type_queued(mut s: Splits, mut rex: brex.rex.Control) -> Vec<LoadR
     })?
 }
 
-/// Runs every shown terminal's timers after a batch of input.
+/// Runs every shown terminal's timers after a batch of input, and puts away a header the pointer
+/// has rested on too long.
 pub fn Splits.tick(mut s: Splits, mut win: ui.Window, now: u64) needs { ui.WindowHost } {
     each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.tick(mut t, mut win, now))
+
+    let .Some(at) = hover_expiry(s) else { return }
+    if now < at { return }
+    brex.header.Pointer.put_away(mut s.headers)
+    s.dirty = true
 }
 
 /// Whether any shown terminal still has unsent keys.
@@ -933,6 +1035,19 @@ priv fn test_splits_slot_rect(s: brex.splits.Splits, block: str) -> Option<brex.
         }
     }
     .None
+}
+
+priv fn test_splits_header_rect(s: brex.splits.Splits, block: str) -> brex.terminal.Rect {
+    let nowhere = test_splits_rect(0.0, 0.0, 0.0, 0.0)
+    let .Some(ix) = brex.splits.slot_index(s.slots, block) else { assert false; return nowhere }
+    let .Some(header) = s.slots[ix].shown.header else { assert false; return nowhere }
+    header.rect
+}
+
+/// The program the header of `block` names.
+priv fn test_header_program(s: brex.splits.Splits, block: str) -> str {
+    let known = brex.splits.running_in(s.running, block) ?? return ""
+    known.programs[0u64].clone()
 }
 
 priv fn test_splits_placed(s: brex.splits.Splits, block: str, rect: brex.terminal.Rect) -> bool {
@@ -2457,7 +2572,7 @@ test "a back floating block's border stays under a front floating block" {
         let (fg, bg) = brex.splits.Splits.colors(s, test_colors())
         let strong = ui.Color.over_srgb(bg, fg, 0.65)
         let back_border = test_splits_border_at(fb, 0.0, 24.0, 300.0, 136.0, strong)
-        let front_at = test_splits_solid_at(fb, 61.0, 59.0, 118.0, 66.0)
+        let front_at = test_splits_solid_at(fb, 61.0, 79.0, 118.0, 46.0)
         match back_border {
             .Some(border) => assert border < front_at,
             .None => assert false,
@@ -2477,8 +2592,7 @@ test "a lone focused floating block keeps its faint frame" {
         let floating = test_splits_layer("floating", [0.2, 0.2, 0.5, 0.5], "f", false)
         let view = test_layers_view(1u64, "f", [floating])
         let board = test_splits_rect(0.0, 24.0, 300.0, 136.0)
-        let sizes = brex.look.sizes(.Compact)
-        let shown = brex.look.arrange(brex.layout.shown(view, board), board, sizes)
+        let shown = brex.look.arrange(brex.layout.shown(view, board), board, .Compact)
         assert s.update(mut win, shown, 0u64).len() == 0u64
 
         let fb = test_splits_frame(s, mut win, mut scene)
@@ -2756,7 +2870,7 @@ priv fn test_splits_pair_view(focus: str, terminal: bool) -> brex.rex.SessionVie
 /// What the app shows of `view` on a 300 by 136 board.
 priv fn test_splits_arranged(view: brex.rex.SessionView, density: brex.look.Density) -> brex.layout.Shown {
     let board = test_splits_rect(0.0, TEST_SPLITS_TOP, 300.0, 136.0)
-    brex.look.arrange(brex.layout.shown(view, board), board, brex.look.sizes(density))
+    brex.look.arrange(brex.layout.shown(view, board), board, density)
 }
 
 priv fn test_splits_borders(fb: ui.engine.FrameBuffers) -> u64 {
@@ -2907,12 +3021,12 @@ test "Rex is told the size of the area inside the border, and the text stays in 
             if test_splits_run_text(scene, fb, i).contains("widewide") {
                 let clip = test_splits_run_clip(fb, i)
                 assert clip[0u64] >= 5.0 && clip[0u64] + clip[2u64] <= 148.0
-                assert clip[1u64] >= 29.0 && clip[1u64] + clip[3u64] <= 155.0
+                assert clip[1u64] >= 53.0 && clip[1u64] + clip[3u64] <= 155.0
             }
         }
 
         let (cols, rows) = test_splits_grid(s, "a")
-        assert test_splits_placed(s, "a", test_splits_rect(5.0, 29.0, 143.0, 126.0))
+        assert test_splits_placed(s, "a", test_splits_rect(5.0, 53.0, 143.0, 102.0))
         let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}")])?
         defer std.sys.Net.close_quiet(move server)
         defer rex.close()
@@ -2935,10 +3049,10 @@ test "a block takes the pointer up to each edge of its content, and its border a
         for n in 0..20 { test_splits_feed(mut s, "a", "line $n\r\n") }
         test_splits_open_older(mut s, "a")
 
-        // "a" shows from 5 to 148 across and from 29 to 155 down.
-        assert test_splits_at(s, 5.0, 29.0, "a") && test_splits_at(s, 147.5, 154.5, "a")
+        // "a" shows from 5 to 148 across and from 53, under its header, to 155 down.
+        assert test_splits_at(s, 5.0, 53.0, "a") && test_splits_at(s, 147.5, 154.5, "a")
         assert s.block_at(4.5, 80.0) is .None && s.block_at(148.5, 80.0) is .None
-        assert s.block_at(80.0, 28.5) is .None && s.block_at(80.0, 155.5) is .None
+        assert s.block_at(80.0, 52.5) is .None && s.block_at(80.0, 155.5) is .None
         assert s.block_at(151.0, 80.0) is .None && s.block_at(2.0, 80.0) is .None
 
         let (_, grab_y) = test_splits_bar_grab(s, "a")

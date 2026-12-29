@@ -75,6 +75,28 @@ pub struct Sizes {
     around: f32,
 }
 
+/// The sizes of a block's header, in points.
+@derive(Copy, Eq)
+pub struct HeaderSizes {
+    /// With the line under it.
+    pub height: f32,
+    /// Before its icon, and after its last button.
+    pub pad_lead: f32,
+    pub pad_trail: f32,
+    /// Between its icon, its name and its buttons.
+    pub gap: f32,
+    pub icon: f32,
+    /// The side of a button's square.
+    pub button: f32,
+}
+
+/// A block's header: where it is, and its sizes.
+@derive(Copy, Eq)
+pub struct Header {
+    pub rect: brex.terminal.Rect,
+    pub sizes: HeaderSizes,
+}
+
 pub fn sizes(density: Density) -> Sizes {
     match density {
         .Comfortable => Sizes {
@@ -89,6 +111,13 @@ pub fn sizes(density: Density) -> Sizes {
             badge: 16.0, badge_gap: 5.0, status: 11.0, bar_line: 0.0,
             between: -BORDER, around: 0.0,
         },
+    }
+}
+
+priv fn header_sizes(density: Density) -> HeaderSizes {
+    match density {
+        .Comfortable => HeaderSizes { height: 24.0, pad_lead: 10.0, pad_trail: 7.0, gap: 7.0, icon: 15.0, button: 18.0 },
+        .Compact => HeaderSizes { height: 20.0, pad_lead: 6.0, pad_trail: 4.0, gap: 5.0, icon: 14.0, button: 16.0 },
     }
 }
 
@@ -107,21 +136,41 @@ pub fn picker(density: Density) -> Picker {
     }
 }
 
-/// The border around a framed block's content.
-pub fn border_of(content: brex.terminal.Rect) -> brex.terminal.Rect {
+/// The border around what a framed block shows.
+pub fn border_of(shown: brex.terminal.Rect) -> brex.terminal.Rect {
     brex.terminal.Rect {
-        x: content.x - BORDER,
-        y: content.y - BORDER,
-        width: content.width + BORDER * 2.0,
-        height: content.height + BORDER * 2.0,
+        x: shown.x - BORDER,
+        y: shown.y - BORDER,
+        width: shown.width + BORDER * 2.0,
+        height: shown.height + BORDER * 2.0,
     }
 }
 
-/// Makes room for the borders: each framed block's rectangle becomes the area inside its border.
-pub fn arrange(shown: brex.layout.Shown, area: brex.terminal.Rect, sizes: Sizes) -> brex.layout.Shown {
+/// What a block shows: its content, with the header above it when that takes room.
+pub fn frame_of(block: brex.layout.ShownBlock) -> brex.terminal.Rect {
+    let content = block.rect
+    if !block.headed { return content }
+    let header = block.header ?? return content
+
+    brex.terminal.Rect { y: header.rect.y, height: content.y + content.height - header.rect.y, ..content }
+}
+
+/// Makes room for the borders and headers: each block's rectangle becomes the area of its content.
+pub fn arrange(shown: brex.layout.Shown, area: brex.terminal.Rect, density: Density) -> brex.layout.Shown {
     let out = shown.clone()
+    let sizes = sizes(density)
+    let header_sizes = header_sizes(density)
     for i in 0u64..shown.blocks.len() {
-        if shown.blocks[i].framed { out.blocks[i].rect = content_of(shown.blocks, i, area, sizes) }
+        let inside = if shown.blocks[i].framed { content_of(shown.blocks, i, area, sizes) } else { shown.blocks[i].rect }
+        let height = std.num.min(header_sizes.height, inside.height)
+        let header = brex.terminal.Rect { height, ..inside }
+
+        out.blocks[i].header = .Some(Header { rect: header, sizes: header_sizes })
+        out.blocks[i].rect = if shown.blocks[i].headed {
+            brex.terminal.Rect { y: inside.y + height, height: inside.height - height, ..inside }
+        } else {
+            inside
+        }
     }
     out
 }
@@ -193,7 +242,7 @@ priv fn floating_sides(blocks: Vec<brex.layout.ShownBlock>, i: u64) -> Sides {
 namespace brex.layout
 
 priv fn arranged(view: brex.rex.SessionView, board: brex.terminal.Rect, density: brex.look.Density) -> Shown {
-    brex.look.arrange(shown(view, board), board, brex.look.sizes(density))
+    brex.look.arrange(shown(view, board), board, density)
 }
 
 priv fn two_side_by_side() -> brex.rex.Layer {
@@ -230,38 +279,86 @@ priv fn inside_area(shown: Shown, board: brex.terminal.Rect) -> bool {
     true
 }
 
+priv fn header_at(block: ShownBlock, x: f32, y: f32, width: f32, height: f32) -> bool {
+    let header = block.header ?? return false
+    same_rect(header.rect, x, y, width, height)
+}
+
+test "each of two tiled blocks takes a header's room from the top of its content" {
+    let board = area(0.0, 26.0, 1001.0, 677.0)
+    let view = view_of_layer(two_side_by_side(), "a", .None)
+
+    let compact = arranged(view, board, .Compact)
+    assert compact.blocks[0].headed && compact.blocks[1].headed
+    assert header_at(compact.blocks[0], 1.0, 27.0, 499.0, 20.0)
+    assert same_rect(compact.blocks[0].rect, 1.0, 47.0, 499.0, 655.0)
+
+    let comfortable = arranged(view, board, .Comfortable)
+    assert header_at(comfortable.blocks[0], 5.0, 31.0, 493.0, 24.0)
+    assert same_rect(comfortable.blocks[0].rect, 5.0, 55.0, 493.0, 643.0)
+}
+
+test "a single block gives no room, and its header lies over its top" {
+    let board = area(0.0, 26.0, 1001.0, 677.0)
+    let out = arranged(view_of_layer(one_tiled(), "a", .None), board, .Compact)
+
+    assert !out.blocks[0].headed && !out.blocks[0].zoomed
+    assert header_at(out.blocks[0], 0.0, 26.0, 1001.0, 20.0)
+    assert same_rect(out.blocks[0].rect, 0.0, 26.0, 1001.0, 677.0)
+}
+
+test "a floating block has a header of its own, over one tiled block that gives none" {
+    let board = area(0.0, 26.0, 1000.0, 600.0)
+    let out = arranged(view_of_layers([one_tiled(), floating_one()], "a"), board, .Compact)
+
+    assert out.blocks[0].headed && !out.blocks[1].headed
+    assert header_at(out.blocks[0], 201.0, 177.0, 398.0, 20.0)
+    assert same_rect(out.blocks[0].rect, 201.0, 197.0, 398.0, 278.0)
+}
+
+test "a zoomed block keeps its header and is marked, unless it is the window's only block" {
+    let board = area(0.0, 26.0, 1000.0, 600.0)
+    let zoomed = arranged(view_with_zoom([two_side_by_side()], "a", .Some("a"), .Some("a")), board, .Compact)
+    assert zoomed.blocks.len() == 1u64 && zoomed.blocks[0].headed && zoomed.blocks[0].zoomed
+    assert same_rect(zoomed.blocks[0].rect, 0.0, 46.0, 1000.0, 580.0)
+
+    let alone = arranged(view_with_zoom([one_tiled()], "a", .Some("a"), .Some("a")), board, .Compact)
+    assert !alone.blocks[0].headed && alone.blocks[0].zoomed
+    assert same_rect(alone.blocks[0].rect, 0.0, 26.0, 1000.0, 600.0)
+}
+
 test "two comfortable splits keep 4 points between their borders and around them" {
     let board = area(0.0, 32.0, 1001.0, 677.0)
     let out = arranged(view_of_layer(two_side_by_side(), "a", .None), board, .Comfortable)
 
-    assert same_rect(out.blocks[0].rect, 5.0, 37.0, 493.0, 667.0)
-    assert same_rect(out.blocks[1].rect, 504.0, 37.0, 492.0, 667.0)
+    assert same_rect(out.blocks[0].rect, 5.0, 61.0, 493.0, 643.0)
+    assert same_rect(out.blocks[1].rect, 504.0, 61.0, 492.0, 643.0)
 }
 
 test "two compact splits share one line and reach the area's edges" {
     let board = area(0.0, 26.0, 1001.0, 677.0)
     let out = arranged(view_of_layer(two_side_by_side(), "a", .None), board, .Compact)
 
-    assert same_rect(out.blocks[0].rect, 1.0, 27.0, 499.0, 675.0)
-    assert same_rect(out.blocks[1].rect, 501.0, 27.0, 499.0, 675.0)
+    assert same_rect(out.blocks[0].rect, 1.0, 47.0, 499.0, 655.0)
+    assert same_rect(out.blocks[1].rect, 501.0, 47.0, 499.0, 655.0)
 }
 
 test "nested comfortable splits keep the same gap on both axes" {
     let board = area(13.0, 29.0, 1001.0, 677.0)
     let out = arranged(view_of_layer(one_left_two_stacked(), "a", .None), board, .Comfortable)
 
-    assert same_rect(out.blocks[0].rect, 18.0, 34.0, 493.0, 667.0)
-    assert same_rect(out.blocks[1].rect, 517.0, 34.0, 492.0, 162.0)
-    assert same_rect(out.blocks[2].rect, 517.0, 202.0, 492.0, 499.0)
+    assert same_rect(out.blocks[0].rect, 18.0, 58.0, 493.0, 643.0)
+    assert same_rect(out.blocks[1].rect, 517.0, 58.0, 492.0, 138.0)
+    assert same_rect(out.blocks[2].rect, 517.0, 226.0, 492.0, 475.0)
 }
 
 test "nested compact splits share their lines" {
     let board = area(13.0, 29.0, 1001.0, 677.0)
     let out = arranged(view_of_layer(one_left_two_stacked(), "a", .None), board, .Compact)
 
-    assert same_rect(out.blocks[0].rect, 14.0, 30.0, 499.0, 675.0)
-    assert same_rect(out.blocks[1].rect, 514.0, 30.0, 499.0, 168.0)
-    assert same_rect(out.blocks[2].rect, 514.0, 199.0, 499.0, 506.0)
+    assert same_rect(out.blocks[0].rect, 14.0, 50.0, 499.0, 655.0)
+    assert same_rect(out.blocks[1].rect, 514.0, 50.0, 499.0, 148.0)
+    assert same_rect(out.blocks[2].rect, 514.0, 219.0, 499.0, 486.0)
 }
 
 test "a floating block keeps a border on all sides inside its bounds" {
@@ -270,11 +367,11 @@ test "a floating block keeps a border on all sides inside its bounds" {
 
     let compact = arranged(view, board, .Compact)
     assert compact.blocks[0].framed && compact.blocks[1].framed
-    assert same_rect(compact.blocks[0].rect, 201.0, 177.0, 398.0, 298.0)
+    assert same_rect(compact.blocks[0].rect, 201.0, 197.0, 398.0, 278.0)
     assert same_rect(compact.blocks[1].rect, 1.0, 27.0, 998.0, 598.0)
 
     let comfortable = arranged(view, board, .Comfortable)
-    assert same_rect(comfortable.blocks[0].rect, 201.0, 177.0, 398.0, 298.0)
+    assert same_rect(comfortable.blocks[0].rect, 201.0, 201.0, 398.0, 274.0)
     assert same_rect(comfortable.blocks[1].rect, 5.0, 31.0, 990.0, 590.0)
 }
 
@@ -283,12 +380,12 @@ test "split floating blocks are separated as tiled ones are" {
     let view = view_of_layers([one_tiled(), floating_pair()], "a")
 
     let compact = arranged(view, board, .Compact)
-    assert same_rect(compact.blocks[0].rect, 201.0, 177.0, 398.0, 149.0)
-    assert same_rect(compact.blocks[1].rect, 201.0, 327.0, 398.0, 148.0)
+    assert same_rect(compact.blocks[0].rect, 201.0, 197.0, 398.0, 129.0)
+    assert same_rect(compact.blocks[1].rect, 201.0, 347.0, 398.0, 128.0)
 
     let comfortable = arranged(view, board, .Comfortable)
-    assert same_rect(comfortable.blocks[0].rect, 201.0, 177.0, 398.0, 147.0)
-    assert same_rect(comfortable.blocks[1].rect, 201.0, 330.0, 398.0, 145.0)
+    assert same_rect(comfortable.blocks[0].rect, 201.0, 201.0, 398.0, 123.0)
+    assert same_rect(comfortable.blocks[1].rect, 201.0, 354.0, 398.0, 121.0)
 }
 
 test "a floating block is not spaced from a tiled block behind it" {
@@ -301,7 +398,7 @@ test "a floating block is not spaced from a tiled block behind it" {
 
     for density in [brex.look.Density.Compact, brex.look.Density.Comfortable] {
         let out = brex.look.arrange(brex.layout.Shown { blocks: [over.clone(), behind.clone()] }, board,
-            brex.look.sizes(density))
+            density)
         assert same_rect(out.blocks[0].rect, 202.0, 101.0, 298.0, 198.0)
     }
 }
@@ -322,22 +419,23 @@ test "a lone floating block keeps its border" {
     let out = arranged(view_of_layers([floating_one()], "f"), board, .Compact)
 
     assert out.blocks[0].framed
-    assert same_rect(out.blocks[0].rect, 201.0, 177.0, 398.0, 298.0)
+    assert same_rect(out.blocks[0].rect, 201.0, 197.0, 398.0, 278.0)
 }
 
 test "a zoomed block counts as a single one" {
     let board = area(0.0, 26.0, 1000.0, 600.0)
 
-    for density in [brex.look.Density.Compact, brex.look.Density.Comfortable] {
+    // It has no border, and keeps its header's room: 20 or 24 points.
+    for (density, y) in [(brex.look.Density.Compact, 46.0f32), (.Comfortable, 50.0)] {
         let tiled_zoom = view_with_zoom([two_side_by_side(), floating_one()], "a", .Some("a"), .None)
         let behind = arranged(tiled_zoom, board, density)
         assert behind.blocks[0].framed && !behind.blocks[1].framed
-        assert same_rect(behind.blocks[1].rect, 0.0, 26.0, 1000.0, 600.0)
+        assert same_rect(behind.blocks[1].rect, 0.0, y, 1000.0, 626.0 - y)
 
         let zoom = view_with_zoom([two_side_by_side(), floating_one()], "f", .None, .Some("f"))
         let in_front = arranged(zoom, board, density)
         assert !in_front.blocks[0].framed
-        assert same_rect(in_front.blocks[0].rect, 0.0, 26.0, 1000.0, 600.0)
+        assert same_rect(in_front.blocks[0].rect, 0.0, y, 1000.0, 626.0 - y)
     }
 }
 

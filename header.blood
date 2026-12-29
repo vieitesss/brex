@@ -1,0 +1,938 @@
+/// The header of a block: its program's icon and name, its folder, and the buttons at its end.
+/// What it has room for, how it is drawn, and what the pointer does with it.
+///
+/// A click on it focuses its block, and a second one soon after zooms the block or undoes that. A
+/// button acts when the press on it is released over it. Dragging does nothing: Rex gives brex no
+/// way to move a floating block.
+namespace brex.header
+
+/// The face a program's name is drawn and measured in.
+const NAME_FACE: u8 = ui.FACE_SEMIBOLD
+priv const FOLDER_FACE: u8 = ui.FACE_REGULAR
+
+/// The buttons, in the order they are drawn.
+@derive(Copy, Eq)
+pub enum Button { SplitRight, SplitDown, Zoom, Close }
+
+priv const BUTTONS: [Button; 4] = [.SplitRight, .SplitDown, .Zoom, .Close]
+
+/// Between one button and the next.
+priv const BUTTON_GAP: f32 = 1.0
+
+/// How much of the text color goes over the background for the folder and the buttons, and for
+/// the fill behind the button the pointer is on.
+priv const QUIET_TINT: f32 = 0.55
+priv const HOVER_TINT: f32 = 0.09
+/// How much of the focus mark fills the button of a zoomed block.
+const MARKED_TINT: f32 = 0.25
+
+/// The colors a header is drawn with: those of its terminal, and of the lines between blocks.
+@derive(Copy)
+pub struct Colors {
+    pub fg: ui.Color,
+    pub bg: ui.Color,
+    pub line: ui.Color,
+}
+
+/// What a header says of its block: the running program and its folder, or the label of a block
+/// that is no terminal. Empty while nothing is known to run.
+priv fn name_of(block: brex.layout.ShownBlock, running: Option<brex.names.Running>) -> str {
+    if !block.terminal { return block.label.clone() }
+    let known = running ?? return ""
+    known.programs[0u64].clone()
+}
+
+priv fn buttons_width(sizes: brex.look.HeaderSizes) -> f32 {
+    let count = BUTTONS.len().to_f32()
+    count * sizes.button + (count - 1.0) * BUTTON_GAP
+}
+
+/// Where a header's name starts, from its left end.
+priv fn name_x(sizes: brex.look.HeaderSizes) -> f32 { sizes.pad_lead + sizes.icon + sizes.gap }
+
+/// Whether the buttons fit beside the whole name. They go before the name is cut.
+priv fn has_buttons(header: brex.look.Header, name_w: f32) -> bool {
+    let sizes = header.sizes
+    header.rect.width >= name_x(sizes) + name_w + sizes.gap + buttons_width(sizes) + sizes.pad_trail
+}
+
+/// The room for the name and the folder.
+priv fn text_room(header: brex.look.Header, buttons: bool) -> f32 {
+    let sizes = header.sizes
+    let trail = if buttons { sizes.gap + buttons_width(sizes) + sizes.pad_trail } else { sizes.pad_trail }
+    std.num.max(0.0, header.rect.width - name_x(sizes) - trail)
+}
+
+/// How soon after a click on a header the next one there makes a double click.
+priv const DOUBLE_CLICK_NS: u64 = 400_000_000
+
+/// Which part of a header a point is on: a button, or anything else.
+@derive(Copy, Eq)
+pub enum Part { Title, Button(Button) }
+
+/// A point on a block's header.
+@derive(Eq)
+pub struct Hit {
+    pub block: str,
+    pub part: Part,
+}
+
+/// What the pointer on a header asks for: its button's action for its block, or with no button
+/// that the block has the focus.
+@derive(Eq)
+pub struct Ask {
+    pub block: str,
+    pub button: Option<Button>,
+}
+
+/// Whether a header took a pointer event, and what that asks for.
+pub enum Took {
+    /// Not the header's: the blocks have it.
+    Miss,
+    Taken(Option<Ask>),
+}
+
+/// The press a header holds until its release.
+priv struct Press {
+    hit: Hit,
+    mouse: ui.Button,
+}
+
+/// The click a second one can make a double click with.
+priv struct Click {
+    block: str,
+    at: u64,
+}
+
+/// What the pointer is doing with the headers.
+pub struct Pointer {
+    priv over: Option<Hit> = .None,
+    priv held: Option<Press> = .None,
+    priv clicked: Option<Click> = .None,
+    priv moved_at: u64 = 0,
+    /// The pointer rested too long: until it moves, a header over its block isn't there.
+    priv put_away: bool = false,
+}
+
+/// How long a header over its block stays after the pointer's last move. Blood announces no
+/// pointer leaving the window, so this is also what takes the header away then.
+priv const HOVER_NS: u64 = 2_000_000_000
+
+pub fn Pointer.new() -> Pointer { Pointer {} }
+
+/// The header the pointer is on.
+pub fn Pointer.over(p: Pointer) -> Option<Hit> {
+    match p.over {
+        .Some(hit) => .Some(copy_hit(hit)),
+        .None => .None,
+    }
+}
+
+/// Whether a header holds the last press of `mouse`.
+pub fn Pointer.holds(p: Pointer, mouse: ui.Button) -> bool {
+    match p.held {
+        .Some(press) => press.mouse == mouse,
+        .None => false,
+    }
+}
+
+/// Notes a move of the pointer, which brings back a header that was put away.
+pub fn Pointer.moved(mut p: Pointer, now: u64) {
+    p.moved_at = now
+    p.put_away = false
+}
+
+/// When the header the pointer is on has had its time, unless it holds a press.
+pub fn Pointer.expires_at(p: Pointer) -> Option<u64> {
+    if p.over is .None || p.held is .Some(_) { return .None }
+    .Some(p.moved_at + HOVER_NS)
+}
+
+pub fn Pointer.put_away(mut p: Pointer) {
+    p.over = .None
+    p.put_away = true
+}
+
+pub fn Pointer.is_put_away(p: Pointer) -> bool { p.put_away }
+
+/// Forgets where the pointer was, as when the headers move from under it.
+pub fn Pointer.leave(mut p: Pointer) { p.over = .None }
+
+/// Forgets the pointer altogether, its release being unseen.
+pub fn Pointer.release(mut p: Pointer) {
+    p.over = .None
+    p.held = .None
+}
+
+/// Takes one pointer event, which is on the header `hit`, if any. `blocks_hold` says that a block
+/// holds the pointer, so a move is its and no header's.
+pub fn Pointer.take(mut p: Pointer, kind: u32, mouse: ui.Button, move hit: Option<Hit>, blocks_hold: bool,
+    now: u64) -> Took {
+    if kind == ui.engine.EV_DOWN { return press(mut p, mouse, move hit, now) }
+    if kind == ui.engine.EV_UP { return let_go(mut p, mouse, hit) }
+    if kind != ui.engine.EV_MOVE { return .Miss }
+
+    let ours = p.held is .Some(_)
+    let on_one = hit is .Some(_)
+    p.over = if blocks_hold && !ours { .None } else { move hit }
+    if ours || (on_one && !blocks_hold) { .Taken(.None) } else { .Miss }
+}
+
+priv fn press(mut p: Pointer, mouse: ui.Button, move hit: Option<Hit>, now: u64) -> Took {
+    let on = match move hit {
+        .Some(on) => on,
+        .None => {
+            p.clicked = .None
+            return .Miss
+        }
+    }
+
+    let ask: Option<Ask> = match on.part {
+        .Button(_) => {
+            p.clicked = .None
+            .None
+        }
+        .Title => .Some(click(mut p, mouse, on.block, now)),
+    }
+    p.over = .Some(copy_hit(on))
+    p.held = .Some(Press { hit: move on, mouse })
+    .Taken(move ask)
+}
+
+/// A click on a header's title: it asks for the focus, and the second of a double click for zoom.
+priv fn click(mut p: Pointer, mouse: ui.Button, block: str, now: u64) -> Ask {
+    let second = match p.clicked {
+        .Some(first) => mouse == .Left && first.block == block && now - first.at <= DOUBLE_CLICK_NS,
+        .None => false,
+    }
+    p.clicked = if mouse == .Left && !second { .Some(Click { block: block.clone(), at: now }) } else { .None }
+
+    Ask { block: block.clone(), button: if second { .Some(.Zoom) } else { .None } }
+}
+
+priv fn let_go(mut p: Pointer, mouse: ui.Button, hit: Option<Hit>) -> Took {
+    if !p.holds(mouse) { return .Miss }
+    let press = std.mem.replace(mut p.held, .None) ?? return .Miss
+
+    let held = press.hit
+    let same = match hit {
+        .Some(under) => under == held,
+        .None => false,
+    }
+    match held.part {
+        .Button(button) if same && mouse == .Left => .Taken(.Some(Ask { block: held.block.clone(), button: .Some(button) })),
+        _ => .Taken(.None),
+    }
+}
+
+priv fn copy_hit(hit: Hit) -> Hit { Hit { block: hit.block.clone(), part: hit.part } }
+
+/// The square of the button at place `n` of `BUTTONS`.
+priv fn button_rect(header: brex.look.Header, n: u64) -> brex.terminal.Rect {
+    let sizes = header.sizes
+    let start = header.rect.x + header.rect.width - sizes.pad_trail - buttons_width(sizes)
+    brex.terminal.Rect {
+        x: start + n.to_f32() * (sizes.button + BUTTON_GAP),
+        y: header.rect.y + (header.rect.height - brex.look.BORDER - sizes.button) / 2.0,
+        width: sizes.button,
+        height: sizes.button,
+    }
+}
+
+/// The part of `block`'s header under a point on it.
+pub fn part_at(mut win: ui.Window, header: brex.look.Header, block: brex.layout.ShownBlock,
+    running: Option<brex.names.Running>, x: f32, y: f32) -> Part needs { ui.WindowHost } {
+    let name_w = win.measure_text(name_of(block, running), brex.terminal.FONT_SIZE, NAME_FACE, "")
+    if !has_buttons(header, name_w) { return .Title }
+
+    for n in 0u64..BUTTONS.len() {
+        let r = button_rect(header, n)
+        if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height { return .Button(BUTTONS[n]) }
+    }
+    .Title
+}
+
+/// Draws a header over its whole rectangle, which `v` is.
+pub fn draw<Msg>(header: brex.look.Header, block: brex.layout.ShownBlock, running: Option<brex.names.Running>,
+    hovered: Option<Button>, colors: Colors, theme: brex.theme.Colors, dimmed: Option<ui.StyleId>,
+    mut v: ui.View<Msg>) {
+    let sizes = header.sizes
+    let name = name_of(block, running)
+    let name_font = ui.Font.sized(brex.terminal.FONT_SIZE, NAME_FACE)
+    let buttons = has_buttons(header, v.measure_text(name, name_font))
+    let height = std.num.max(0.0, header.rect.height - brex.look.BORDER)
+
+    let line = v.style(ui.Style.plain().with_bg(colors.line))
+    let own = dimmed ?? v.style(ui.Style.plain())
+
+    v.stack("brex_header_parts", ui.Box { style: own, ..ui.Box.fill() }, { mut v =>
+        v.col("brex_header_under", ui.Box.fill(), { mut v =>
+            let row = ui.Box { h: ui.Sizing.Fixed { pt: height }, align: ui.Align.Center }
+
+            v.row("brex_header_row", row, { mut v =>
+                v.spacer("brex_header_lead", ui.Sizing.Fixed { pt: sizes.pad_lead }, ui.Sizing.Fill)
+                let programs: Vec<str> = match running {
+                    .Some(known) => known.programs.clone(),
+                    .None => [],
+                }
+                brex.icons.draw(programs, sizes.icon, colors.fg, colors.bg, theme, mut v)
+                v.spacer("brex_header_gap", ui.Sizing.Fixed { pt: sizes.gap }, ui.Sizing.Fill)
+                draw_text(name, running, text_room(header, buttons), colors, mut v)
+            })
+            v.row("brex_header_line", ui.Box { style: line, h: ui.Sizing.Fixed { pt: brex.look.BORDER } }, { mut _v => })
+        })
+        // Over the row, each where the pointer finds it.
+        if buttons { draw_buttons(header, block.zoomed, hovered, colors, theme, mut v) }
+    })
+}
+
+/// Draws the name and the dimmed folder after it, cut to `room` as a tab cuts them.
+priv fn draw_text<Msg>(name: str, running: Option<brex.names.Running>, room: f32, colors: Colors,
+    mut v: ui.View<Msg>) {
+    let name_font = ui.Font.sized(brex.terminal.FONT_SIZE, NAME_FACE)
+    let folder_font = ui.Font.sized(brex.terminal.FONT_SIZE, FOLDER_FACE)
+    let quiet = ui.Color.over_srgb(colors.bg, colors.fg, QUIET_TINT)
+
+    let folder: Option<str> = match running {
+        .Some(known) => known.folder.clone(),
+        .None => .None,
+    }
+    let called = brex.names.TabName.Program { program: name.clone(), folder }
+    let (shown, tail) = brex.tabbar.fit_name(mut v, called, room, name_font, folder_font)
+
+    let name_style = v.style(ui.Style.plain().with_color(colors.fg).with_font(name_font))
+    let folder_style = v.style(ui.Style.plain().with_color(quiet).with_font(folder_font))
+    v.text("brex_header_name", shown, name_style)
+    if tail is .Some(tail) { v.text("brex_header_folder", tail, folder_style) }
+}
+
+priv fn draw_buttons<Msg>(header: brex.look.Header, zoomed: bool, hovered: Option<Button>,
+    colors: Colors, theme: brex.theme.Colors, mut v: ui.View<Msg>) {
+    let quiet = ui.Color.over_srgb(colors.bg, colors.fg, QUIET_TINT)
+    let mark = theme.focus_mark(colors.fg, colors.bg)
+    let marked = v.style(ui.Style.plain().with_bg(ui.Color.over_srgb(colors.bg, mark, MARKED_TINT)))
+    let under = v.style(ui.Style.plain().with_bg(ui.Color.over_srgb(colors.bg, colors.fg, HOVER_TINT)))
+    let plain = v.style(ui.Style.plain())
+
+    for n in 0u64..BUTTONS.len() {
+        let button = BUTTONS[n]
+        let on = button == .Zoom && zoomed
+        let rect = button_rect(header, n)
+        let place = ui.Insets { left: rect.x - header.rect.x, top: rect.y - header.rect.y }
+
+        v.col_at("brex_header_place", n, ui.Box { pad: place, ..ui.Box.fill() }, { mut v =>
+            let square = ui.Box {
+                style: if on { marked } else if hovered == .Some(button) { under } else { plain },
+                w: ui.Sizing.Fixed { pt: rect.width },
+                h: ui.Sizing.Fixed { pt: rect.height },
+            }
+            v.row_at("brex_header_button", n, square, { mut v =>
+                brex.icons.draw_button(button, rect.width, if on { mark } else { quiet }, mut v)
+            })
+        })
+    }
+}
+
+namespace brex.rex
+
+/// The board's width in the tests of headers, wide enough for a whole name and folder.
+priv const TEST_HEADER_WIDTH: f32 = 600.0
+
+priv fn test_running(block_id: str, program: str, folder: str) -> brex.names.Running {
+    brex.names.Running { block_id: block_id.clone(), programs: [program.clone()], folder: .Some(folder.clone()) }
+}
+
+/// Splits `a`, focused and running nvim, and `b`, running zsh, on a board `width` wide.
+priv fn test_header_splits(mut win: ui.Window, width: f32, view: brex.rex.SessionView)
+    -> brex.splits.Splits needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+    let board = test_splits_rect(0.0, TEST_SPLITS_TOP, width, 136.0)
+    let shown = brex.look.arrange(brex.layout.shown(view, board), board, .Compact)
+    let s = brex.splits.Splits.new()
+    errdefer s.close()
+    let missing = s.update(mut win, shown, 0u64)
+    for block in missing { s.add(mut win, test_terminal(block, (4, 12))?, 0u64) }
+    s.set_running([test_running("a", "nvim", "~/code/app"), test_running("b", "zsh", "~/notes")])
+    move s
+}
+
+/// Draws the splits on a scene of their own and returns the text of every run.
+priv fn test_header_texts(s: brex.splits.Splits, mut win: ui.Window, width: f32) -> Vec<str>
+    needs { ui.WindowHost } {
+    let scene = ui.Scene.open<TestSplitsMsg>(64u64, width, 160.0)
+    defer scene.close()
+    let fb = test_splits_frame(s, mut win, mut scene)
+    let texts: Vec<str> = []
+    for i in 0u64..fb.runs.len() { texts.push(test_splits_run_text(scene, fb, i)) }
+    texts
+}
+
+/// How many one-point squares are painted: only the close button's cross is made of them.
+priv fn test_header_dots(fb: ui.engine.FrameBuffers) -> u64 {
+    let found = 0u64
+    for q in fb.quads {
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        if r[2u64] == 1.0 && r[3u64] == 1.0 { found += 1u64 }
+    }
+    found
+}
+
+priv fn test_header_window(width: f32) -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(width, 160.0, "header", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+}
+
+/// How tall the name `claude` is drawn.
+priv fn test_header_name_height(s: brex.splits.Splits, mut win: ui.Window, mut scene: ui.Scene<TestSplitsMsg>)
+    -> f32 needs { ui.WindowHost } {
+    let fb = test_splits_frame(s, mut win, mut scene)
+    let tall = 0.0f32
+    for i in 0u64..fb.runs.len() {
+        if test_splits_run_text(scene, fb, i) != "claude" { continue }
+        let r: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].rect)
+        tall = r[3u64]
+    }
+    tall
+}
+
+test "each header shows its program's icon and name, and its folder, under no title" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(TEST_HEADER_WIDTH)
+        defer win.close()
+        let s = test_header_splits(mut win, TEST_HEADER_WIDTH, test_splits_pair_view("a", true))?
+        defer s.close()
+
+        let texts = test_header_texts(s, mut win, TEST_HEADER_WIDTH)
+
+        assert brex.header.NAME_FACE == ui.FACE_SEMIBOLD
+        for wanted in ["nvim", " ~/code/app", "zsh", " ~/notes"] { assert texts.contains(wanted.clone()) }
+        // The programs' icons: an editor's two signs and a shell's prompt.
+        assert texts.contains("<") && texts.contains(">") && texts.contains(">_")
+    }
+}
+
+test "a narrow header loses the folder, then the buttons, then the name" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let font = brex.terminal.FONT_SIZE
+        let measuring = test_header_window(TEST_HEADER_WIDTH)
+        let name_w = measuring.measure_text("nvim", font, brex.header.NAME_FACE, "")
+        let folder_w = measuring.measure_text(" ~/code/app", font, ui.FACE_REGULAR, "")
+        measuring.close()
+
+        // Before the name of a compact header: 6 points, the 14 point icon and 5. After it, with
+        // buttons: 5 points, four of 16 with 1 between them, and 4.
+        let bare = 25.0 + name_w
+        let full = bare + 76.0
+
+        // How wide block `a`'s header is, and whether it keeps its whole folder, a cut one, the
+        // buttons and the name.
+        for (header_w, whole, cut, buttons, name) in [(full + folder_w + 20.0, true, false, true, true),
+            (full + folder_w - 15.0, false, true, true, true), (full + 2.0, false, false, true, true),
+            (bare + 20.0, false, false, false, true), (30.0, false, false, false, false)] {
+            // Each of two compact splits is a point short of half the board.
+            let width = std.f32.round(header_w) * 2.0 + 2.0
+            let win = test_header_window(width)
+            defer win.close()
+            let scene = ui.Scene.open<TestSplitsMsg>(64u64, width, 160.0)
+            defer scene.close()
+            let s = test_header_splits(mut win, width, test_splits_pair_view("a", true))?
+            defer s.close()
+            s.set_running([test_running("a", "nvim", "~/code/app")])
+
+            let fb = test_splits_frame(s, mut win, mut scene)
+            let saw_whole = false
+            let saw_cut = false
+            let saw_name = false
+            for i in 0u64..fb.runs.len() {
+                let text = test_splits_run_text(scene, fb, i)
+                if text == " ~/code/app" { saw_whole = true }
+                if text.contains("…") && text.ends_with("app") { saw_cut = true }
+                if text == "nvim" { saw_name = true }
+            }
+
+            assert saw_whole == whole && saw_cut == cut && saw_name == name
+            assert (test_header_dots(fb) > 0u64) == buttons
+        }
+    }
+}
+
+test "a header is dimmed with its block" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(TEST_HEADER_WIDTH)
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, TEST_HEADER_WIDTH, 160.0)
+        defer scene.close()
+        let s = test_header_splits(mut win, TEST_HEADER_WIDTH, test_splits_pair_view("a", true))?
+        defer s.close()
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+
+        assert test_splits_text_alpha(scene, fb, "nvim") == 255u8
+        assert test_splits_text_alpha(scene, fb, "zsh") < 255u8
+    }
+}
+
+test "a header takes a new theme's colors and keeps its size when the text size changes" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(TEST_HEADER_WIDTH)
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, TEST_HEADER_WIDTH, 160.0)
+        defer scene.close()
+        let s = test_header_splits(mut win, TEST_HEADER_WIDTH, test_splits_pair_view("a", true))?
+        defer s.close()
+
+        // The square behind the editor's icon, 14 points wide, in the theme's color for it.
+        let inks = [ui.terminal.Srgb { r: 210u8, g: 15u8, b: 57u8 }, ui.terminal.Srgb { r: 64u8, g: 160u8, b: 43u8 }]
+        s.set_running([test_running("a", "claude", "~/code/app")])
+        for ink in inks {
+            scene.invalidate()
+            let fb = test_splits_frame_with(s, inked(ink), mut win, mut scene)
+            let found = false
+            for q in fb.quads {
+                let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+                if r[2u64] == 14.0 && r[3u64] == 14.0
+                    && test_splits_premul_matches(q.fill, ui.terminal.srgb_to_ui(ink, 1.0)) { found = true }
+            }
+            assert found
+        }
+
+        let before = test_header_name_height(s, mut win, mut scene)
+        s.set_font_size(mut win, 30.0)
+        scene.invalidate()
+        assert before > 0.0 && test_header_name_height(s, mut win, mut scene) == before
+    }
+}
+
+test "the zoom button of a zoomed block is marked" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(TEST_HEADER_WIDTH)
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, TEST_HEADER_WIDTH, 160.0)
+        defer scene.close()
+        let zoomed = test_splits_pair_view("a", true)
+        let windows = zoomed.windows ?? []
+        windows[0u64].zoomed_block_id = .Some("a")
+        windows[0u64].tiled_zoomed_block_id = .Some("a")
+        zoomed.windows = .Some(move windows)
+
+        // The third of four 16 point buttons, 1 apart, ending 4 short of the board's end, and
+        // centred in the 19 points over the header's line.
+        let at = TEST_HEADER_WIDTH - 4.0 - 2.0 * 16.0 - 1.0
+        for (view, marked) in [(zoomed, true), (test_splits_pair_view("a", true), false)] {
+            let s = test_header_splits(mut win, TEST_HEADER_WIDTH, view)?
+            defer s.close()
+            scene.invalidate()
+            let fb = test_splits_frame(s, mut win, mut scene)
+            let (fg, bg) = s.colors(test_colors())
+            let mark = test_colors().focus_mark(fg, bg)
+            let fill = ui.Color.over_srgb(bg, mark, brex.header.MARKED_TINT)
+
+            let found = false
+            for q in fb.quads {
+                let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+                if r[0u64] == at && r[1u64] == TEST_SPLITS_TOP + 1.5 && r[2u64] == 16.0
+                    && test_splits_premul_matches(q.fill, fill) { found = true }
+            }
+            assert found == marked
+        }
+    }
+}
+
+/// Contents showing the split `direction` of terminals `a`, focused, and `b`, in a window of 300 by
+/// 160 points, where nothing is known to run.
+priv fn test_header_contents(mut win: ui.Window, direction: str) -> brex.contents.Contents
+    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+    let contents = brex.contents.Contents.new()
+    errdefer contents.close()
+    let view = split_view(1u64, "a", direction, ["a", "b"])
+    let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+    brex.contents.Contents.add(mut contents, mut win, test_terminal("a", (4, 12))?, 0u64)
+    brex.contents.Contents.add(mut contents, mut win, test_terminal("b", (4, 12))?, 0u64)
+    contents
+}
+
+priv fn test_header_of(mut c: brex.contents.Contents, block: str) -> brex.terminal.Rect {
+    c.with_splits(|mut s: brex.splits.Splits| test_splits_header_rect(s, block))
+}
+
+/// The middle of the close, zoom, split down or split right button, `from_end` places before the
+/// last one of a compact header.
+priv fn test_header_button(header: brex.terminal.Rect, from_end: u64) -> (f32, f32) {
+    // Past the padding and half a 16 point button, then 17 points from one to the next.
+    (header.x + header.width - 4.0 - 8.0 - from_end.to_f32() * 17.0, header.y + 9.5)
+}
+
+/// What one pointer event at `at` asks of the window.
+priv fn test_header_take(mut c: brex.contents.Contents, mut win: ui.Window, kind: u32, at: (f32, f32),
+    now: u64) -> brex.contents.Heard needs { ui.WindowHost } {
+    let event = brex.input.decode(pointer_event(kind, at.0, at.1))
+    brex.contents.Contents.take(mut c, mut win, event, false, now)
+}
+
+priv fn test_header_asks(heard: brex.contents.Heard, block: str, button: Option<brex.header.Button>) -> bool {
+    match heard {
+        .Header(ask) => ask.block == block && ask.button == button,
+        _ => false,
+    }
+}
+
+priv fn test_header_quiet(heard: brex.contents.Heard) -> bool { heard is .Done }
+
+/// What the terminal of `block` has been given to write.
+priv fn test_header_written(mut c: brex.contents.Contents, block: str) -> str {
+    c.with_splits(|mut s: brex.splits.Splits| test_splits_unsent(s, block))
+}
+
+test "a press on a header asks for its block's focus, and dragging it does nothing more" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let contents = test_header_contents(mut win, "vertical")?
+        defer contents.close()
+        let header = test_header_of(mut contents, "b")
+        let on: (f32, f32) = (header.x + 20.0, header.y + 10.0)
+
+        assert test_header_asks(test_header_take(mut contents, mut win, ui.engine.EV_DOWN, on, 0u64), "b", .None)
+        for to in [(on.0 + 40.0, on.1), (on.0 + 40.0, on.1 + 40.0)] {
+            assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_MOVE, to, 0u64))
+        }
+        assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_UP, (on.0 + 40.0, on.1 + 40.0), 0u64))
+        assert test_header_written(mut contents, "b") == ""
+    }
+}
+
+test "a second click on a header soon after the first asks for zoom" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let contents = test_header_contents(mut win, "vertical")?
+        defer contents.close()
+        let header = test_header_of(mut contents, "a")
+        let on: (f32, f32) = (header.x + 20.0, header.y + 10.0)
+
+        // Two clicks close together, then two too far apart, then a double click again.
+        for (now, zoom) in [(1_000_000_000u64, false), (1_300_000_000, true), (2_000_000_000, false),
+            (3_000_000_000, false), (3_400_000_000, true)] {
+            let wanted: Option<brex.header.Button> = if zoom { .Some(.Zoom) } else { .None }
+            assert test_header_asks(test_header_take(mut contents, mut win, ui.engine.EV_DOWN, on, now), "a", wanted)
+            let _ = test_header_take(mut contents, mut win, ui.engine.EV_UP, on, now)
+        }
+    }
+}
+
+test "a button asks on release over itself, for its own header's block" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let contents = test_header_contents(mut win, "vertical")?
+        defer contents.close()
+        let header = test_header_of(mut contents, "b")
+
+        for (from_end, button) in [(0u64, brex.header.Button.Close), (1, .Zoom), (2, .SplitDown), (3, .SplitRight)] {
+            let at = test_header_button(header, from_end)
+            assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_DOWN, at, 0u64))
+            assert test_header_asks(test_header_take(mut contents, mut win, ui.engine.EV_UP, at, 0u64), "b", .Some(button))
+        }
+
+        // Let go over another button, then over the header's title.
+        let close = test_header_button(header, 0u64)
+        for away in [test_header_button(header, 1u64), (header.x + 20.0, close.1)] {
+            assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_DOWN, close, 0u64))
+            assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_UP, away, 0u64))
+        }
+        assert test_header_written(mut contents, "a") == "" && test_header_written(mut contents, "b") == ""
+    }
+}
+
+test "a header's press let go over the tab bar, or lost to a blur, holds no later pointer" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let contents = test_header_contents(mut win, "vertical")?
+        defer contents.close()
+        let header = test_header_of(mut contents, "a")
+        let close = test_header_button(header, 0u64)
+
+        for lost in [false, true] {
+            assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_DOWN, close, 0u64))
+            if lost {
+                let blur = brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+                let _ = brex.contents.Contents.take(mut contents, mut win, blur, false, 0u64)
+            } else {
+                assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_UP, (close.0, 4.0), 0u64))
+            }
+            assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_UP, close, 0u64))
+        }
+    }
+}
+
+/// Whether the last frame drawn on `scene` has a header's buttons.
+priv fn test_header_buttons_drawn(scene: ui.Scene<brex.window.Nothing>) -> bool {
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    test_header_dots(fb) > 0u64
+}
+
+test "a single block's header shows while the pointer is at its top, and takes the clicks there" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(400.0)
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let t = test_terminal("b", (8, 20))?
+        test_feed(mut t, "\u{1b}[?1003h\u{1b}[?1006h")
+        let contents = contents_showing(mut win, move t, (400.0, 160.0))
+        defer contents.close()
+        contents.with_splits(|mut s: brex.splits.Splits| s.set_running([test_running("b", "nvim", "~")]))
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert !test_header_buttons_drawn(scene)
+
+        // The block starts 26 points down, under the bar, and its header is 20 tall.
+        for (y, shown) in [(45.5f32, true), (46.5, false), (27.0, true), (100.0, false)] {
+            assert !(test_header_take(mut contents, mut win, ui.engine.EV_MOVE, (100.0, y), 0u64) is .Header(_))
+            assert brex.contents.Contents.needs_draw(contents)
+            brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+            assert test_header_buttons_drawn(scene) == shown
+        }
+
+        // The program hears the moves below the header, and nothing of what lands on it.
+        let before = terminal_got(mut contents)
+        assert before.contains("\u{1b}[<35;")
+        let on: (f32, f32) = (100.0, 30.0)
+        for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] {
+            let _ = test_header_take(mut contents, mut win, kind, on, 0u64)
+        }
+        assert terminal_got(mut contents) == before
+
+        // Just below it, still the first row of cells: they start at the block's top.
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_DOWN, (1.0, 46.5), 0u64)
+        let report = terminal_got(mut contents)
+        assert report.ends_with("\u{1b}[<0;1;1M")
+    }
+}
+
+test "a single block's header goes 2 seconds after the pointer stops, and a move brings it back" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(400.0)
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let t = test_terminal("b", (8, 20))?
+        test_feed(mut t, "\u{1b}[?1000h\u{1b}[?1006h")
+        let contents = contents_showing(mut win, move t, (400.0, 160.0))
+        defer contents.close()
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert test_header_wake(mut contents, 0u64) is .None
+
+        let on: (f32, f32) = (100.0, 30.0)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, on, 1_000_000_000u64)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert test_header_buttons_drawn(scene)
+        assert test_header_wake(mut contents, 1_000_000_000u64) == .Some(2_000u64)
+
+        brex.contents.Contents.tick(mut contents, mut win, 2_999_999_999u64)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert test_header_buttons_drawn(scene)
+        brex.contents.Contents.tick(mut contents, mut win, 3_000_000_000u64)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert !test_header_buttons_drawn(scene)
+        assert test_header_wake(mut contents, 3_000_000_000u64) is .None
+
+        // What shows there now is the program's first row, and so is a click on it.
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_DOWN, on, 3_500_000_000u64)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_UP, on, 3_500_000_000u64)
+        assert terminal_got(mut contents).contains("\u{1b}[<0;")
+
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, on, 4_000_000_000u64)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert test_header_buttons_drawn(scene)
+        assert test_header_wake(mut contents, 4_000_000_000u64) == .Some(2_000u64)
+    }
+}
+
+test "the loop's wait is cut short for a header that is due" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(400.0)
+        defer win.close()
+        // A block with no terminal yet, so that nothing else asks to be woken early.
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = test_view(1u64, "b", brex.layout.TERMINAL, ["b"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (400.0, 160.0), 0u64)
+        let calm = brex.terminal.LoopWait { drained: true, changed: false }
+        assert brex.contents.Contents.wait_ms(contents, false, calm, 0u64, 1_000u64) == 1_000u64
+
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, (100.0, 30.0), 1_000_000_000u64)
+        assert brex.contents.Contents.wait_ms(contents, false, calm, 2_500_000_000u64, 1_000u64) == 500u64
+    }
+}
+
+test "a single block's header stays while one of its buttons is held" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(400.0)
+        defer win.close()
+        let contents = contents_showing(mut win, test_terminal("b", (8, 20))?, (400.0, 160.0))
+        defer contents.close()
+
+        // The close button, at the end of the header under the 26 point bar.
+        let close = test_header_button(brex.terminal.Rect { x: 0.0, y: 26.0, width: 400.0, height: 20.0 }, 0u64)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, close, 0u64)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_DOWN, close, 0u64)
+        assert test_header_wake(mut contents, 5_000_000_000u64) is .None
+        brex.contents.Contents.tick(mut contents, mut win, 5_000_000_000u64)
+        let heard = test_header_take(mut contents, mut win, ui.engine.EV_UP, close, 5_000_000_000u64)
+        assert test_header_asks(heard, "b", .Some(.Close))
+    }
+}
+
+test "the loop never wakes for a reserved header" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let contents = test_header_contents(mut win, "vertical")?
+        defer contents.close()
+        let close = test_header_button(test_header_of(mut contents, "a"), 0u64)
+
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, close, 0u64)
+        assert test_header_wake(mut contents, 0u64) is .None
+    }
+}
+
+/// When the blocks ask to be woken to put a header away.
+priv fn test_header_wake(mut c: brex.contents.Contents, now: u64) -> Option<u64> {
+    c.with_splits(|mut s: brex.splits.Splits| brex.splits.Splits.header_wait_ms(s, now))
+}
+
+test "under a reserved header the program's first row is just below it, and text is selected there" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = split_view(1u64, "b", "vertical", ["a", "b"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.add(mut contents, mut win, test_terminal("a", (4, 12))?, 0u64)
+        let t = test_terminal("b", (8, 20))?
+        test_feed(mut t, "\u{1b}[?1003h\u{1b}[?1006h")
+        brex.contents.Contents.add(mut contents, mut win, move t, 0u64)
+
+        let header = test_header_of(mut contents, "b")
+        let below: (f32, f32) = (header.x + 0.5, header.y + 20.5)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_DOWN, below, 0u64)
+        assert terminal_got(mut contents).ends_with("\u{1b}[<0;1;1M")
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_UP, below, 0u64)
+
+        // A selection started in the text goes on when it is dragged over the header.
+        let again = split_view(2u64, "a", "vertical", ["a", "b"])
+        let _ = brex.contents.Contents.follow(mut contents, again, mut win, (300.0, 160.0), 0u64)
+        let plain = test_header_of(mut contents, "a")
+        let start: (f32, f32) = (plain.x + 1.0, plain.y + 22.0)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_DOWN, start, 0u64)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, (plain.x + 60.0, plain.y + 5.0), 0u64)
+        assert contents.with_splits(|mut s: brex.splits.Splits| test_splits_selecting(s, "a"))
+        assert test_header_quiet(test_header_take(mut contents, mut win, ui.engine.EV_UP, (plain.x + 60.0, plain.y + 5.0), 0u64))
+        assert contents.with_splits(|mut s: brex.splits.Splits| test_splits_has_selection(s, "a"))
+    }
+}
+
+test "scrollback under a header shows as many rows as fit below it, and the wheel over it does nothing" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        assert s.update(mut win, test_splits_pair("a", true, .Compact), 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        for n in 0..30 { test_splits_feed_shown(mut s, "a", "line $n\r\n") }
+        test_splits_open_older(mut s, "a")
+        s.prepare_frames(mut win)
+        let header = test_splits_header_rect(s, "a")
+
+        // The header takes one of the six rows the block's height would fit.
+        let (_, rows) = test_splits_grid(s, "a")
+        assert rows == 5u64
+        let top = test_splits_row_text(s, "a", 0u64)
+        s.feed_event(mut win, test_splits_scroll_event(0, 640), (header.x + 20.0, header.y + 5.0), 0u64)
+        s.prepare_frames(mut win)
+        assert test_splits_row_text(s, "a", 0u64) == top
+        s.feed_event(mut win, test_splits_scroll_event(0, 640), (header.x + 20.0, header.y + 40.0), 0u64)
+        s.prepare_frames(mut win)
+        assert test_splits_row_text(s, "a", 0u64) != top
+
+        // The scrollbar is inside the block's content, under the header.
+        let (_, grab_y) = test_splits_bar_grab(s, "a")
+        assert grab_y >= header.y + 20.0
+    }
+}
+
+test "Rex hears one size for each block when a second one opens, and one when it closes" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let one = test_view(1u64, "a", brex.layout.TERMINAL, ["a"])
+        let _ = brex.contents.Contents.follow(mut contents, one, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.add(mut contents, mut win, test_terminal("a", (4, 12))?, 0u64)
+        let (rex, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}"), ok(5, "{}"),
+            ok(6, "{}"), ok(7, "{}"), ok(8, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer rex.close()
+        assert brex.contents.Contents.load_and_type(mut contents, mut rex, true, 0u64)?.len() == 0u64
+        let _ = test_splits_sent(server, "com.superlogical.terminal.resize")
+
+        let two = split_view(2u64, "a", "vertical", ["a", "b"])
+        let _ = brex.contents.Contents.follow(mut contents, two, mut win, (300.0, 160.0), 0u64)
+        brex.contents.Contents.add(mut contents, mut win, test_terminal("b", (4, 12))?, 0u64)
+        for now in [1_000_000_000u64, 2_000_000_000] {
+            assert brex.contents.Contents.load_and_type(mut contents, mut rex, true, now)?.len() == 0u64
+        }
+        for block in ["a", "b"] {
+            let (cols, rows) = contents.with_splits(|mut s: brex.splits.Splits| test_splits_grid(s, block))
+            let resize = test_splits_sent(server, "com.superlogical.terminal.resize")
+            assert resize.contains("\"block_id\":\"${block}\"")
+            assert resize.contains("\"columns\":${cols},\"rows\":${rows}")
+        }
+
+        let closed = test_view(3u64, "a", brex.layout.TERMINAL, ["a"])
+        let _ = brex.contents.Contents.follow(mut contents, closed, mut win, (300.0, 160.0), 0u64)
+        for now in [3_000_000_000u64, 4_000_000_000] {
+            assert brex.contents.Contents.load_and_type(mut contents, mut rex, true, now)?.len() == 0u64
+        }
+        let (cols, rows) = contents.with_splits(|mut s: brex.splits.Splits| test_splits_grid(s, "a"))
+        let resize = test_splits_sent(server, "com.superlogical.terminal.resize")
+        assert resize.contains("\"columns\":${cols},\"rows\":${rows}")
+        // Four requests in all: one size at the start, two on opening, one on closing.
+        assert rex.next_id == 5u64
+    }
+}
+
+test "every terminal shown is asked about, and its header names what runs in it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(400.0)
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let first = told("", "nvim")
+        let second = told("", "top")
+        let (c, server) = test_replies([ok(1, first[0]), ok(2, first[1]), ok(3, first[2]), ok(4, second[0]),
+            ok(5, second[1]), ok(6, second[2])])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = split_view(1u64, "b", "vertical", ["a", "b"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (400.0, 160.0), 0u64)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+
+        brex.contents.Contents.read_names(mut contents, mut c, "s", view, 0u64)?
+        brex.contents.Contents.read_names(mut contents, mut c, "s", view, 0u64)?
+        assert brex.contents.Contents.needs_draw(contents)
+
+        // The focused one first.
+        let focused = contents.with_splits(|mut s: brex.splits.Splits| test_header_program(s, "b"))
+        let other = contents.with_splits(|mut s: brex.splits.Splits| test_header_program(s, "a"))
+        assert focused == "nvim" && other == "top"
+    }
+}
