@@ -152,14 +152,15 @@ priv fn Lookups.is_folder(mut l: Lookups, path: str) -> Option<bool> needs { std
     }
 }
 
-/// Lists `dir` unless it is already known, or known not to be there. The
-/// folders above it are listed first, so that names that aren't there cost no
-/// reads of their own.
+/// Lists `dir` unless it is already known, or known not to be there. When it
+/// turns out not to be there, lists upwards to a folder that is, so that the
+/// next names that aren't there cost no reads of their own.
 priv fn Lookups.open(mut l: Lookups, dir: str) needs { std.sys.Fs } {
     if l.folders.contains(dir) { return }
 
-    if dir != "/" {
-        let (above, name) = split_last(dir)
+    let (above, name) = split_last(dir)
+    let known = dir != "/" && l.knows_above(above)
+    if known {
         l.open(above)
         let there = match l.folders.get_view(above) {
             .Some(.Listed(entries)) => match entries.lookup(name) {
@@ -177,7 +178,17 @@ priv fn Lookups.open(mut l: Lookups, dir: str) needs { std.sys.Fs } {
     }
 
     l.reads += 1u64
-    l.folders.insert(dir.clone(), list(dir))
+    let listed = list(dir)
+    let gone = listed is .Missing || listed is .File
+    l.folders.insert(dir.clone(), move listed)
+    if gone && !known && dir != "/" { l.open(above) }
+}
+
+/// Whether `dir` or a folder above it was looked into.
+priv fn Lookups.knows_above(l: Lookups, dir: str) -> bool {
+    let at = dir.clone()
+    while at != "/" && !l.folders.contains(at) { at = split_last(at).0 }
+    l.folders.contains(at)
 }
 
 priv fn list(dir: str) -> Folder needs { std.sys.Fs } {
@@ -742,11 +753,11 @@ test "a screen of prose reads each folder it needs once" {
 
         let found = find(lines, .Some("/p"), "/home/u", mut lookups)
         assert found.len() == 250u64
-        // /, /p, /p/src and /dev.
-        assert lookups.reads == 4u64
+        // /p, /p/src and /dev.
+        assert lookups.reads == 3u64
 
         let _ = find(lines, .Some("/p"), "/home/u", mut lookups)
-        assert lookups.reads == 4u64
+        assert lookups.reads == 3u64
     }
 }
 
@@ -781,7 +792,9 @@ test "a folder that can be entered but not listed doesn't hide what is below it"
         defer { let _ = try test_mode("755", "$root/shut") }
         let lookups = Lookups.new()
 
-        let found = find(test_lines(["$root/shut/u/a"]), .None, "/home/u", mut lookups)
+        // The name that isn't there is what shows that `shut` can't be listed.
+        let rows = ["$root/shut/gone/x $root/shut/u/a"]
+        let found = find(test_lines(rows), .None, "/home/u", mut lookups)
 
         assert found.map(|f: Found| { f.path.clone() }) == ["$root/shut/u/a"]
     }
