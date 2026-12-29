@@ -487,6 +487,7 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
             let _ = picker.follow_list(mut rex, input.size().1)?
         }
         let _ = follow_appearance(mut win, mut appearance, mut input)
+        picker.set_density(appearance.settings.settings.look.density)
         picker.draw(mut win, mut scene, brex.window.Appearance.colors(appearance), input.size())
 
         input.poll(win, MAX_WAIT_MS)
@@ -729,7 +730,8 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
     if live.overlay is .Some(_) {
         let held = std.mem.replace(mut live.overlay, .None)
         let .Some(picker) = held else { return .None }
-        picker.draw(mut win, mut scene, colors, window)
+        picker.set_density(brex.contents.Contents.density(live.contents))
+        picker.draw_over(mut live.contents, mut win, mut scene, colors, window)
         live.overlay = .Some(move picker)
         changed = false
         drawn_at = now
@@ -3134,7 +3136,8 @@ test "the full picker draws a picker drawn before, before its first event" {
         let appearance = test_appearance(test_faces(mut win))
         appearance.theme = brex.theme.test_builtin_current()
         let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches, mut appearance)?
-        let text = ui.Id.root().child("brex_picker").child("brex_picker_input").child("brex_picker_text")
+        let text = ui.Id.root().child("brex_picker").child("brex_picker_line").child("brex_picker_panel")
+            .child("brex_picker_field_line").child("brex_picker_input").child("brex_picker_text")
         assert scene.rect_of(text) is .Some
     }
 }
@@ -5580,7 +5583,8 @@ test "an open picker over a terminal follows session-list changes and keeps its 
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         defer scene.close()
         followed.draw(mut win, mut scene, test_colors(), (300.0, 160.0))
-        let text = ui.Id.root().child("brex_picker").child("brex_picker_input").child("brex_picker_text")
+        let text = ui.Id.root().child("brex_picker").child("brex_picker_line").child("brex_picker_panel")
+            .child("brex_picker_field_line").child("brex_picker_input").child("brex_picker_text")
         assert scene.rect_of(text) is .Some
     }
 }
@@ -7541,6 +7545,49 @@ test "a terminal opened after a theme change gets the new colors" {
         let themes = themes_sent(seen)
         assert themes.len() == 2u64
         assert tells_light(themes[1])
+    }
+}
+
+test "the picker takes the settings' look, on its own and over a session" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess } {
+        let (c, server) = test_replies([ok(1, "{\"sessions\":[]}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        let win = ui.Window.open(320.0, 240.0, "picker look", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 320.0, 240.0)
+        defer scene.close()
+        let watches = brex.live.Watches.new()
+        defer watches.clear()
+
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.write_text("/config/settings.toml", "look = \"comfortable\"")?
+        let appearance = test_appearance(test_faces(mut win))
+        appearance.settings = brex.settings.Current.load(.Some("/config/settings.toml"))
+        let picker = brex.session_picker.OpenPicker.new()
+        let input = brex.window.Input.new((320.0, 240.0))
+        assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let _ = brex.window.run_picker(mut win, mut c, mut poll, mut picker, mut input, mut scene, mut watches, mut appearance)?
+        assert test_picker_state(picker).density is .Comfortable
+
+        let state = brex.live.SessionState {
+            path: "/work",
+            session: "s",
+            label: "dev",
+            view: test_view(1u64, "b", brex.layout.TERMINAL, ["b"]),
+            shown: "",
+        }
+        let live = brex.live.Live.new(move state)
+        defer live.close()
+        brex.window.arrange_session(mut live.contents, appearance.settings.settings, live.state.view, mut win,
+            (320.0, 240.0), false, 0u64)
+        live.overlay = .Some(brex.session_picker.OpenPicker.new())
+        let drawn_at = 0u64
+        let _ = brex.window.draw_pass(mut live, mut win, mut scene, mut drawn_at, test_colors(), (320.0, 240.0))
+        let .Some(over) = std.mem.replace(mut live.overlay, .None) else { assert false; return }
+        assert test_picker_state(over).density is .Comfortable
     }
 }
 
