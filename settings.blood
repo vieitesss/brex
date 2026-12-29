@@ -17,6 +17,8 @@ pub struct Settings {
     pub font: Option<str> = .None,
     pub font_size: f32 = brex.terminal.FONT_SIZE,
     pub colors: brex.theme.Source = .Omarchy,
+    /// The folder of the programs' icons; none draws brex's own.
+    pub icons: Option<str> = .None,
     pub tab_names: brex.names.TabNames = .Titles,
     pub look: brex.look.Look = brex.look.Look {},
     pub confirm_close: brex.confirm.ConfirmClose = .Never,
@@ -41,9 +43,10 @@ pub struct Current {
     priv problems: Vec<str> = [], // those of the last read, which have been said
 }
 
-/// The settings in `file`, saying on stderr which of its lines can't be taken.
-pub fn Current.load(file: Option<str>) -> Current needs { std.sys.Fs, std.sys.Stdio } {
-    let current = Current { settings: Settings {}, file: file.clone() }
+/// The settings in `file`, saying on stderr which of its lines can't be taken. `home` is the home
+/// folder, for the paths that start with `~`.
+pub fn Current.load(file: Option<str>, home: Option<str> = .None) -> Current needs { std.sys.Fs, std.sys.Stdio } {
+    let current = Current { settings: Settings {}, file: file.clone(), home: home.clone() }
     let _ = reread(mut current)
     current
 }
@@ -79,6 +82,12 @@ pub fn Current.shown_file(c: Current) -> Option<str> {
 priv fn reread(mut c: Current) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let file = c.file ?? return false
     let (settings, problems) = read(file)
+    if settings.icons is .Some(folder) {
+        let folder = in_home(folder, c.home)
+        // Only a directory has a `.` in it.
+        if !(std.sys.Fs.exists("$folder/.") ?? false) { problems.push("no icons folder at $folder") }
+        settings.icons = .Some(folder)
+    }
 
     for problem in problems {
         if !c.problems.contains(problem) { std.sys.Stdio.eprintln("brex: $file: $problem") }
@@ -88,6 +97,13 @@ priv fn reread(mut c: Current) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if settings == c.settings { return false }
     c.settings = settings.clone()
     true
+}
+
+/// `path` with a `~` at its start as the home folder, when there is one.
+priv fn in_home(path: str, home: Option<str>) -> str {
+    let .Some(dir) = home else { return path.clone() }
+    if path != "~" && !path.starts_with("~/") { return path.clone() }
+    "$dir${path[1u64..path.len()]}"
 }
 
 /// What the settings file sets, and what is wrong with it. A missing file sets the defaults.
@@ -226,6 +242,7 @@ priv fn set(mut s: Settings, key: str, value: str) -> bool {
     let usual = Settings {}
     match key {
         "font" => take(mut s.font, font(value), usual.font),
+        "icons" => take(mut s.icons, path(value), usual.icons),
         "font_size" => take(mut s.font_size, font_size(value), usual.font_size),
         "colors" => take(mut s.colors, either(value, ("omarchy", .Omarchy), ("brex", .Brex)), usual.colors),
         "tab_names" => take(mut s.tab_names, either(value, ("titles", .Titles), ("programs", .Programs)), usual.tab_names),
@@ -299,6 +316,13 @@ priv fn string(value: str) -> Option<str> {
     .Some("$text${inside[taken..inside.len()]}")
 }
 
+/// The folder `value` names, where an empty name is none.
+priv fn path(value: str) -> Option<Option<str>> {
+    let named = string(value) ?? return .None
+    if named.is_empty() { return .Some(.None) }
+    .Some(.Some(named))
+}
+
 /// The family `value` names, where an empty name is no family: the system's monospace.
 priv fn font(value: str) -> Option<Option<str>> {
     let name = string(value) ?? return .None
@@ -369,6 +393,8 @@ test "each key sets its setting, with comments and blank lines around" {
     assert parsed("font_size = 14.5").font_size == 14.5f32
     assert parsed("colors = \"brex\"").colors is .Brex
     assert parsed("tab_names = \"programs\"").tab_names is .Programs
+    assert parsed("icons = \"/icons\"").icons == .Some("/icons")
+    assert parsed("icons = \"\"").icons is .None
     assert parsed("confirm_close = \"never\"").confirm_close is .Never
     assert parsed("confirm_close = \"automatic\"").confirm_close is .Automatic
     assert parsed("confirm_close = \"always\"").confirm_close is .Always
@@ -401,6 +427,7 @@ test "a bad value counts as its key's default, and its line is named while the o
         ("colors", "brex"),
         ("tab_names", "\"numbers\""),
         ("look", "\"roomy\""),
+        ("icons", "/icons"),
         ("confirm_close", "\"sometimes\""),
         ("confirm_close", "true"),
         ("last_tab", "\"keep\""),
@@ -440,6 +467,33 @@ test "without the file the settings are the defaults, and it isn't created" {
         }
         assert !(std.sys.Fs.exists(FILE) ?? true)
         assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "~ at the start of the icons folder is the home folder" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/home/u/icons")?
+        editor_saves("icons = \"~/icons\"")?
+
+        let current = Current.load(.Some(FILE), .Some("/home/u"))
+
+        assert current.settings.icons == .Some("/home/u/icons")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a missing icons folder is said once, and a change to it is taken while open" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/icons")?
+        editor_saves("icons = \"/nowhere\"")?
+        let current = Current.load(.Some(FILE))
+        assert !current.look(SECOND)
+
+        editor_saves("icons = \"/icons\"")?
+        assert current.look(SECOND * 2u64)
+
+        assert current.settings.icons == .Some("/icons")
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: $FILE: no icons folder at /nowhere\n"
     }
 }
 
