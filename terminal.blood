@@ -54,7 +54,6 @@ pub struct Terminal {
     priv scroll: Scrollback,
     priv bar: brex.scrollbar.Scrollbar,
     priv fit: Fit,
-    priv program_title: Option<str>,
     priv ended: bool,
     priv rect: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
     priv keys: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -87,10 +86,8 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
     faces: StyleFaces, colors: brex.theme.Colors, size_pt: f32) -> Option<Terminal>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix }
     fails { brex.rex.Error } {
-    let startup_title = startup_title(mut rex, session, block)?
-
     // Keep the stream's cleanup until it moves into the terminal; later errors close the terminal.
-    let (stream, pane, scroll, fit, loaded_title) = {
+    let (stream, pane, scroll, fit) = {
         let stream = brex.rex.Stream.open(path, rex.ticket(session, block)?)?
         errdefer stream.close()
 
@@ -111,8 +108,7 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
         offer_theme(mut rex, session, block, pane.snap_theme, pane.theme_kind())?
 
         let history: Option<brex.rex.History> = .None
-        let (loaded, loaded_title) = load(mut pane, win, mut rex, mut stream, session, block, mut history)?
-        if !loaded {
+        if !load(mut pane, win, mut rex, mut stream, session, block, mut history)? {
             stream.close()
             return .None
         }
@@ -120,13 +116,8 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
         let aged = brex.older.opened(pane)
         let scroll = Scrollback { aged, history, scale: brex.scrollbar.Scale { rows: 0, bytes: 0 } }
         let fit = Fit { terminal: pane.term.size() }
-        (move stream, pane, scroll, fit, loaded_title)
+        (move stream, pane, scroll, fit)
     }
-    let program_title: Option<str> = match loaded_title {
-        .Some(title) => .Some(title),
-        .None => startup_title,
-    }
-
     let t = Terminal {
         session: session.clone(),
         block: block.clone(),
@@ -135,7 +126,6 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
         scroll,
         bar: brex.scrollbar.Scrollbar.new(),
         fit,
-        program_title,
         ended: false,
     }
     errdefer t.close()
@@ -153,9 +143,6 @@ pub fn Terminal.close(move t: Terminal) needs { std.sys.Net, std.sys.Random } {
 
 /// The terminal's block in the session.
 pub fn Terminal.block(t: Terminal) -> str { t.block.clone() }
-
-/// The program's title from its output, or the block's title when it opened.
-pub fn Terminal.program_title(t: Terminal) -> Option<str> { t.program_title.clone() }
 
 /// Changes the terminal's text size in points, keeping its styles and refitting its window.
 pub fn Terminal.set_font_size(mut t: Terminal, mut win: ui.Window, size_pt: f32) needs { ui.WindowHost } {
@@ -260,9 +247,7 @@ pub fn Terminal.read_output(mut t: Terminal, mut rex: brex.rex.Control, mut win:
             match t.stream.poll(mut rex)? {
                 .None => break true
                 .Some(.Output(bytes)) => {
-                    if feed(mut t.pane, win, bytes, started) is .Some(title) {
-                        t.program_title = .Some(title)
-                    }
+                    feed(mut t.pane, win, bytes, started)
                 }
                 .Some(.Resized { cols, rows }) => {
                     resize(mut t.pane, cols, rows)
@@ -576,36 +561,19 @@ priv fn push_hex_nibble(mut b: std.bytes.Bytes, v: u8) {
     b.push_byte(ch)
 }
 
-/// The title a program set in the block when opening it. A refusal or an empty title means no
-/// title, so the window falls back to the tab's label.
-priv fn startup_title(mut rex: brex.rex.Control, session: str, block: str) -> Option<str>
-    needs { std.sys.Net, std.sys.Random }
-    fails { brex.rex.Error } {
-    let title: Option<str> = try {
-        .Some(rex.terminal_title(session, block)?)
-    } catch {
-        brex.rex.Error.Refused { .. } => .None,
-        e => fail e,
-    }
-    match title {
-        .Some(text) if !text.is_empty() => .Some(text),
-        _ => .None,
-    }
-}
-
 /// Shows what is on the terminal's screen now. Returns false if its program has exited.
 ///
 /// The stream's own snapshot is in a format we can't read, so we ask for the screen instead. That
 /// already includes the output waiting in the stream, which we drop so as not to show it twice.
 /// What the program prints while Rex answers can still show twice.
-priv fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, session: str, block: str, mut history: Option<brex.rex.History>) -> (bool, Option<str>)
+priv fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.Control, mut stream: brex.rex.Stream, session: str, block: str, mut history: Option<brex.rex.History>) -> bool
     needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { brex.rex.Error } {
     let started = std.sys.Clock.now()
     while stream.poll(mut rex)? is .Some(event) {
         match event {
             .Resized { cols, rows } => resize(mut pane, cols, rows)
-            .Ended => return (false, .None)
+            .Ended => return false
             .Output(_) => {}
         }
         if std.sys.Clock.now() - started > MAX_DROP_NS { break } // it may never stop printing
@@ -613,8 +581,8 @@ priv fn load(mut pane: ui.terminal.PaneState, win: ui.Window, mut rex: brex.rex.
     let (text, rest) = rex.latest(session, block, FIRST)?
     history = move rest
 
-    let title = feed(mut pane, win, text, std.sys.Clock.now())
-    (true, title)
+    feed(mut pane, win, text, std.sys.Clock.now())
+    true
 }
 
 /// Loads older lines until the pane has scrollback to show above its screen.
@@ -855,18 +823,15 @@ priv fn size_in(metrics: ui.terminal.CellMetrics, rect: Rect) -> brex.rex.Size {
 
 /// Shows output. The pane also answers questions that programs ask the terminal, such as where
 /// the cursor is. We drop those answers, because the Rex server has already given its own.
-priv fn feed(mut pane: ui.terminal.PaneState, win: ui.Window, output: [u8], now: u64) -> Option<str> needs { ui.WindowHost } {
+priv fn feed(mut pane: ui.terminal.PaneState, win: ui.Window, output: [u8], now: u64) needs { ui.WindowHost } {
     let actions: Vec<ui.terminal.PaneAction> = []
-    let title: Option<str> = .None
     pane.feed_deferred(output, now, mut actions)
     for action in actions {
         match action {
-            .TitleChanged(text) => { title = .Some(text.clone()) }
             .CopyText(text) => { let _ = win.clipboard_write(text) }
             _ => {}
         }
     }
-    title
 }
 
 /// Follows the size the terminal has in Rex.
@@ -921,7 +886,6 @@ priv fn test_make_terminal(session: str, block: str, move stream: brex.rex.Strea
         scroll,
         bar: brex.scrollbar.Scrollbar.new(),
         fit: Fit { terminal },
-        program_title: .None,
         ended: false,
     }
 }
@@ -970,7 +934,6 @@ priv fn test_clear_redraw(mut t: Terminal) { t.pane.dirty = false }
 
 priv fn test_hidden_rows(t: Terminal) -> bool { t.hidden_rows is .Some(_) }
 
-priv fn test_set_program_title(mut t: Terminal, title: str) { t.program_title = .Some(title.clone()) }
 
 priv fn test_set_history(mut t: Terminal, history: Option<brex.rex.History>) { t.scroll.history = history.clone() }
 
@@ -1122,7 +1085,6 @@ priv fn test_clear_redraw(mut t: brex.terminal.Terminal) { brex.terminal.test_cl
 
 priv fn test_hidden_rows(t: brex.terminal.Terminal) -> bool { brex.terminal.test_hidden_rows(t) }
 
-priv fn test_set_program_title(mut t: brex.terminal.Terminal, title: str) { brex.terminal.test_set_program_title(mut t, title) }
 
 priv fn test_bar_dragging(t: brex.terminal.Terminal) -> bool { brex.terminal.test_bar_dragging(t) }
 
@@ -1673,25 +1635,6 @@ test "after a cancel, moves over text reach the pane, but the same press's relea
     }
 }
 
-test "the title asked at open uses Rex's title, while an empty or refused one falls back" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let (c, server) = test_replies([
-            ok(1, "{\"title\":\"vim\"}"),
-            ok(2, "{\"title\":\"\"}"),
-            failed(3, "method_not_found", "no title method"),
-            ok(4, "{}"),
-        ])?
-        defer std.sys.Net.close_quiet(move server)
-        defer c.close()
-
-        assert brex.terminal.startup_title(mut c, "s", "b")? is .Some(title) && title == "vim"
-        assert brex.terminal.startup_title(mut c, "s", "b")? is .None
-        assert brex.terminal.startup_title(mut c, "s", "b")? is .None
-        assert brex.terminal.startup_title(mut c, "s", "b")? is .None
-        assert c.next_id == 5u64
-    }
-}
-
 priv fn optional_test_terminal(block: str) -> Option<brex.terminal.Terminal> needs { std.sys.Unix, std.sys.Net } {
     let pane = brex.older.new_pane(24, 80)
     let aged = brex.older.opened(pane)
@@ -1755,9 +1698,7 @@ priv fn serve_open(server: std.os.Fd, theme_refusal: Option<str>) -> Vec<str> ne
         }
         seen.push("${sent.method} ${std.json.encode(sent.payload)}")
         let id = seen.len()
-        let reply = if sent.method == "com.superlogical.terminal.title" {
-            ok(id, "{\"title\":\"\"}")
-        } else if sent.method == "data.connect" {
+        let reply = if sent.method == "data.connect" {
             ok(id, "{\"ticket\":\"dGVzdA\"}")
         } else if sent.method == "session.own_block" {
             ok(id, "{}")
