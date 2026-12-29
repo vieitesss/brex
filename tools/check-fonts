@@ -1,0 +1,53 @@
+#!/bin/sh
+# Runs every test with only the DejaVu core fonts, which are the ones GitHub's machine
+# has: a test that assumes the widths of other fonts fails here too. `mise run
+# check-fonts` runs it. The fonts stay in the user's cache; nothing is installed.
+set -eu
+cd "$(dirname "$0")/.."
+
+RELEASE=dejavu-fonts-ttf-2.37
+URL=https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/$RELEASE.tar.bz2
+SHA256=fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7
+CORE="DejaVuSans DejaVuSans-Bold DejaVuSansMono DejaVuSansMono-Bold DejaVuSerif DejaVuSerif-Bold"
+
+# Named after the checksum, so fonts kept for another one are never used.
+fonts=${XDG_CACHE_HOME:-$HOME/.cache}/brex/fonts/$SHA256
+
+# The folder gets its name only once complete, so a stopped download leaves no half of it.
+if [ ! -d "$fonts" ]; then
+    mkdir -p "${fonts%/*}"
+    download=$(mktemp -d "${fonts%/*}/download.XXXXXX")
+    trap 'rm -rf "$download"' EXIT
+
+    curl -fsSL -o "$download/$RELEASE.tar.bz2" "$URL"
+    if ! echo "$SHA256  $download/$RELEASE.tar.bz2" | sha256sum --check --status; then
+        echo "check-fonts: $URL does not have the SHA-256 $SHA256" >&2
+        exit 1
+    fi
+
+    mkdir "$download/fonts"
+    for font in $CORE; do
+        tar -xjf "$download/$RELEASE.tar.bz2" -C "$download/fonts" --strip-components=2 "$RELEASE/ttf/$font.ttf"
+    done
+
+    # Another checkout may have got there first, which is as good.
+    mv -T "$download/fonts" "$fonts" 2>/dev/null || [ -d "$fonts" ]
+    rm -rf "$download"
+    trap - EXIT
+fi
+
+# Renamed into place: another checkout may be reading it.
+cat >"$fonts/fonts.conf.$$" <<CONF
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+<dir>$fonts</dir>
+<cachedir>$fonts/cache</cachedir>
+<match target="pattern"><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend" binding="strong"><string>DejaVu Sans</string></edit></match>
+<match target="pattern"><test name="family"><string>monospace</string></test><edit name="family" mode="prepend" binding="strong"><string>DejaVu Sans Mono</string></edit></match>
+</fontconfig>
+CONF
+mv "$fonts/fonts.conf.$$" "$fonts/fonts.conf"
+
+# A verdict cached from a run with other fonts would hide a failure.
+FONTCONFIG_FILE=$fonts/fonts.conf BLOOD_NO_VERDICT_CACHE=1 exec blood test
