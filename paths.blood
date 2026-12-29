@@ -1,0 +1,775 @@
+/// Finds the paths on a block's visible text that exist on disk.
+namespace brex.paths
+
+priv const ZERO: u32 = 48u32
+priv const NINE: u32 = 57u32
+
+/// The box drawing and block element characters.
+priv const FIRST_BOX: u32 = 0x2500u32
+priv const LAST_BLOCK: u32 = 0x259Fu32
+
+/// How many words a path with spaces can have.
+priv const MAX_WORDS: u64 = 12u64
+
+/// How many rows a path can be split over.
+priv const MAX_ROWS: u64 = 8u64
+
+/// How many places a reading that starts at one can end at. It bounds the work
+/// on text dense with punctuation, such as minified JSON.
+priv const MAX_ENDS: u64 = 32u64
+
+@derive(Copy, Eq)
+priv enum Class {
+    Name,
+    Space,
+    /// Punctuation that usually surrounds a path, though a name can hold it.
+    Delimiter,
+    Dot,
+    /// Never part of a path: a box's border, or a URL.
+    Stop,
+}
+
+/// A cell's text, and where it is in its line or in the joined text.
+@derive(Copy)
+priv struct Glyph {
+    at: u64,
+    row: u64,
+    col: u64,
+    width: u64,
+    class: Class,
+    /// Starts a row that the program broke, not the terminal.
+    broken: bool,
+}
+
+/// One visible row, filled from its first column by one `push` per cell or
+/// two-cell character.
+priv struct Line {
+    priv text: str,
+    priv glyphs: Vec<Glyph>,
+    priv columns: u64,
+    priv wrapped: bool,
+}
+
+/// `wrapped` says the terminal continued this row on the next one.
+priv fn Line.new(wrapped: bool) -> Line {
+    Line { text: "", glyphs: [], columns: 0u64, wrapped }
+}
+
+/// Adds the next character, `cells` wide. A blank cell is `" "`, and `""` is
+/// the cell left empty where a two-cell character didn't fit.
+priv fn Line.push(mut l: Line, glyph: str, cells: u64) {
+    if !glyph.is_empty() {
+        let at = l.text.len()
+        let class = classify(glyph)
+        l.glyphs.push(Glyph { at, row: 0u64, col: l.columns, width: cells, class, broken: false })
+        l.text.push(glyph)
+    }
+
+    l.columns += cells
+}
+
+priv fn classify(glyph: str) -> Class {
+    for c in glyph.chars() {
+        if c >= FIRST_BOX && c <= LAST_BLOCK { return .Stop }
+        break
+    }
+
+    match glyph {
+        " " | "\t" => .Space,
+        "." => .Dot,
+        "\"" | "'" | "`" | "(" | ")" | "[" | "]" | "{" | "}" | "<" | ">" | "," | ";" | ":" | "=" | "|" | "*" |
+            "!" | "?" | "“" | "”" | "‘" | "’" | "«" | "»" | "…" => .Delimiter,
+        _ => .Name,
+    }
+}
+
+/// The cells of one row that a path covers, `end` not included.
+@derive(Copy, Eq, Show)
+priv struct Span {
+    row: u64,
+    start: u64,
+    end: u64,
+}
+
+priv struct Found {
+    /// Absolute, with no `.` or `..` parts.
+    path: str,
+    line: Option<u64>,
+    folder: bool,
+    cells: Vec<Span>,
+}
+
+@derive(Copy)
+priv enum Kind {
+    File,
+    Dir,
+    Link,
+}
+
+/// What is known about a folder looked into.
+priv enum Folder {
+    Listed(Map<str, Kind>),
+    /// There, but it can't be listed.
+    Unreadable,
+    /// A file, not a folder.
+    File,
+    Missing,
+}
+
+/// What has been read from disk. Blocks searched together share one, so each
+/// folder is read once.
+priv struct Lookups {
+    priv folders: Map<str, Folder>,
+    /// How many times the disk was asked.
+    priv reads: u64,
+}
+
+priv fn Lookups.new() -> Lookups { Lookups { folders: Map.new(), reads: 0u64 } }
+
+/// Whether `path`, absolute and normalized, is a folder; none when nothing is there.
+priv fn Lookups.is_folder(mut l: Lookups, path: str) -> Option<bool> needs { std.sys.Fs } {
+    if path == "/" { return .Some(true) }
+
+    let (above, name) = split_last(path)
+    l.open(above)
+
+    let kind = match l.folders.get_view(above) {
+        .Some(.Listed(entries)) => entries.lookup(name) ?? return .None,
+        _ => return .None,
+    }
+    match kind {
+        .Dir => .Some(true),
+        .File => .Some(false),
+        .Link => {
+            // Listing is what follows the link.
+            l.open(path)
+            match l.folders.get_view(path) {
+                .Some(.Listed(_)) | .Some(.Unreadable) => .Some(true),
+                .Some(.File) => .Some(false),
+                _ => .None,
+            }
+        }
+    }
+}
+
+/// Lists `dir` unless it is already known, or known not to be there.
+priv fn Lookups.open(mut l: Lookups, dir: str) needs { std.sys.Fs } {
+    if l.folders.contains(dir) { return }
+
+    if dir != "/" {
+        let (above, name) = split_last(dir)
+        if l.knows_above(above) {
+            l.open(above)
+            let there = match l.folders.get_view(above) {
+                .Some(.Listed(entries)) => match entries.lookup(name) {
+                    .Some(.Dir) | .Some(.Link) => true,
+                    _ => false,
+                },
+                .Some(.Unreadable) => true,
+                _ => false,
+            }
+            if !there {
+                l.folders.insert(dir.clone(), .Missing)
+                return
+            }
+        }
+    }
+
+    l.reads += 1u64
+    l.folders.insert(dir.clone(), list(dir))
+}
+
+/// Whether `dir` or a folder above it was looked into and can rule out what is below.
+priv fn Lookups.knows_above(l: Lookups, dir: str) -> bool {
+    let at = dir.clone()
+    while true {
+        match l.folders.get_view(at) {
+            .Some(.Unreadable) | .None => {}
+            _ => return true,
+        }
+        if at == "/" { break }
+        at = split_last(at).0
+    }
+    false
+}
+
+priv fn list(dir: str) -> Folder needs { std.sys.Fs } {
+    try {
+        let entries: Map<str, Kind> = Map.new()
+        for entry in std.sys.Fs.list(dir)? {
+            let kind: Kind = match entry.kind {
+                .Dir => .Dir,
+                .Symlink => .Link,
+                _ => .File,
+            }
+            entries.insert(entry.name.clone(), kind)
+        }
+        Folder.Listed(move entries)
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => Folder.Missing,
+            .NotDir => Folder.File,
+            _ => Folder.Unreadable,
+        },
+    }
+}
+
+/// `/a/b` as `/a` and `b`.
+priv fn split_last(path: str) -> (str, str) {
+    let slash = path.rfind("/") ?? 0u64
+    let above = if slash == 0u64 { "/" } else { path[0u64..slash].clone() }
+    (above, path[(slash + 1u64)..path.len()].clone())
+}
+
+/// What a reading names, once something is there.
+priv struct Target {
+    path: str,
+    line: Option<u64>,
+    folder: bool,
+}
+
+priv fn Lookups.existing(mut l: Lookups, text: str, folder: Option<str>, home: str) -> Option<Target>
+    needs { std.sys.Fs } {
+    let bare = text.len()
+    while bare > 0u64 && text.byte(bare - 1u64) == '/' { bare -= 1u64 }
+    match text[0u64..bare] {
+        "" | "." | ".." | "~" => return .None,
+        _ => {}
+    }
+
+    let full = if text.starts_with("/") {
+        std.path.normalize(text)
+    } else if text.starts_with("~/") {
+        std.path.normalize(std.path.join(home, text[2u64..text.len()].clone()))
+    } else {
+        std.path.normalize(std.path.join(folder ?? return .None, text))
+    }
+
+    let is_folder = l.is_folder(full) ?? return .None
+    // A trailing slash names a folder.
+    if !is_folder && (text.ends_with("/") || text.ends_with("/.")) { return .None }
+
+    .Some(Target { path: full, line: .None, folder: is_folder })
+}
+
+/// `name:12` as `name` and 12.
+priv fn split_number(text: str) -> Option<(str, u64)> {
+    let colon = text.rfind(":") ?? return .None
+    let digits = text[(colon + 1u64)..text.len()]
+    if digits.is_empty() { return .None }
+    for c in digits.chars() {
+        if c < ZERO || c > NINE { return .None }
+    }
+
+    let number = std.num.parse_u64(digits) ?? return .None
+    .Some((text[0u64..colon].clone(), number))
+}
+
+/// The path `text` names, whole or before a `:line` or `:line:column` ending.
+priv fn Lookups.read(mut l: Lookups, text: str, folder: Option<str>, home: str) -> Option<Target>
+    needs { std.sys.Fs } {
+    if l.existing(text, folder, home) is .Some(target) { return .Some(target) }
+
+    let (name, last) = split_number(text) ?? return .None
+    if l.existing(name, folder, home) is .Some(target) {
+        target.line = .Some(last)
+        return .Some(target)
+    }
+
+    let (bare, line) = split_number(name) ?? return .None
+    let target = l.existing(bare, folder, home) ?? return .None
+    target.line = .Some(line)
+    .Some(target)
+}
+
+/// The rows' text as one string, as a path split over them would read.
+priv struct Joined {
+    text: str,
+    glyphs: Vec<Glyph>,
+}
+
+/// Joins wrapped rows as they are, and rows the program broke without the
+/// spaces around the break.
+priv fn join(lines: [Line]) -> Joined {
+    let text = ""
+    let glyphs: Vec<Glyph> = []
+    let row = 0u64
+    let broken = false
+    for line in lines {
+        let first = 0u64
+        let end = line.glyphs.len()
+        if broken {
+            while first < end && line.glyphs[first].class is .Space { first += 1u64 }
+        }
+        if !line.wrapped {
+            while end > first && line.glyphs[end - 1u64].class is .Space { end -= 1u64 }
+        }
+
+        for i in first..end {
+            let glyph = line.glyphs[i]
+            let next = if i + 1u64 < line.glyphs.len() { line.glyphs[i + 1u64].at } else { line.text.len() }
+            glyph.at = text.len()
+            glyph.row = row
+            glyph.broken = broken && i == first
+            glyphs.push(glyph)
+            text.push(line.text[line.glyphs[i].at..next])
+        }
+
+        broken = !line.wrapped
+        row += 1u64
+    }
+
+    Joined { text, glyphs }
+}
+
+/// Where glyph `i` starts in the text, or where the text ends.
+priv fn Joined.offset(j: Joined, i: u64) -> u64 {
+    if i < j.glyphs.len() { j.glyphs[i].at } else { j.text.len() }
+}
+
+/// What glyph `i` shows.
+priv fn Joined.glyph(j: Joined, i: u64) -> view str { j.text[j.glyphs[i].at..j.offset(i + 1u64)] }
+
+/// Stops each URL, so that no part of it is read as a path.
+priv fn Joined.stop_urls(mut j: Joined) {
+    let from = 0u64
+    let mark = 0u64
+    while true {
+        let found = j.text.find_from("://", from) ?? break
+        while j.glyphs[mark].at < found { mark += 1u64 }
+
+        let start = mark
+        while start > 0u64 && !j.glyphs[start].broken && is_scheme(j.glyph(start - 1u64)) { start -= 1u64 }
+
+        let end = mark
+        while end < j.glyphs.len() {
+            if end > mark && j.glyphs[end].broken { break }
+            if j.glyphs[end].class is .Space || j.glyphs[end].class is .Stop { break }
+            match j.glyph(end) {
+                "\"" | "'" | "`" | "<" | ">" => break,
+                _ => {}
+            }
+            end += 1u64
+        }
+
+        for i in start..end { j.glyphs[i].class = .Stop }
+        from = found + "://".len()
+    }
+}
+
+priv fn is_scheme(glyph: str) -> bool {
+    if glyph.len() != 1u64 { return false }
+    let c = glyph.byte(0u64)
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+}
+
+/// Whether nothing of a path need continue from before glyph `i` into it.
+priv fn Joined.separated(j: Joined, i: u64) -> bool {
+    if i == 0u64 || i == j.glyphs.len() || j.glyphs[i].broken { return true }
+    match j.glyphs[i - 1u64].class {
+        .Space | .Delimiter | .Stop => true,
+        _ => false,
+    }
+}
+
+/// Whether a reading can start at glyph `i`: after a separator, and not inside
+/// a run of one delimiter, such as a `=====` rule.
+priv fn Joined.starts(j: Joined, i: u64) -> bool {
+    match j.glyphs[i].class {
+        .Space | .Stop => false,
+        .Delimiter => j.separated(i) && !(i > 0u64 && j.glyph(i - 1u64) == j.glyph(i)),
+        _ => j.separated(i),
+    }
+}
+
+/// Whether a reading can end before glyph `end`.
+priv fn Joined.ends(j: Joined, end: u64) -> bool {
+    let last = j.glyphs[end - 1u64].class
+    if last is .Space || last is .Stop { return false }
+    if end == j.glyphs.len() || j.glyphs[end].broken { return true }
+    match j.glyphs[end].class {
+        .Space | .Stop => true,
+        .Delimiter => !(last is .Delimiter && j.glyph(end - 1u64) == j.glyph(end)),
+        // A period that ends a sentence.
+        .Dot => {
+            let after = end
+            while after < j.glyphs.len() && j.glyphs[after].class is .Dot { after += 1u64 }
+            after == j.glyphs.len() || j.glyphs[after].broken || !(j.glyphs[after].class is .Name)
+        }
+        .Name => false,
+    }
+}
+
+/// A reading that names something, from glyph `from` to glyph `to`.
+priv struct Reading {
+    from: u64,
+    to: u64,
+    bytes: u64,
+    target: Target,
+}
+
+/// Every reading of the text that names something, overlapping ones included.
+priv fn Lookups.readings(mut l: Lookups, j: Joined, folder: Option<str>, home: str) -> Vec<Reading>
+    needs { std.sys.Fs } {
+    let readings: Vec<Reading> = []
+    for from in 0u64..j.glyphs.len() {
+        if !j.starts(from) { continue }
+
+        let words = 1u64
+        let tried = 0u64
+        let to = from + 1u64
+        while to <= j.glyphs.len() && tried < MAX_ENDS {
+            let last = j.glyphs[to - 1u64]
+            if last.class is .Stop { break }
+            if to - 1u64 > from {
+                let before = j.glyphs[to - 2u64]
+                // A blank row between two is the end of a path.
+                if last.row > before.row + 1u64 || last.row >= j.glyphs[from].row + MAX_ROWS { break }
+                if before.class is .Space && !(last.class is .Space) { words += 1u64 }
+                if words > MAX_WORDS { break }
+            }
+
+            if j.ends(to) {
+                tried += 1u64
+                let text = j.text[j.glyphs[from].at..j.offset(to)].clone()
+                if l.read(text, folder, home) is .Some(target) {
+                    readings.push(Reading { from, to, bytes: text.len(), target })
+                }
+            }
+            to += 1u64
+        }
+    }
+    readings
+}
+
+priv fn Joined.cells(j: Joined, from: u64, to: u64) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    for i in from..to {
+        let glyph = j.glyphs[i]
+        let end = glyph.col + glyph.width
+        let last = spans.len()
+        if last > 0u64 && spans[last - 1u64].row == glyph.row {
+            spans[last - 1u64].end = end
+        } else {
+            spans.push(Span { row: glyph.row, start: glyph.col, end })
+        }
+    }
+    spans
+}
+
+/// Every place on `lines`, a block's visible rows, where a path that exists
+/// appears, in reading order. Relative paths are looked up from `folder`, and
+/// not at all without one. Of readings over the same text the longest wins.
+priv fn find(lines: [Line], folder: Option<str>, home: str, mut lookups: Lookups) -> Vec<Found>
+    needs { std.sys.Fs } {
+    let joined = join(lines)
+    joined.stop_urls()
+
+    let readings = lookups.readings(joined, folder, home)
+    readings.sort_by(|a: Reading, b: Reading| {
+        if a.bytes == b.bytes { a.from.cmp(b.from) } else { b.bytes.cmp(a.bytes) }
+    })
+
+    let taken: Vec<bool> = Vec.filled(joined.glyphs.len(), false)
+    let kept: Vec<Reading> = []
+    for reading in move readings {
+        let free = true
+        for i in reading.from..reading.to {
+            if taken[i] { free = false }
+        }
+        if !free { continue }
+
+        for i in reading.from..reading.to { taken[i] = true }
+        kept.push(move reading)
+    }
+    kept.sort_by(|a: Reading, b: Reading| { a.from.cmp(b.from) })
+
+    let found: Vec<Found> = []
+    for reading in move kept {
+        let cells = joined.cells(reading.from, reading.to)
+        let Reading { from: _, to: _, bytes: _, target } = move reading
+        let Target { path, line, folder: is_folder } = move target
+        found.push(Found { path, line, folder: is_folder, cells })
+    }
+    found
+}
+
+/// Rows as the terminal would fill them, where a CJK character takes two cells.
+/// A row ending in `⏎` was wrapped by the terminal.
+priv fn test_lines(rows: [str]) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    for row in rows {
+        let wrapped = row.ends_with("⏎")
+        let line = Line.new(wrapped)
+        let end = if wrapped { row.len() - "⏎".len() } else { row.len() }
+        let at = 0u64
+        while at < end {
+            let decoded = std.text.decode_char(row, at)
+            let next = at + decoded.len
+            line.push(row[at..next], if decoded.c >= 0x2E80u32 { 2u64 } else { 1u64 })
+            at = next
+        }
+        lines.push(move line)
+    }
+    lines
+}
+
+/// Makes each path under `/p`, the block's folder, or where it says when it
+/// starts with `/`. A final `/` makes a folder.
+priv fn test_disk(paths: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    for path in paths {
+        let full = std.path.join("/p", path)
+        if path.ends_with("/") {
+            std.sys.Fs.make_dir_all(std.path.normalize(full))?
+        } else {
+            std.sys.Fs.make_dir_all(std.path.parent(full) ?? "/")?
+            std.sys.write_text(full, "")?
+        }
+    }
+}
+
+/// Each path found as `path`, `path/` for a folder, then `:line` if it has one.
+priv fn test_found(rows: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let lookups = Lookups.new()
+    let names: Vec<str> = []
+    for found in find(test_lines(rows), .Some("/p"), "/home/u", mut lookups) {
+        let name = found.path.clone()
+        if found.folder { name.push("/") }
+        if found.line is .Some(line) { name.push(":$line") }
+        names.push(move name)
+    }
+    names
+}
+
+/// The cells of each path found, as `row:start-end`.
+priv fn test_cells(rows: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let lookups = Lookups.new()
+    let all: Vec<str> = []
+    for found in find(test_lines(rows), .Some("/p"), "/home/u", mut lookups) {
+        let spans: Vec<str> = []
+        for span in found.cells { spans.push("${span.row}:${span.start}-${span.end}") }
+        all.push(std.text.join(spans, " "))
+    }
+    all
+}
+
+test "only a path that exists is found" {
+    provide { std.sys.MemFs } {
+        test_disk(["a.txt"])?
+
+        assert test_found(["see a.txt and/or b.txt, yes/no"]) == ["/p/a.txt"]
+    }
+}
+
+test "absolute, home and relative paths come back absolute, with no dot parts" {
+    provide { std.sys.MemFs } {
+        test_disk(["/etc/hosts", "/home/u/notes", "src/a.rs", "lib/"])?
+
+        assert test_found(["/etc/hosts ~/notes src/a.rs ./src/../lib"])
+            == ["/etc/hosts", "/home/u/notes", "/p/src/a.rs", "/p/lib/"]
+    }
+}
+
+test "with no folder known, only absolute and home paths are found" {
+    provide { std.sys.MemFs } {
+        test_disk(["/etc/hosts", "/home/u/notes", "a.txt"])?
+        let lookups = Lookups.new()
+
+        let found = find(test_lines(["a.txt ./a.txt /etc/hosts ~/notes"]), .None, "/home/u", mut lookups)
+
+        assert found.len() == 2u64
+        assert found[0u64].path == "/etc/hosts"
+        assert found[1u64].path == "/home/u/notes"
+    }
+}
+
+test "a bare name counts as ls prints it, but not dots, a slash or a tilde alone" {
+    provide { std.sys.MemFs } {
+        test_disk(["README.md", "src/", "/home/u/x"])?
+
+        assert test_found(["drwxr-xr-x 2 u u 4096 Dec 29 10:00 src", "README.md . .. / ~ // ./ ../ ~/"])
+            == ["/p/src/", "/p/README.md"]
+    }
+}
+
+test "a line number is kept and covered, its column covered too" {
+    provide { std.sys.MemFs } {
+        test_disk(["a.rs", "b.rs"])?
+        let rows = ["a.rs:12 b.rs:12:5: error"]
+
+        assert test_found(rows) == ["/p/a.rs:12", "/p/b.rs:12"]
+        assert test_cells(rows) == ["0:0-7", "0:8-17"]
+    }
+}
+
+test "a file really named with a number wins over a line number" {
+    provide { std.sys.MemFs } {
+        test_disk(["a", "a:12"])?
+
+        assert test_found(["a:12"]) == ["/p/a:12"]
+        assert test_found(["a:12:5"]) == ["/p/a:12:5"]
+    }
+}
+
+test "what surrounds a path is not part of it" {
+    provide { std.sys.MemFs } {
+        test_disk(["a.rs", "src/b.rs"])?
+
+        assert test_found(["\"a.rs\", (a.rs) [a.rs] 'a.rs' `a.rs` <a.rs>; a.rs. a.rs: **a.rs**"]).len() == 9u64
+        assert test_found(["include(src/b.rs), --out=src/b.rs..."]) == ["/p/src/b.rs", "/p/src/b.rs"]
+        assert test_cells(["(src/b.rs)."]) == ["0:1-9"]
+    }
+}
+
+test "punctuation that is part of a name stays in it" {
+    provide { std.sys.MemFs } {
+        test_disk(["(draft)", "a,b", "copy (2)", "end."])?
+
+        assert test_found(["(draft) a,b copy (2) end."]) == ["/p/(draft)", "/p/a,b", "/p/copy (2)", "/p/end."]
+    }
+}
+
+test "a trailing slash names a folder only" {
+    provide { std.sys.MemFs } {
+        test_disk(["src/", "a.rs"])?
+
+        assert test_found(["src/ a.rs/"]) == ["/p/src/"]
+        assert test_cells(["src/"]) == ["0:0-4"]
+    }
+}
+
+test "a path split by the terminal or by the program is one path over two rows" {
+    provide { std.sys.MemFs } {
+        test_disk(["some/long/name.rs"])?
+
+        assert test_found(["see some/lo⏎", "ng/name.rs"]) == ["/p/some/long/name.rs"]
+        assert test_cells(["see some/lo⏎", "ng/name.rs"]) == ["0:4-11 1:0-10"]
+        assert test_found(["see some/long/  ", "    name.rs"]) == ["/p/some/long/name.rs"]
+        assert test_cells(["see some/long/  ", "    name.rs"]) == ["0:4-14 1:4-11"]
+    }
+}
+
+test "a wrapped row keeps the space it ends with" {
+    provide { std.sys.MemFs } {
+        test_disk(["my file"])?
+
+        assert test_found(["cat my ⏎", "file"]) == ["/p/my file"]
+    }
+}
+
+test "rows are not joined over a blank one or over a box's border" {
+    provide { std.sys.MemFs } {
+        test_disk(["some/long/name.rs"])?
+
+        assert test_found(["some/long/", "", "name.rs"]) == ["/p/some/long/"]
+        assert test_found(["│ some/long/ │", "│ name.rs    │"]) == ["/p/some/long/"]
+        assert test_found(["| some/long/na |", "| me.rs        |"]).is_empty()
+    }
+}
+
+test "paths with spaces are found when they exist" {
+    provide { std.sys.MemFs } {
+        test_disk(["My Documents/a file.txt"])?
+
+        assert test_found(["open My Documents/a file.txt now"]) == ["/p/My Documents/a file.txt"]
+        assert test_found(["open My Documents/a fi", "  le.txt now"]) == ["/p/My Documents/a file.txt"]
+    }
+}
+
+test "the longest reading wins, and paths don't overlap" {
+    provide { std.sys.MemFs } {
+        test_disk(["src/", "src/main.rs", "one two", "two three four"])?
+
+        assert test_found(["src/main.rs"]) == ["/p/src/main.rs"]
+        // "one two" would take the start of the longer one.
+        assert test_found(["one two three four"]) == ["/p/two three four"]
+    }
+}
+
+test "every place a path appears is returned" {
+    provide { std.sys.MemFs } {
+        test_disk(["a"])?
+
+        assert test_cells(["a b a", "a"]) == ["0:0-1", "0:4-5", "1:0-1"]
+    }
+}
+
+test "cells count characters two cells wide before and inside a path" {
+    provide { std.sys.MemFs } {
+        test_disk(["a.txt", "日本/語.txt"])?
+
+        assert test_cells(["漢字 a.txt 日本/語.txt"]) == ["0:5-10", "0:11-22"]
+    }
+}
+
+test "a two-cell character that didn't fit the row leaves no space in the path" {
+    provide { std.sys.MemFs } {
+        test_disk(["a日.txt"])?
+        let lines = test_lines(["x a⏎", "日.txt"])
+        lines[0u64].push("", 1u64)
+        let lookups = Lookups.new()
+
+        let found = find(lines, .Some("/p"), "/home/u", mut lookups)
+
+        assert found[0u64].path == "/p/a日.txt"
+    }
+}
+
+test "a path at the very end of a row is found" {
+    provide { std.sys.MemFs } {
+        test_disk(["a.txt"])?
+
+        assert test_cells(["see a.txt", "next"]) == ["0:4-9"]
+        assert test_cells(["see a.txt⏎", " next"]) == ["0:4-9"]
+    }
+}
+
+test "a URL gives nothing" {
+    provide { std.sys.MemFs } {
+        test_disk(["/etc/hosts", "a"])?
+
+        assert test_found(["https://example.com/etc see:file:///etc/hosts"]).is_empty()
+        assert test_found(["http://x.y/?f=/etc/hosts&g=(a)"]).is_empty()
+        assert test_found(["https://example.com/long⏎", "/etc/hosts"]).is_empty()
+        assert test_found(["<https://example.com> a"]) == ["/p/a"]
+    }
+}
+
+test "a screen of prose reads each folder it needs once" {
+    provide { std.sys.MemFs } {
+        test_disk(["src/main.rs", "/dev/null", "README.md"])?
+        let prose = "We read and/or write 24/7, see src/main.rs and src/gone/x.rs or /dev/null (w/o a N/A). "
+        let screen: Vec<str> = []
+        for _ in 0u64..50u64 { screen.push("${prose}${prose}README.md") }
+        let lines = test_lines(screen)
+        let lookups = Lookups.new()
+
+        let found = find(lines, .Some("/p"), "/home/u", mut lookups)
+        assert found.len() == 250u64
+        // /p, /p/src and /dev.
+        assert lookups.reads == 3u64
+
+        let _ = find(lines, .Some("/p"), "/home/u", mut lookups)
+        assert lookups.reads == 3u64
+    }
+}
+
+test "a link to a folder is a folder, and a link to nothing is not there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("brex-paths")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/real")?
+        std.sys.write_text("$root/real/a", "")?
+        std.sys.Fs.symlink("real", "$root/dir")?
+        std.sys.Fs.symlink("real/a", "$root/file")?
+        std.sys.Fs.symlink("gone", "$root/broken")?
+        let lookups = Lookups.new()
+
+        let found = find(test_lines(["dir file broken dir/a"]), .Some(root.clone()), "/home/u", mut lookups)
+
+        assert found.map(|f: Found| { "${f.path} ${f.folder}" })
+            == ["$root/dir true", "$root/file false", "$root/dir/a false"]
+    }
+}
