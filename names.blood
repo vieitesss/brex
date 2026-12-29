@@ -7,6 +7,9 @@ namespace brex.names
 priv const GAP_NS: u64 = 100_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 
+/// What a program is called when brex doesn't know it yet.
+priv const UNKNOWN_PROGRAM: str = "unknown program"
+
 /// Between a program and its folder.
 pub const FOLDER_GAP: str = " "
 
@@ -142,9 +145,8 @@ priv fn program_names(process: brex.rex.Process) -> Vec<str> {
     let out: Vec<str> = []
     for text in [given(process.script), given(process.argv0), .Some(process.name.clone())] {
         let full = text ?? continue
-        let start = try { full.rfind("/")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
-        let base = full[start..full.len()]
-        let name = clean(if base.starts_with("-") { base[1..base.len()] } else { base })
+        let base = brex.shell.base_name(full)
+        let name = clean(if base.starts_with("-") { base[1..base.len()] } else { base[0u64..base.len()] })
         if !name.is_empty() && !out.contains(name) { out.push(move name) }
     }
     out
@@ -285,6 +287,7 @@ priv fn breaks_line(cp: u32) -> bool {
 priv struct Terminal {
     block_id: str,
     facts: Facts,
+    folder: Option<str> = .None, // the last directory its program was seen in
     asked: bool = false,
 }
 
@@ -324,7 +327,12 @@ pub fn Names.follow(mut n: Names, view: brex.rex.SessionView) {
     let kept: Vec<Terminal> = []
     for block_id in brex.layout.terminal_ids(view) {
         let terminal = match Names.find(n, block_id) {
-            .Some(at) => Terminal { block_id: block_id.clone(), facts: n.terminals[at].facts.clone(), asked: n.terminals[at].asked },
+            .Some(at) => Terminal {
+                block_id: block_id.clone(),
+                facts: n.terminals[at].facts.clone(),
+                folder: n.terminals[at].folder.clone(),
+                asked: n.terminals[at].asked,
+            },
             .None => Terminal { block_id: block_id.clone(), facts: Facts {} },
         }
         kept.push(move terminal)
@@ -364,6 +372,44 @@ priv fn Names.queue_focused(mut n: Names, window: brex.rex.Window) {
 priv fn Names.queue(mut n: Names, block_id: str) {
     let at = Names.find(n, block_id) ?? return
     if !n.terminals[at].asked { n.unasked.push(block_id.clone()) }
+}
+
+priv fn note_folder(mut terminal: Terminal) {
+    let process = terminal.facts.foreground.clone() ?? return
+    if given(process.cwd) is .Some(cwd) { terminal.folder = .Some(cwd.clone()) }
+}
+
+/// The directory a terminal's program was last seen in, also once it has ended.
+pub fn Names.folder(n: Names, block_id: str) -> Option<str> {
+    let at = Names.find(n, block_id) ?? return .None
+    n.terminals[at].folder.clone()
+}
+
+/// The programs a close of `block_ids` would end: each terminal's, unless it is a shell at its
+/// prompt. One whose program isn't known yet counts, as an unknown one.
+pub fn Names.busy(n: Names, block_ids: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for block_id in block_ids {
+        if Names.ending(n, block_id) is .Some(program) { out.push(program.clone()) }
+    }
+    out
+}
+
+/// What a close of this terminal would end, by name: none for a shell at its prompt.
+priv fn Names.ending(n: Names, block_id: str) -> Option<str> needs { std.sys.Fs } {
+    let unknown: Option<str> = .Some(UNKNOWN_PROGRAM)
+    let at = Names.find(n, block_id) ?? return unknown
+    let process = n.terminals[at].facts.foreground.clone() ?? return unknown
+    let programs = program_names(process)
+    if programs.is_empty() { return unknown }
+
+    let program = programs[0u64].clone()
+    if !brex.icons.is_shell(program) { return .Some(program) }
+    match brex.shell.runs(process.pid, process.name) ?? return .None {
+        .Prompt => .None,
+        .Command => .Some(program),
+        .Script(path) => .Some(clean(brex.shell.base_name(path))),
+    }
 }
 
 /// What runs in each terminal known to run something.
@@ -536,6 +582,7 @@ priv fn Names.apply(mut n: Names, item: brex.rex.BlockNews) {
         .Processes { foreground, ancestors } => {
             n.terminals[at].facts.foreground = foreground.clone()
             n.terminals[at].facts.ancestors = ancestors.clone()
+            note_folder(mut n.terminals[at])
         }
         .Status { id, record } => put_record(mut n.terminals[at].facts.records, id, record)
     }
@@ -558,6 +605,7 @@ priv fn Names.ask(mut n: Names, mut rex: brex.rex.Control, session: str, block_i
     let at = Names.find(n, block_id) ?? return
     n.terminals[at].asked = true
     n.terminals[at].facts = asked_facts(mut rex, session, block_id)? ?? return
+    note_folder(mut n.terminals[at])
 }
 
 /// What Rex says about a terminal now, or none when it refuses, as for one just closed.
@@ -676,6 +724,80 @@ test "what runs in a terminal is its program and folder, whatever title it sets"
 
     assert running.len() == 1u64 && running[0u64].block_id == "a"
     assert running[0u64].programs == ["nvim"] && running[0u64].folder == .Some("~/code/app")
+}
+
+test "every program but a shell counts as running, and so does a terminal not known yet" {
+    provide { std.sys.MemFs } {
+        let shell_only = Facts { foreground: .Some(shell(10u64)) }
+        let script = brex.rex.Process { pid: 21u64, name: "bash", script: .Some("/home/u/build.sh") }
+        let names = Names.new()
+        names.terminals = [
+            Terminal { block_id: "shell", facts: shell_only },
+            Terminal { block_id: "editor", facts: editing("a title", .None) },
+            Terminal { block_id: "script", facts: Facts { foreground: .Some(script) } },
+            Terminal { block_id: "unasked", facts: Facts {} },
+        ]
+
+        assert Names.busy(names, ["shell"]).is_empty()
+        assert Names.busy(names, ["shell", "editor", "script"]) == ["nvim", "build.sh"]
+        assert Names.busy(names, ["unasked", "editor"]) == ["unknown program", "nvim"]
+        assert Names.busy(names, ["not listed"]) == ["unknown program"]
+    }
+}
+
+/// A /proc with the user's brex and one process, a shell with these arguments.
+priv fn fake_proc(comm: str, uid: str, args: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self")?
+    std.sys.Fs.make_dir_all("/proc/10")?
+    std.sys.write_text("/proc/self/status", "Name:\tbrex\nUid:\t1000\t1000\t1000\t1000\n")?
+    std.sys.write_text("/proc/10/status", "Name:\t$comm\nUid:\t$uid\t$uid\t$uid\t$uid\n")?
+    std.sys.write_text("/proc/10/comm", "$comm\n")?
+    let cmdline = ""
+    for arg in args { cmdline = "$cmdline$arg\0" }
+    std.sys.write_text("/proc/10/cmdline", cmdline)?
+}
+
+test "a shell running a script or a command counts as running, one at its prompt doesn't" {
+    provide { std.sys.MemFs } {
+        let names = Names.new()
+        names.terminals = [Terminal { block_id: "a", facts: Facts { foreground: .Some(shell(10u64)) } }]
+        let name = shell(10u64).name
+
+        // Linux names a `#!` script's process after the script, cut to 15 bytes.
+        for comm in [name.clone(), "a-very-long-scr"] {
+            fake_proc(comm, "1000", ["/bin/sh", "./a-very-long-script.sh"])?
+            assert Names.busy(names, ["a"]) == ["a-very-long-script.sh"]
+        }
+
+        fake_proc(name, "1000", ["bash", "-c", "read x"])?
+        assert Names.busy(names, ["a"]).len() == 1u64
+
+        // Started through a link, such as sh to bash, it is named after the link.
+        fake_proc("sh", "1000", ["/bin/sh", "-c", "read x"])?
+        assert Names.busy(names, ["a"]).len() == 1u64
+
+        fake_proc(name, "1000", ["bash", "-l"])?
+        assert Names.busy(names, ["a"]).is_empty()
+
+        // Another program or another user's process: the pid is not the one Rex means.
+        fake_proc("other", "1000", ["bash", "run.sh"])?
+        assert Names.busy(names, ["a"]).is_empty()
+        fake_proc(name, "0", ["bash", "run.sh"])?
+        assert Names.busy(names, ["a"]).is_empty()
+    }
+}
+
+test "a terminal's folder is remembered after its program has ended" {
+    let names = Names.new()
+    names.terminals = [Terminal { block_id: "a", facts: Facts {} }]
+    assert Names.folder(names, "a") is .None
+
+    Names.apply(mut names, brex.rex.BlockNews { block_id: "a", news: .Processes { foreground: .Some(editor()), ancestors: [] } })
+    Names.apply(mut names, brex.rex.BlockNews { block_id: "a", news: .Processes { foreground: .None, ancestors: [] } })
+    Names.follow(mut names, one_tab("", ["a"]))
+
+    assert Names.folder(names, "a") == .Some("/home/u/code/app")
+    assert Names.folder(names, "not listed") is .None
 }
 
 test "a title left behind by a program that ended doesn't name the tab" {

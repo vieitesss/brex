@@ -1,0 +1,157 @@
+/// Telling a shell at its prompt from one running a script or a command, which Rex doesn't.
+///
+/// Only the process's arguments say which, so they are read from /proc, on this machine.
+namespace brex.shell
+
+/// How much of a file's name Linux gives the process started from it.
+priv const COMM_MAX: u64 = 15
+
+/// What a shell was started to run.
+@derive(Eq)
+pub enum Runs {
+    /// Nothing: it reads what is typed to it.
+    Prompt,
+    Command,
+    /// The script at this path, as it was given.
+    Script(str),
+}
+
+/// What the shell Rex calls `name` runs, as far as this machine can tell: none when process
+/// `pid` isn't readable here or isn't that shell, as with a Rex on another machine.
+pub fn runs(pid: u64, name: str) -> Option<Runs> needs { std.sys.Fs } {
+    let user = uid_of("self") ?? return .None
+    let owner = uid_of("$pid") ?? return .None
+    if owner != user { return .None }
+
+    let comm = std.sys.Fs.read("/proc/$pid/comm") ?? return .None
+    let cmdline = proc_text("$pid", "cmdline") ?? return .None
+    // Each argument ends in a NUL.
+    let args: Vec<str> = []
+    for arg in cmdline.split("\0") { args.push(arg.clone()) }
+    let _ = args.pop() ?? return .None
+    if args.is_empty() { return .None }
+
+    let found = from_args(args)
+    let script = match found.clone() { .Script(path) => base_name(path), _ => "" }
+    // Linux names a process after the file it was started as: the shell itself, a link to it
+    // such as `sh`, or the script whose `#!` line started it.
+    let started = base_name(args[0u64])
+    let login = if started.starts_with("-") { 1u64 } else { 0u64 }
+    if !named_after(comm, name) && !named_after(comm, started[login..started.len()]) && !named_after(comm, script) {
+        return .None
+    }
+    .Some(found)
+}
+
+/// Whether `comm`, as /proc gives it, is this file's name. Linux cuts it at a byte, even inside
+/// a character, and ends it with a newline, so it is compared as bytes: a space is part of a name.
+priv fn named_after(comm: [u8], file: str) -> bool {
+    let len = std.num.min(COMM_MAX, file.len())
+    if len == 0 || comm.len() != len + 1 || comm[len] != '\n' { return false }
+
+    for ix in 0..len {
+        if comm[ix] != file.byte(ix) { return false }
+    }
+    true
+}
+
+priv fn proc_text(process: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("/proc/$process/$file") ?? return .None
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// The real user ID of a process, from its `Uid:` line.
+priv fn uid_of(process: str) -> Option<str> needs { std.sys.Fs } {
+    let status = proc_text(process, "status") ?? return .None
+    for line in status.split("\n") {
+        if !line.starts_with("Uid:") { continue }
+        for field in line.split("\t") {
+            if field != "Uid:" { return .Some(field.clone()) }
+        }
+    }
+    .None
+}
+
+/// A path's last part.
+pub fn base_name(path: str) -> str {
+    let start = try { path.rfind("/")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
+    path[start..path.len()].clone()
+}
+
+/// What a shell started with these arguments runs, the first being its own name.
+priv fn from_args(args: [str]) -> Runs {
+    let at = 1u64
+    while at < args.len() {
+        let arg = args[at]
+        if arg == "--" || arg == "-" {
+            at += 1
+            break
+        }
+
+        if arg == "--command" || arg.starts_with("--command=") { return .Command }
+        if arg == "--rcfile" || arg == "--init-file" {
+            at += 2
+        } else if arg.starts_with("--") {
+            at += 1
+        } else if arg.starts_with("-") || arg.starts_with("+") {
+            at += 1
+            // Single letters run together: `-o` takes a name from the arguments that follow.
+            for ix in 1..arg.len() {
+                let letter = arg.byte(ix)
+                if letter == 'c' && arg.starts_with("-") { return .Command }
+                if letter == 's' && arg.starts_with("-") { return .Prompt }
+                if letter == 'o' || letter == 'O' { at += 1 }
+            }
+        } else {
+            break
+        }
+    }
+    if at < args.len() { .Script(args[at].clone()) } else { .Prompt }
+}
+
+test "a script operand or -c is something a shell runs, and its options are not" {
+    let cases: [([str], Runs)] = [
+        (["bash"], .Prompt),
+        (["-zsh"], .Prompt),
+        (["bash", "-l", "-i", "-e"], .Prompt),
+        (["bash", "--norc", "--noprofile"], .Prompt),
+        (["bash", "--rcfile", "/etc/rc"], .Prompt),
+        (["bash", "--init-file", "/etc/rc", "-i"], .Prompt),
+        (["bash", "-o", "vi"], .Prompt),
+        (["bash", "-euo", "pipefail"], .Prompt),
+        (["bash", "+o", "history", "-O", "globstar"], .Prompt),
+        (["bash", "--"], .Prompt),
+        (["bash", "-s", "one"], .Prompt),
+        (["/bin/sh", "./myscript.sh"], .Script("./myscript.sh")),
+        (["bash", "-eo", "pipefail", "build.sh", "-c"], .Script("build.sh")),
+        (["bash", "--", "-odd.sh"], .Script("-odd.sh")),
+        (["sh", "-", "run.sh"], .Script("run.sh")),
+        (["sh", "-c", "sleep 300"], .Command),
+        (["bash", "-lc", "make"], .Command),
+        (["fish", "--command", "make"], .Command),
+        (["fish", "--command=make"], .Command),
+    ]
+    for case in 0..cases.len() {
+        assert from_args(cases[case].0) == cases[case].1
+    }
+}
+
+test "a script is recognised whatever its file is called" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.make_dir_all("/proc/10")?
+        std.sys.write_text("/proc/self/status", "Uid:\t1000\n")?
+        std.sys.write_text("/proc/10/status", "Uid:\t1000\n")?
+
+        // Cut inside a character, starting with a space and ending in one.
+        for file in ["a测试测试测试脚本.sh", " leading.sh", "trailing.sh "] {
+            let comm: Vec<u8> = []
+            for ix in 0..std.num.min(COMM_MAX, file.len()) { comm.push(file.byte(ix)) }
+            comm.push('\n')
+            std.sys.Fs.write("/proc/10/comm", comm)?
+            std.sys.write_text("/proc/10/cmdline", "/bin/sh\0./$file\0")?
+
+            assert runs(10u64, "sh") == .Some(.Script("./$file"))
+        }
+    }
+}
