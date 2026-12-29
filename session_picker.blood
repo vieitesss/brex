@@ -53,29 +53,60 @@ priv fn OpenPicker.needs_draw(p: OpenPicker) -> bool { p.dirty }
 
 priv struct PickerScreen {
     state: brex.picker.State,
+    from: Option<str>,
     window: (f32, f32),
-    fg: ui.Color,
-    bg: ui.Color,
+    colors: brex.theme.Colors,
 }
 
 priv fn draw_picker_screen<Msg>(screen: PickerScreen, mut v: ui.View<Msg>) {
-    brex.picker.draw(screen.state, screen.window.0, screen.window.1, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
+    brex.picker.draw(screen.state, screen.from, screen.window.0, screen.window.1, brex.terminal.FONT_SIZE,
+        screen.colors, mut v)
 }
 
-/// Draws the picker over the whole window, if it or the colors changed since it was last drawn.
+/// Whether the picker or the colors changed since it was last drawn.
+priv fn OpenPicker.stale(p: OpenPicker, colors: brex.theme.Colors) -> bool {
+    p.needs_draw() || p.drawn_in is .Some(last) && last != colors
+}
+
+priv fn OpenPicker.screen_of(p: OpenPicker, colors: brex.theme.Colors, window: (f32, f32)) -> PickerScreen {
+    let from: Option<str> = match p.from {
+        .Some(current) => .Some(current.clone()),
+        .None => .None,
+    }
+    PickerScreen { state: p.screen.state.clone(), from, window, colors: colors.clone() }
+}
+
+priv fn OpenPicker.drawn(mut p: OpenPicker, colors: brex.theme.Colors) {
+    p.dirty = false
+    p.drawn_in = .Some(colors.clone())
+}
+
+/// Draws the picker alone in the window, if it or the colors changed since it was last drawn.
 pub fn OpenPicker.draw<Msg: std.Clone + std.Storable>(mut p: OpenPicker, mut win: ui.Window,
     mut scene: ui.Scene<Msg>, colors: brex.theme.Colors, window: (f32, f32)) needs { ui.WindowHost } {
-    let recolored = p.drawn_in is .Some(last) && last != colors
-    if !p.needs_draw() && !recolored { return }
+    if !p.stale(colors.clone()) { return }
 
-    let (fg, bg) = brex.theme.fg_bg(colors.terminal)
-    let screen = PickerScreen { state: p.screen.state.clone(), window, fg, bg }
+    let screen = p.screen_of(colors.clone(), window)
     scene.invalidate()
     let kind = scene.step_host_with(screen, mut win, draw_picker_screen)
     let _ = win.present(mut scene, kind, scene.wants_frame())
 
-    p.dirty = false
-    p.drawn_in = .Some(colors.clone())
+    p.drawn(colors)
+}
+
+/// Draws the picker over the session in `behind`, if it or the colors changed since it was last
+/// drawn.
+pub fn OpenPicker.draw_over<Msg: std.Clone + std.Storable>(mut p: OpenPicker, mut behind: brex.contents.Contents,
+    mut win: ui.Window, mut scene: ui.Scene<Msg>, colors: brex.theme.Colors, window: (f32, f32))
+    needs { ui.WindowHost } {
+    if !p.stale(colors.clone()) { return }
+
+    let screen = p.screen_of(colors.clone(), window)
+    brex.contents.Contents.draw_under(mut behind, colors.clone(), mut win, mut scene, { |mut v: ui.View<Msg>|
+        draw_picker_screen(screen, mut v)
+    })
+
+    p.drawn(colors)
 }
 
 /// Replaces this picker's state with another open picker's, as when a session ends underneath,
@@ -733,7 +764,8 @@ test "a picker draws when something changed, and only then" {
         defer win.close()
         let scene = ui.Scene.new<u64>(300.0, 160.0)
         defer scene.close()
-        let text = ui.Id.root().child("brex_picker").child("brex_picker_input").child("brex_picker_text")
+        let text = ui.Id.root().child("brex_picker").child("brex_picker_line").child("brex_picker_panel")
+            .child("brex_picker_field_line").child("brex_picker_input").child("brex_picker_text")
 
         let screen = brex.session_picker.OpenPicker.new()
         assert !screen.needs_draw()

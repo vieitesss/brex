@@ -367,20 +367,36 @@ priv fn draw_screen<Msg: std.Clone + std.Storable>(splits: brex.splits.Splits, b
     }
 }
 
-/// Draws the bar and the blocks and clears their need to draw.
-pub fn Contents.draw<Msg: std.Clone + std.Storable>(mut c: Contents, colors: brex.theme.Colors,
-    mut win: ui.Window, mut scene: ui.Scene<Msg>) needs { ui.WindowHost } {
+/// Draws the bar and the blocks with `cover` over them, and presents the frame.
+priv fn show<Msg: std.Clone + std.Storable>(mut c: Contents, colors: brex.theme.Colors,
+    mut win: ui.Window, mut scene: ui.Scene<Msg>, cover: |mut ui.View<Msg>| -> ()) needs { ui.WindowHost } {
     brex.splits.Splits.prepare_frames(mut c.splits, mut win)
     scene.invalidate()
     let (fg, bg) = brex.splits.Splits.colors(c.splits, colors.clone())
 
     let screen = Screen { colors: colors.clone(), fg, bg }
     let kind = scene.step_host_with(screen, mut win, |screen: Screen, mut v: ui.View<Msg>| {
-        draw_screen(c.splits, c.tabs_bar, screen, mut v)
+        v.stack("brex_window", ui.Box.fill()) { mut v =>
+            draw_screen(c.splits, c.tabs_bar, screen, mut v)
+            cover(mut v)
+        }
     })
 
     let _ = win.present(mut scene, kind, scene.wants_frame())
     brex.splits.Splits.presented(mut c.splits)
+}
+
+/// Draws the bar and the blocks with `cover` over them. They draw again once the cover goes.
+pub fn Contents.draw_under<Msg: std.Clone + std.Storable>(mut c: Contents, colors: brex.theme.Colors,
+    mut win: ui.Window, mut scene: ui.Scene<Msg>, cover: |mut ui.View<Msg>| -> ()) needs { ui.WindowHost } {
+    show(mut c, colors, mut win, mut scene, cover)
+    c.tabs_dirty = true
+}
+
+/// Draws the bar and the blocks and clears their need to draw.
+pub fn Contents.draw<Msg: std.Clone + std.Storable>(mut c: Contents, colors: brex.theme.Colors,
+    mut win: ui.Window, mut scene: ui.Scene<Msg>) needs { ui.WindowHost } {
+    show(mut c, colors, mut win, mut scene, { mut _v => })
     brex.names.Names.bar_drawn(mut c.names)
     c.tabs_dirty = false
 }
@@ -561,6 +577,30 @@ test "a new size places the blocks, and they draw again at once unless covered" 
     }
 }
 
+test "a cover is drawn over the bar and the blocks, which draw again once it goes" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-cover", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512u64, 300.0, 160.0)
+        defer scene.close()
+        let contents = contents_showing(mut win, test_terminal("b", (8, 20))?, (300.0, 160.0))
+        defer contents.close()
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert !brex.contents.Contents.needs_draw(contents)
+
+        brex.contents.Contents.draw_under(mut contents, test_colors(), mut win, mut scene) { mut v =>
+            v.col("cover", ui.Box.fill()) { mut _v => }
+        }
+        let root = ui.Id.root().child("brex_window")
+        let screen = root.child("brex_screen")
+        assert scene.rect_of(screen.child("brex_tabbar")) is .Some
+        assert scene.rect_of(screen.child("brex_splits")) is .Some
+        let .Some(cover) = scene.rect_of(root.child("cover")) else { assert false; return }
+        assert cover.x == 0.0 && cover.y == 0.0 && cover.w == 300.0 && cover.h == 160.0
+        assert brex.contents.Contents.needs_draw(contents)
+    }
+}
+
 test "the blocks, a press on the bar and the drawing all follow another bar height" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "contents-height", .Dark, .Headless { scale: .Scale1x })
@@ -687,7 +727,7 @@ test "new colors redraw an open tab bar's icons, active border and names" {
             window_id: "w0", name: brex.names.TabName.Text("notes"), programs: ["claude"],
         }])
         test_swap_bar(mut contents, mut bar)
-        let strip = ui.Id.root().child("brex_screen").child("brex_tabbar").child("brex_tab_viewport")
+        let strip = ui.Id.root().child("brex_window").child("brex_screen").child("brex_tabbar").child("brex_tab_viewport")
             .child("brex_tab_strip")
         let tab = strip.index(0u64).child("brex_tab")
 
