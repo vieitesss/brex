@@ -30,6 +30,8 @@ pub struct Contents {
     /// Escape ended a drag, so its repeats and release are not the terminal's either.
     priv escape_taken: bool = false,
     priv names: brex.names.Names = brex.names.Names.new(),
+    /// The tab laid out last, whose blocks may move from where they are.
+    priv shown_tab: Option<str> = .None,
     priv pictures: brex.pictures.Pictures = brex.pictures.Pictures.new(),
 }
 
@@ -186,7 +188,7 @@ pub fn Contents.set_look(mut c: Contents, look: brex.look.Look, view: brex.rex.S
     mut win: ui.Window, window: (f32, f32), covered: bool, now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     // Any change to the settings shows its final state at once.
-    brex.splits.Splits.end_fade(mut c.splits)
+    brex.splits.Splits.end_animations(mut c.splits)
     if look == c.look { return }
     c.look = look
     c.tabs_bar.sizes = brex.look.sizes(look.density)
@@ -324,8 +326,8 @@ pub fn Contents.streams(c: Contents, rex: brex.rex.Control, seen: Option<u64>) -
 }
 
 /// How long the loop may wait: none while the picker holds unsent keys, else the shortest wait
-/// any terminal, a fade, a scrolling tab strip or a header over its block asks for. Under a panel
-/// nothing blinks, scrolls or hovers: only a fade asks for less than `panel_ms`.
+/// any terminal, an animation, a scrolling tab strip or a header over its block asks for. Under a panel
+/// nothing blinks, scrolls or hovers: only an animation asks for less than `panel_ms`.
 pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.LoopWait, now: u64,
     idle_ms: u64, panel_ms: Option<u64> = .None) -> u64 {
     let other = if panel_ms is .Some(ms) {
@@ -339,7 +341,7 @@ pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.Loop
         let header = brex.splits.Splits.header_wait_ms(c.splits, now) ?? blocks
         std.num.min(std.num.min(blocks, header), std.num.min(bar, names))
     }
-    std.num.min(other, brex.splits.Splits.fade_wait_ms(c.splits, now) ?? other)
+    std.num.min(other, brex.splits.Splits.animation_wait_ms(c.splits, now) ?? other)
 }
 
 priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window,
@@ -348,8 +350,12 @@ priv fn relayout(mut c: Contents, view: brex.rex.SessionView, mut win: ui.Window
     let area = area_below(c.tabs_bar, window)
     let shown = brex.look.arrange(brex.layout.shown(view, area), area, c.look.density, c.look.split_headers)
     let shown_count = shown.blocks.len()
-    let fades = c.look.highlight_split || c.look.dim_splits
-    let missing = brex.splits.Splits.update(mut c.splits, mut win, shown, now, fades)
+    let fades = c.look.animations && (c.look.highlight_split || c.look.dim_splits)
+    // Another tab or session shows its blocks in place.
+    let glides = c.look.animations && c.shown_tab == view.active_window_id
+    c.shown_tab = view.active_window_id.clone()
+    let missing = brex.splits.Splits.update(mut c.splits, mut win, shown, now,
+        brex.splits.Animate { fade: fades, glide: glides })
     (shown_count, missing)
 }
 
@@ -1750,5 +1756,47 @@ test "the active tab is asked about first, then the others from the first to the
             view.active_window_id = .Some(window_id.clone())
             assert contents.active_name(view) == .Some(title.clone())
         }
+    }
+}
+
+test "splits glide in the tab on screen unless animations are off, and not for a new tab or window size" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "contents-glide", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let lone = test_view(1u64, "a", brex.layout.TERMINAL, ["a"])
+        let split = split_view(2u64, "a", "vertical", ["a", "b"])
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let now = 1_000_000_000u64
+        let _ = brex.contents.Contents.follow(mut contents, lone, mut win, (300.0, 160.0), now)
+
+        let _ = brex.contents.Contents.follow(mut contents, split, mut win, (300.0, 160.0), now)
+        assert test_wait(contents, now) == 16u64
+
+        // A new window size shows the final places at once.
+        brex.contents.Contents.resize(mut contents, split, mut win, (400.0, 160.0), false, now)
+        assert test_wait(contents, now) != 16u64
+
+        // Turning the setting off ends a movement and starts no more, nor a fade.
+        let _ = brex.contents.Contents.follow(mut contents, lone, mut win, (400.0, 160.0), now)
+        assert test_wait(contents, now) == 16u64
+        let still = brex.look.Look { animations: false }
+        brex.contents.Contents.set_look(mut contents, still, lone, mut win, (400.0, 160.0), false, now)
+        assert test_wait(contents, now) != 16u64
+        let _ = brex.contents.Contents.follow(mut contents, split, mut win, (400.0, 160.0), now)
+        assert test_wait(contents, now) != 16u64
+        let _ = brex.contents.Contents.follow(mut contents, split_view(3u64, "b", "vertical", ["a", "b"]), mut win, (400.0, 160.0), now)
+        assert test_wait(contents, now) != 16u64
+
+        // Back on, a block shown in another tab is there at once.
+        brex.contents.Contents.set_look(mut contents, brex.look.Look {}, lone, mut win, (400.0, 160.0), false, now)
+        let _ = brex.contents.Contents.follow(mut contents, lone, mut win, (400.0, 160.0), now)
+        let moved = split_view(4u64, "a", "vertical", ["a", "b"])
+        let windows = moved.windows ?? []
+        windows[0u64].window_id = "w2"
+        moved.windows = .Some(move windows)
+        moved.active_window_id = .Some("w2")
+        let _ = brex.contents.Contents.follow(mut contents, moved, mut win, (400.0, 160.0), now)
+        assert test_wait(contents, now) != 16u64
     }
 }
