@@ -43,6 +43,8 @@ priv const SCROLL_STEP_NS: u64 = 250_000_000
 /// little late still draws 30 a second.
 priv const DOT_FRAME_NS: u64 = 30_000_000
 priv const NS_PER_MS: u64 = 1_000_000
+/// How long tabs take to slide to their new places.
+priv const SLIDE_NS: u64 = 150_000_000
 
 /// How much of the text's colour a folder keeps over the tab behind it.
 priv const DIM_MIX: f32 = 0.6
@@ -102,6 +104,42 @@ pub enum PointerResult {
     Pressed { redraw: bool, clicked: Option<Clicked> },
 }
 
+/// Where a tab is in the strip: its left edge and its width.
+@derive(Copy, Eq)
+priv struct Span {
+    x: f32,
+    w: f32,
+}
+
+/// A tab's place, with the tab it is for.
+priv struct Place {
+    window_id: str,
+    span: Span,
+}
+
+/// Tabs on their way to their places.
+priv struct Slide {
+    time: brex.motion.Timeline,
+    /// Where each was drawn when it started.
+    from: Vec<Place>,
+    /// The tab that was let go or put back, drawn over the others.
+    front: Option<str>,
+}
+
+/// The tabs before a change: their places, where each was drawn, and the one dragged.
+priv struct Shot {
+    places: Vec<Place>,
+    drawn: Vec<Place>,
+    held: Option<str>,
+}
+
+priv fn span_of(places: Vec<Place>, window_id: str) -> Option<Span> {
+    for place in places {
+        if place.window_id == window_id { return .Some(place.span) }
+    }
+    .None
+}
+
 /// What the bar knows: its tabs, session name, width, scroll, pointer, unused precise-scroll
 /// distance, and the tab being held. The bar owns the rules for all of them.
 pub struct State {
@@ -118,6 +156,9 @@ pub struct State {
     tabs_named: Vec<brex.names.Named> = [],
     /// The time the working dots are drawn at.
     dots_at: u64 = 0u64,
+    /// Whether tabs slide to their places.
+    animations: bool = true,
+    slide: Option<Slide> = .None,
 }
 
 pub fn State.new() -> State { State {} }
@@ -282,11 +323,98 @@ priv fn State.named(s: State, tab: brex.layout.Tab) -> brex.names.Named {
     brex.names.Named { window_id: tab.window_id.clone(), name: brex.names.TabName.Text(tab.label.clone()), programs: [], status: .None }
 }
 
+/// The dragged tab, if one is.
+priv fn State.held(s: State) -> Option<str> {
+    let .Some(.Moving { press, .. }) = s.drag else { return .None }
+    .Some(press.window_id.clone())
+}
+
+/// Where each tab goes, in Rex's order. A dragged tab is under the pointer, and the others leave a
+/// gap where it would land.
+priv fn State.places(s: State) -> Vec<Place> {
+    let m = State.metrics(s)
+    let lifted = State.lifted(s)
+    let out: Vec<Place> = []
+    for ix in 0..s.tabs.len() {
+        let place = if lifted is .Some((home, to, _)) { place_after_move(ix, home, to) } else { ix }
+        let x = match lifted {
+            .Some((home, _, left)) if ix == home => left,
+            _ => (place.to_f32() - m.first.to_f32()) * m.tab_w,
+        }
+        out.push(Place { window_id: s.tabs[ix].window_id.clone(), span: Span { x, w: m.tab_w } })
+    }
+    out
+}
+
+/// Where each tab is drawn: its place, or on the way there.
+priv fn State.drawn_places(s: State) -> Vec<Place> {
+    let places = State.places(s)
+    let .Some(slide) = s.slide else { return places }
+    let held = State.held(s)
+    let done = brex.motion.progress(slide.time)
+
+    let out: Vec<Place> = []
+    for place in places {
+        let span = place.span
+        let shown = match span_of(slide.from, place.window_id) {
+            .Some(from) if from != span && held != .Some(place.window_id.clone()) => Span {
+                x: brex.motion.between(from.x, span.x, done),
+                w: brex.motion.between(from.w, span.w, done),
+            },
+            _ => span,
+        }
+        out.push(Place { window_id: place.window_id.clone(), span: shown })
+    }
+    out
+}
+
+priv fn State.shot(s: State) -> Shot {
+    Shot { places: State.places(s), drawn: State.drawn_places(s), held: State.held(s) }
+}
+
+/// Slides the tabs from where `was` had them drawn, when a change gave one of them another place.
+/// A slide under way otherwise goes on.
+priv fn State.slide_from(mut s: State, was: Shot, now: u64) {
+    if !s.animations { return }
+    let held = State.held(s)
+    let moved = false
+    for place in State.places(s) {
+        if held == .Some(place.window_id.clone()) { continue }
+        if span_of(was.places, place.window_id) is .Some(span) && span != place.span { moved = true }
+    }
+    if !moved { return }
+
+    let front: Option<str> = if was.held != held { was.held.clone() } else { .None }
+    s.slide = .Some(Slide { time: brex.motion.timeline(now, SLIDE_NS), from: was.drawn.clone(), front })
+}
+
+/// Shows every tab in its place at once, saying whether any was on its way.
+pub fn State.end_slide(mut s: State) -> bool {
+    let sliding = s.slide is .Some(_)
+    s.slide = .None
+    sliding
+}
+
+/// Moves the slide on to `now`, saying whether a frame is due.
+priv fn State.move_slide(mut s: State, now: u64) -> bool {
+    let .Some(slide) = std.mem.replace(mut s.slide, .None) else { return false }
+    let due = false
+    if brex.motion.advance(mut due, slide.time, now) is .Some(time) { s.slide = .Some(Slide { time, ..move slide }) }
+    due
+}
+
+/// How long the loop may wait before the next frame of a slide, while tabs are sliding.
+pub fn State.slide_wait_ms(s: State, now: u64) -> Option<u64> {
+    let .Some(slide) = s.slide else { return .None }
+    .Some(brex.motion.next_frame_ms(slide.time, now))
+}
+
 /// Sets the session name and measured text width, saying whether drawing is needed.
 pub fn State.set_name(mut s: State, name: str, text_w: f32) -> bool {
     if s.name == name && s.name_text_w == text_w { return false }
 
     let active_shown = active_fully_in_view(s, State.metrics(s))
+    s.slide = .None
     s.name = name.clone()
     s.name_text_w = text_w
     if active_shown { let _ = State.reveal(mut s) }
@@ -295,7 +423,8 @@ pub fn State.set_name(mut s: State, name: str, text_w: f32) -> bool {
 
 /// Takes the view, keeping the strip scrolled unless the active tab changed. Returns whether the
 /// bar needs drawing.
-pub fn State.update(mut s: State, view: brex.rex.SessionView) -> bool {
+pub fn State.update(mut s: State, view: brex.rex.SessionView, now: u64 = 0u64) -> bool {
+    let was = State.shot(s)
     let next = brex.layout.tabs(view)
     let old_active = active_tab_id(s.tabs)
     let new_active = active_tab_id(next)
@@ -309,6 +438,7 @@ pub fn State.update(mut s: State, view: brex.rex.SessionView) -> bool {
     } else {
         State.clamp(mut s)
     }
+    State.slide_from(mut s, was, now)
     changed || moved
 }
 
@@ -318,6 +448,8 @@ pub fn State.resize(mut s: State, window_w: f32) -> bool {
     let width_changed = s.width != window_w
     s.width = window_w
     let moved = State.reveal(mut s)
+    // A new window size shows the final places at once.
+    if width_changed || moved { s.slide = .None }
     width_changed || moved
 }
 
@@ -328,22 +460,29 @@ pub fn State.holds_tab(s: State) -> bool { s.drag is .Some(_) }
 pub fn State.dragging(s: State) -> bool { s.drag is .Some(.Moving { .. }) }
 
 /// Puts a dragged tab back, keeping the rest of the press from anything else.
-pub fn State.cancel_drag(mut s: State) { s.drag = .Some(Drag.Cancelled) }
+pub fn State.cancel_drag(mut s: State, now: u64 = 0u64) {
+    let was = State.shot(s)
+    s.drag = .Some(Drag.Cancelled)
+    State.slide_from(mut s, was, now)
+}
 
 /// Puts a dragged tab back and forgets the press, for when its release may never come.
-pub fn State.end_drag(mut s: State) -> bool {
+pub fn State.end_drag(mut s: State, now: u64 = 0u64) -> bool {
     let moving = State.dragging(s)
+    let was = State.shot(s)
     s.drag = .None
+    State.slide_from(mut s, was, now)
     moving
 }
 
-/// Lets time pass: scrolls the strip under a tab held near one of its ends, and moves the working
-/// dots, also while `dots_elsewhere` shows some outside the strip. Returns whether the bar needs
-/// drawing.
+/// Lets time pass: moves sliding tabs on, scrolls the strip under a tab held near one of its ends,
+/// and moves the working dots, also while `dots_elsewhere` shows some outside the strip. Returns
+/// whether the bar needs drawing.
 pub fn State.tick(mut s: State, now: u64, dots_elsewhere: bool = false) -> bool {
+    let slid = State.move_slide(mut s, now)
     let moved = State.move_dots(mut s, now, dots_elsewhere)
     let scrolled = State.scroll_held(mut s, now)
-    moved || scrolled
+    slid || moved || scrolled
 }
 
 priv fn State.move_dots(mut s: State, now: u64, elsewhere: bool) -> bool {
@@ -365,6 +504,7 @@ priv fn State.scroll_held(mut s: State, now: u64) -> bool {
                 .Some(at)
             } else {
                 moved = State.scroll(mut s, way)
+                if moved { s.slide = .None }
                 .Some(now + SCROLL_STEP_NS)
             },
             .None => .Some(now + SCROLL_STEP_NS),
@@ -483,7 +623,18 @@ priv fn State.drag_pointer(mut s: State, kind: u32, button: ui.Button, x: f32, y
 
 /// Handles one pointer event, updating the hover pointer and saying what a press hit. Non-left
 /// presses and releases over the bar are swallowed without moving the pointer.
-pub fn State.pointer_event(mut s: State, kind: u32, button: ui.Button, x: f32, y: f32) -> PointerResult {
+pub fn State.pointer_event(mut s: State, kind: u32, button: ui.Button, x: f32, y: f32,
+    now: u64 = 0u64) -> PointerResult {
+    // Only a press being held can move tabs.
+    if !State.holds_tab(s) { return State.take_pointer(mut s, kind, button, x, y) }
+
+    let was = State.shot(s)
+    let result = State.take_pointer(mut s, kind, button, x, y)
+    State.slide_from(mut s, was, now)
+    result
+}
+
+priv fn State.take_pointer(mut s: State, kind: u32, button: ui.Button, x: f32, y: f32) -> PointerResult {
     let new_press = kind == ui.engine.EV_DOWN && button is .Left
     if State.holds_tab(s) && !new_press {
         return State.drag_pointer(mut s, kind, button, x, y)
@@ -522,13 +673,16 @@ priv fn State.press_tab(mut s: State, index: u64, x: f32) {
 
 /// Takes one wheel event over the bar, scrolling whole tabs or accumulating precise points.
 pub fn State.wheel(mut s: State, wheel: brex.input.Wheel) -> bool {
-    match wheel {
+    let moved = match wheel {
         .Steps(step) => {
             s.carry = 0.0
             State.scroll(mut s, step)
         }
         .Points(delta) => State.track(mut s, delta),
     }
+    // The wheel moves the strip at once.
+    if moved { s.slide = .None }
+    moved
 }
 
 /// Whether the active tab is fully inside the laid out strip.
@@ -670,6 +824,8 @@ priv enum Look { Plain, Hovered, Active }
 /// What every tab of one bar draws with.
 @derive(Copy)
 priv struct TabStyles {
+    /// A plain tab's fill while tabs slide.
+    covering: ui.StyleId,
     plain: ui.StyleId,
     hovered: ui.StyleId,
     active: ui.StyleId,
@@ -692,6 +848,7 @@ priv fn tab_styles<Msg>(sizes: brex.look.Sizes, p: Palette, font: ui.Font, dots_
     let base = ui.Style { clip_children: true, ..ui.Style.plain().with_pad_xy(sizes.tab_pad, 0.0) }
     TabStyles {
         plain: v.style(base),
+        covering: v.style(base.with_bg(p.track)),
         hovered: v.style(base.with_bg(p.hover)),
         active: v.style(base.with_bg(p.active)),
         active_names: name_styles(p.fg, p.active, font, mut v),
@@ -784,33 +941,52 @@ pub fn State.load_pictures(mut s: State, mut pictures: brex.pictures.Pictures, s
     s.pictures = pictures.show(programs, s.sizes.badge, scale, mut win)
 }
 
-/// Draws the strip of tabs from the first one shown, and the dragged one over it.
+/// The order the tabs are drawn in during a slide: those that opened and the one that was let go
+/// come last, over the others.
+priv fn draw_sequence(state: State) -> Vec<u64> {
+    let under: Vec<u64> = []
+    let over: Vec<u64> = []
+    for ix in 0..state.tabs.len() {
+        let on_top = match state.slide {
+            .Some(slide) => slide.front == .Some(state.tabs[ix].window_id.clone())
+                || span_of(slide.from, state.tabs[ix].window_id) is .None,
+            .None => false,
+        }
+        if on_top { over.push(ix) } else { under.push(ix) }
+    }
+    for ix in over { under.push(ix) }
+    under
+}
+
+/// Draws the strip of tabs where each is drawn now, and the dragged one over it.
 priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font: ui.Font,
     lifted: Option<(u64, u64, f32)>, hovered: Target, mut v: ui.View<Msg>) {
     let sizes = state.sizes
     let m = State.metrics(state)
     let viewport = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
     let styles = tab_styles(sizes, p, font, state.dots_at, mut v)
-    let slot_w = ui.Sizing.Fixed { pt: m.tab_w }
+    let places = State.drawn_places(state)
+    // A tab that slides over another hides it.
+    if state.slide is .Some(_) { styles.plain = styles.covering }
 
     v.stack("brex_tab_viewport", ui.Box {
         style: viewport,
         w: ui.Sizing.Fixed { pt: m.visible_w },
         h: ui.Sizing.Fixed { pt: sizes.tab_h },
     }, { mut v =>
-        v.row("brex_tab_strip", ui.Box.fill(), { mut v =>
-            for place in m.first..state.tabs.len() {
-                let ix = match lifted {
-                    .Some((home, to, _)) => place_after_move(place, to, home),
-                    .None => place,
-                }
-                let tab = state.tabs[ix]
-                let gap = match lifted {
-                    .Some((home, _, _)) => ix == home,
-                    .None => false,
-                }
-                v.row_ix(place, ui.Box { w: slot_w, h: ui.Sizing.Fill }, { mut v =>
+        v.stack("brex_tab_strip", ui.Box.fill(), { mut v =>
+            for ix in draw_sequence(state) {
+                let place = if lifted is .Some((home, to, _)) { place_after_move(ix, home, to) } else { ix }
+                let gap = lifted is .Some((home, _, _)) && ix == home
+                let span = places[ix].span
+                if span.x + span.w <= 0.0 { continue }
+
+                // A tab leaving over the left end starts before the strip: a padding can't say
+                // that, so its box ends where the tab does and holds it against that end.
+                let slot = ui.Box { w: ui.Sizing.Fixed { pt: span.x + span.w }, h: ui.Sizing.Fill, justify: ui.Justify.End }
+                v.row_ix(place, slot, { mut v =>
                     if !gap {
+                        let tab = state.tabs[ix]
                         let look: Look = if tab.active {
                             .Active
                         } else if Target.tab(hovered) == .Some(ix) {
@@ -818,8 +994,8 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
                         } else {
                             .Plain
                         }
-                        let slot_x = m.strip_x + (place - m.first).to_f32() * m.tab_w
-                        draw_tab(State.named(state, tab), state.pictures, slot_x, look, sizes, m.tab_w, styles, colors, p, mut v)
+                        draw_tab(State.named(state, tab), state.pictures, m.strip_x + span.x, look, sizes, span.w, styles, colors, p, mut v)
+                        v.spacer("brex_tab_space", ui.Sizing.Fixed { pt: sizes.tab_gap }, ui.Sizing.Fill)
                     }
                 })
             }
@@ -828,7 +1004,7 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
         if lifted is .Some((home, _, left)) {
             v.row("brex_tab_over", ui.Box.fill(), { mut v =>
                 v.spacer("brex_tab_before", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fill)
-                v.row("brex_tab_dragged", ui.Box { w: slot_w, h: ui.Sizing.Fill }, { mut v =>
+                v.row("brex_tab_dragged", ui.Box { w: ui.Sizing.Fixed { pt: m.tab_w }, h: ui.Sizing.Fill }, { mut v =>
                     // It looks like the active one, whose fill hides the tabs under it.
                     draw_tab(State.named(state, state.tabs[home]), state.pictures, m.strip_x + left, .Active, sizes, m.tab_w, styles, colors, p, mut v)
                 })
@@ -1736,17 +1912,17 @@ priv fn four_tabs() -> State {
 }
 
 /// A left button event at `x` on the bar, giving where it let go of a tab.
-priv fn left_at(mut s: State, kind: u32, x: f32) -> Option<Move> {
-    match State.pointer_event(mut s, kind, left_button(), x, HEIGHT / 2.0) {
+priv fn left_at(mut s: State, kind: u32, x: f32, now: u64 = 0u64) -> Option<Move> {
+    match State.pointer_event(mut s, kind, left_button(), x, HEIGHT / 2.0, now) {
         .Dragged { dropped, .. } => dropped,
         _ => .None,
     }
 }
 
 /// Presses at `from`, moves to `to` and leaves the button down.
-priv fn drag_to(mut s: State, from: f32, to: f32) {
-    let _ = left_at(mut s, ui.engine.EV_DOWN, from)
-    let _ = left_at(mut s, ui.engine.EV_MOVE, to)
+priv fn drag_to(mut s: State, from: f32, to: f32, now: u64 = 0u64) {
+    let _ = left_at(mut s, ui.engine.EV_DOWN, from, now)
+    let _ = left_at(mut s, ui.engine.EV_MOVE, to, now)
 }
 
 priv fn ids_of(s: State) -> str {
@@ -1918,6 +2094,7 @@ test "a drag goes on through other clients' changes, unless its tab is closed" {
 
 test "the strip scrolls a tab at a time under a tab held near an end" {
     let bar = bar_for(view_of(.Some(0u64), ["0", "1", "2", "3", "4", "5"]), 300.0, 0.0)
+    bar.animations = false // the passed tabs' slides would ask for frames of their own
     let visible = State.metrics(bar).visible_w
     assert State.wait_ms(bar, 0u64) is .None
 
@@ -1969,6 +2146,218 @@ test "the strip does not jump to the active tab under a drag" {
     assert bar.first == 0u64
     let _ = State.resize(mut bar, 301.0)
     assert bar.first == 0u64
+}
+
+priv const TEST_SLIDE_START: u64 = 1_000_000_000
+
+priv fn test_ms(ms: u64) -> u64 { TEST_SLIDE_START + ms * NS_PER_MS }
+
+/// Each drawn tab's left edge in the strip and width with its gap, by place, `ms` after the start
+/// of the slide.
+priv fn slid(mut s: State, ms: u64) -> Vec<(f32, f32)> needs { ui.WindowHost } {
+    let _ = State.tick(mut s, test_ms(ms))
+    let strip_x = State.metrics(s).strip_x
+    let out: Vec<(f32, f32)> = []
+    for r in drawn(s, s.width, brex.rex.test_tabbar_colors()).tabs { out.push((r.x - strip_x, r.w + s.sizes.tab_gap)) }
+    out
+}
+
+priv fn near(got: (f32, f32), x: f32, w: f32) -> bool { (got.0 - x).abs() < 0.1 && (got.1 - w).abs() < 0.1 }
+
+test "a neighbour passed in a drag slides to its new place, fast at first, and then nothing wakes" {
+    provide { ui.WindowHost } {
+        let s = four_tabs()
+        drag_to(mut s, 46.0, 150.0, test_ms(0u64))
+
+        // `w1` now has place 0, and starts where it was.
+        assert State.slide_wait_ms(s, test_ms(0u64)) == .Some(16u64)
+        assert near(slid(mut s, 0u64)[0u64], 92.0, 92.0)
+        assert near(slid(mut s, 75u64)[0u64], 23.0, 92.0)
+        assert near(slid(mut s, 150u64)[0u64], 0.0, 92.0)
+        assert State.slide_wait_ms(s, test_ms(150u64)) is .None
+        assert !State.tick(mut s, test_ms(200u64))
+    }
+}
+
+/// Lets go of the dragged tab, or moves it, `ms` after the start.
+priv fn left_after(mut s: State, ms: u64, kind: u32, x: f32) -> Option<Move> {
+    left_at(mut s, kind, x, test_ms(ms))
+}
+
+priv fn update_after(mut s: State, ms: u64, active: Option<str>, ids: [str]) {
+    let _ = State.update(mut s, view_of_ids(active, ids), test_ms(ms))
+}
+
+test "a dropped tab slides from where it is to its place" {
+    provide { ui.WindowHost } {
+        let s = four_tabs()
+        drag_to(mut s, 46.0, 150.0, test_ms(0u64))
+        let _ = State.tick(mut s, test_ms(200u64))
+
+        // Let go at 104, between places 1 and 2, it goes back to place 1.
+        let _ = left_after(mut s, 200u64, ui.engine.EV_UP, 150.0)
+        assert near(slid(mut s, 200u64)[1u64], 104.0, 92.0)
+        assert near(slid(mut s, 275u64)[1u64], 95.0, 92.0)
+        assert near(slid(mut s, 350u64)[1u64], 92.0, 92.0)
+        assert State.slide_wait_ms(s, test_ms(350u64)) is .None
+    }
+}
+
+test "a tab put back with Escape slides home, and so do the neighbours it had passed" {
+    provide { ui.WindowHost } {
+        let s = four_tabs()
+        drag_to(mut s, 46.0, 150.0, test_ms(0u64))
+        let _ = State.tick(mut s, test_ms(200u64))
+
+        State.cancel_drag(mut s, test_ms(200u64))
+        let start = slid(mut s, 200u64)
+        assert near(start[0u64], 104.0, 92.0) && near(start[1u64], 0.0, 92.0)
+        let middle = slid(mut s, 275u64)
+        assert near(middle[0u64], 26.0, 92.0) && near(middle[1u64], 69.0, 92.0)
+        let end = slid(mut s, 350u64)
+        assert near(end[0u64], 0.0, 92.0) && near(end[1u64], 92.0, 92.0)
+    }
+}
+
+test "a tab that opens appears at its place while the others slide to make room" {
+    provide { ui.WindowHost } {
+        let s = bar_for(view_of_ids(.Some("a"), ["a", "b", "c", "d"]), 400.0, 0.0)
+
+        update_after(mut s, 0u64, .Some("a"), ["a", "b", "c", "d", "e"])
+        let start = slid(mut s, 0u64)
+        assert near(start[3u64], 276.0, 92.0) && near(start[4u64], 294.4, 73.6)
+        let end = slid(mut s, 150u64)
+        assert near(end[3u64], 220.8, 73.6) && near(end[4u64], 294.4, 73.6)
+    }
+}
+
+test "a closed tab is gone at once, and the others slide into its room" {
+    provide { ui.WindowHost } {
+        let s = four_tabs()
+
+        update_after(mut s, 0u64, .Some("w0"), ["w0", "w2", "w3"])
+        let start = slid(mut s, 0u64)
+        assert start.len() == 3u64
+        assert near(start[1u64], 184.0, 92.0) && near(start[2u64], 276.0, 92.0)
+        let middle = slid(mut s, 75u64)
+        assert near(middle[1u64], 138.0, 115.0)
+        let end = slid(mut s, 150u64)
+        assert near(end[1u64], 122.67, 122.67) && near(end[2u64], 245.33, 122.67)
+    }
+}
+
+test "a new order from another client slides" {
+    provide { ui.WindowHost } {
+        let s = four_tabs()
+
+        update_after(mut s, 0u64, .Some("w0"), ["w1", "w0", "w2", "w3"])
+        assert near(slid(mut s, 0u64)[0u64], 92.0, 92.0)
+        assert near(slid(mut s, 75u64)[0u64], 23.0, 92.0)
+    }
+}
+
+test "scrolling the active tab into view slides the strip there" {
+    provide { ui.WindowHost } {
+        let ids = ["a", "b", "c", "d", "e", "f"]
+        let s = bar_for(view_of_ids(.Some("a"), ids), 400.0, 0.0)
+
+        // `f` comes into view in the last place, and `a` leaves over the left end.
+        update_after(mut s, 0u64, .Some("f"), ids)
+        assert near(slid(mut s, 0u64)[5u64], 360.0, 72.0)
+        assert near(slid(mut s, 75u64)[0u64], -54.0, 72.0)
+        assert near(slid(mut s, 75u64)[5u64], 306.0, 72.0)
+        assert State.slide_wait_ms(s, test_ms(75u64)) is .Some(_)
+        let end = slid(mut s, 150u64)
+        assert near(end[end.len() - 1u64], 288.0, 72.0)
+    }
+}
+
+test "a change midway carries on from what is on screen, and a late frame ends the slide" {
+    provide { ui.WindowHost } {
+        let s = four_tabs()
+        drag_to(mut s, 46.0, 150.0, test_ms(0u64))
+        assert near(slid(mut s, 75u64)[0u64], 23.0, 92.0)
+
+        // Back again, `w1` turns round from where it is.
+        let _ = left_after(mut s, 75u64, ui.engine.EV_MOVE, 46.0)
+        assert near(slid(mut s, 75u64)[0u64], 23.0, 92.0)
+        assert near(slid(mut s, 150u64)[0u64], 75.0, 92.0)
+
+        // Told the same places again, as for a new title, it goes on.
+        update_after(mut s, 150u64, .Some("w0"), ["w0", "w1", "w2", "w3"])
+        assert State.slide_wait_ms(s, test_ms(225u64)) is .Some(_)
+        assert near(slid(mut s, 225u64)[0u64], 92.0, 92.0)
+
+        let late = four_tabs()
+        update_after(mut late, 0u64, .Some("w0"), ["w1", "w0", "w2", "w3"])
+        assert State.tick(mut late, test_ms(5_000u64))
+        assert State.slide_wait_ms(late, test_ms(5_000u64)) is .None
+        assert !State.tick(mut late, test_ms(5_100u64))
+    }
+}
+
+test "nothing slides on opening, another session, a resize, a session name, the wheel or new names" {
+    provide { ui.WindowHost } {
+        let ids = ["a", "b", "c", "d", "e", "f"]
+        let s = bar_for(view_of_ids(.Some("a"), ids), 400.0, 0.0)
+        assert s.slide is .None // brex opening
+
+        update_after(mut s, 0u64, .Some("u"), ["u", "v", "w"])
+        assert s.slide is .None // another session
+
+        update_after(mut s, 0u64, .Some("a"), ids)
+        assert State.wheel(mut s, brex.input.Wheel.Steps(1i64))
+        assert s.slide is .None
+        let _ = State.resize(mut s, 500.0)
+        assert s.slide is .None
+        let _ = State.set_name(mut s, "dev", 30.0)
+        assert s.slide is .None
+        let _ = State.set_tab_names(mut s, [running("a", "~", "vim")])
+        update_after(mut s, 0u64, .Some("a"), ids)
+        assert s.slide is .None
+    }
+}
+
+test "the wheel and a tab held at an end scroll at once, ending a slide under way" {
+    provide { ui.WindowHost } {
+        let ids = ["a", "b", "c", "d", "e", "f"]
+        let s = bar_for(view_of_ids(.Some("a"), ids), 400.0, 0.0)
+        update_after(mut s, 0u64, .Some("f"), ids)
+        assert State.wheel(mut s, brex.input.Wheel.Steps(-1i64))
+        assert s.slide is .None
+
+        let held = bar_for(view_of_ids(.Some("a"), ids), 400.0, 0.0)
+        drag_to(mut held, 36.0, 360.0, test_ms(0u64))
+        let _ = State.tick(mut held, test_ms(1_000u64))
+        let _ = State.tick(mut held, test_ms(1_300u64))
+        assert held.first == 1u64
+        assert held.slide is .None
+    }
+}
+
+test "a click midway lands by the final places" {
+    provide { ui.WindowHost } {
+        let s = four_tabs()
+        update_after(mut s, 0u64, .Some("w0"), ["w0", "w2", "w3"])
+
+        // `w2` still shows from 184 on, but its place is already from 122 to 245.
+        let clicked = State.pointer_event(mut s, ui.engine.EV_DOWN, left_button(), 130.0, HEIGHT / 2.0, test_ms(1u64))
+        let .Pressed { clicked, .. } = clicked else { assert false; return }
+        assert clicked == .Some(Clicked.Tab("w2"))
+        let .Some((tab, left)) = State.resting_tab(s) else { assert false; return }
+        assert tab == "w2" && (left - State.metrics(s).strip_x - 122.67).abs() < 0.1
+    }
+}
+
+test "without animations tabs are at their places at once, and nothing wakes for them" {
+    provide { ui.WindowHost } {
+        let s = four_tabs()
+        s.animations = false
+
+        update_after(mut s, 0u64, .Some("w0"), ["w1", "w0", "w2", "w3"])
+        assert State.slide_wait_ms(s, test_ms(0u64)) is .None
+        assert near(slid(mut s, 0u64)[0u64], 0.0, 92.0)
+    }
 }
 
 test "a dragged tab is drawn on top, with a gap where it will land" {
