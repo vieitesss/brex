@@ -124,7 +124,7 @@ pub fn Contents.follow(mut c: Contents, view: brex.rex.SessionView, mut win: ui.
     if brex.tabbar.State.update(mut c.tabs_bar, view, now, c.look.animations) {
         c.tabs_dirty = true
     }
-    name_tabs(mut c, view)
+    name_tabs(mut c, view, now)
     (shown_count, missing)
 }
 
@@ -132,7 +132,7 @@ pub fn Contents.follow(mut c: Contents, view: brex.rex.SessionView, mut win: ui.
 pub fn Contents.read_names(mut c: Contents, mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     now: u64) needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     brex.names.Names.read(mut c.names, mut rex, session, now)?
-    name_tabs(mut c, view)
+    name_tabs(mut c, view, now)
 }
 
 priv fn note_first_terminal(mut c: Contents, view: brex.rex.SessionView) {
@@ -144,13 +144,14 @@ priv fn note_first_terminal(mut c: Contents, view: brex.rex.SessionView) {
     }
 }
 
-/// Gives the bar and the headers what is known to run.
-priv fn name_tabs(mut c: Contents, view: brex.rex.SessionView) {
+/// Gives the bar and the headers what is known to run. `now` is when a mark that is new to the
+/// bar appeared.
+priv fn name_tabs(mut c: Contents, view: brex.rex.SessionView, now: u64 = 0u64) {
     brex.splits.Splits.set_running(mut c.splits, brex.names.Names.running(c.names))
     // The active tab of a focused window is looked at.
     if brex.splits.Splits.app_focused(c.splits) { brex.names.Names.look(mut c.names, view) }
 
-    if brex.tabbar.State.set_tab_names(mut c.tabs_bar, brex.names.Names.tabs(c.names, view)) {
+    if brex.tabbar.State.set_tab_names(mut c.tabs_bar, brex.names.Names.tabs(c.names, view), now) {
         c.tabs_dirty = true
     }
 }
@@ -284,7 +285,7 @@ pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Even
 pub fn Contents.tick(mut c: Contents, mut win: ui.Window, now: u64) needs { ui.WindowHost } {
     brex.splits.Splits.tick(mut c.splits, mut win, now)
     let dots = brex.popup.Popup.dots_shown(c.popup)
-    if brex.tabbar.State.tick(mut c.tabs_bar, now, dots) { c.tabs_dirty = true }
+    if brex.tabbar.State.tick(mut c.tabs_bar, now, dots, c.look) { c.tabs_dirty = true }
 }
 
 priv fn end_drag(mut c: Contents, now: u64) {
@@ -346,7 +347,7 @@ pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.Loop
     } else {
         let blocks = brex.splits.Splits.loop_wait(c.splits, wait, now)
         let dots = brex.popup.Popup.dots_shown(c.popup)
-        let bar = brex.tabbar.State.wait_ms(c.tabs_bar, now, dots) ?? blocks
+        let bar = brex.tabbar.State.wait_ms(c.tabs_bar, now, dots, c.look) ?? blocks
         let names = brex.names.Names.wait_ms(c.names, now) ?? blocks
         let header = brex.splits.Splits.header_wait_ms(c.splits, now) ?? blocks
         let popup = brex.popup.Popup.wait_ms(c.popup, now) ?? blocks
@@ -976,7 +977,7 @@ test "a tab shows its program's image from the icons folder, and the drawn icon 
         let _ = brex.tabbar.State.set_name(mut bar, "dev", 20.3)
         test_swap_bar(mut contents, mut bar)
         let icon = ui.Id.root().child("brex_window").child("brex_screen").child("brex_tabbar").child("brex_tab_viewport")
-            .child("brex_tab_strip").index(0u64).child("brex_tab").child("brex_icon")
+            .child("brex_tab_strip").index(0u64).child("brex_tab").child("brex_tab_hop").child("brex_icon")
 
         brex.contents.Contents.set_icon_folder(mut contents, .Some("/icons"), mut win)
         assert brex.contents.Contents.needs_draw(contents)
@@ -1029,7 +1030,7 @@ test "new colors redraw an open tab bar's icons, active border and names" {
             ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
             let want = ui.Color.srgb(ink.r, ink.g, ink.b, 1.0)
             let .Some(r) = scene.rect_of(tab) else { assert false; return }
-            let .Some(icon) = scene.rect_of(tab.child("brex_icon")) else { assert false; return }
+            let .Some(icon) = scene.rect_of(tab.child("brex_tab_hop").child("brex_icon")) else { assert false; return }
             assert fb.quads.any { q =>
                 let at: [f32; 4] = std.simd.f32x4.to_array(q.rect)
                 (at[0u64] - icon.x).abs() < 0.01 && (at[1u64] - icon.y).abs() < 0.01
@@ -2044,6 +2045,33 @@ test "the pointer below the bar reaches the blocks as it did with no list" {
     }
 }
 
+test "a waiting tab's icon hops from when Rex says so, though not under a panel or the picker" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(POPUP_WINDOW.0, POPUP_WINDOW.1, "tab-hops", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        follow_popup_view(mut contents, mut win)?
+        send_event(server, status_changed("b2", "blocked", "t"))
+        c.pull(mut poll)?
+
+        let marked = 1_000_000_000u64
+        contents.read_names(mut c, "s", popup_view(), marked)?
+        brex.contents.Contents.tick(mut contents, mut win, marked)
+        assert popup_wait(contents, marked) == 16u64
+
+        let calm = brex.terminal.LoopWait { drained: true, changed: false }
+        assert brex.contents.Contents.wait_ms(contents, true, calm, marked, 5_000u64) == 5_000u64
+        assert brex.contents.Contents.wait_ms(contents, false, calm, marked, 5_000u64, .Some(5_000u64)) == 5_000u64
+    }
+}
+
 test "the list's working dots move, though the tab shows another mark, and stop with it" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
         let win = ui.Window.open(POPUP_WINDOW.0, POPUP_WINDOW.1, "popup-dots", .Dark, .Headless { scale: .Scale1x })
@@ -2057,6 +2085,8 @@ test "the list's working dots move, though the tab shows another mark, and stop 
         let contents = brex.contents.Contents.new()
         defer contents.close()
         follow_popup_view(mut contents, mut win)?
+        // So that the blocked tab's icon asks for no frames of its own.
+        brex.contents.Contents.set_look(mut contents, brex.look.Look { animations: false }, popup_view(), mut win, POPUP_WINDOW, false, 0u64)
         let idle = popup_wait(contents, 0u64)
         assert idle > 33u64
         send_event(server, status_changed("b2", "blocked", "t"))
