@@ -66,8 +66,6 @@ pub struct LoadRefusal {
 priv struct Fade {
     started: u64,
     stepped: u64,
-    /// How much of the way the last step came.
-    eased: f32 = 0.0,
     /// The level each block had on screen when the focus moved.
     from: Vec<(str, f32)>,
 }
@@ -100,7 +98,8 @@ pub fn Splits.streams_version(s: Splits) -> u64 { s.stream_epoch }
 /// Follows the active tab's blocks: closes terminals no longer shown, moves the rest to their
 /// new rectangles, and returns the blocks whose terminal must
 /// be opened.
-pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown, now: u64) -> Vec<str>
+pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown, now: u64,
+    fades: bool = true) -> Vec<str>
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let old_slots: Vec<Slot> = std.mem.replace(mut s.slots, Vec.new_linear<Slot>())
     let next: Vec<Slot> = Vec.new_linear<Slot>()
@@ -153,7 +152,7 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
         if s.laid_out { s.dirty = true }
         brex.header.Pointer.leave(mut s.headers)
     }
-    follow_focus(mut s, old_slots, next, now)
+    follow_focus(mut s, old_slots, next, now, fades)
     s.laid_out = true
 
     let empty = std.mem.replace(mut s.slots, move next)
@@ -171,10 +170,10 @@ pub fn Splits.set_running(mut s: Splits, running: Vec<brex.names.Running>) {
     s.dirty = true
 }
 
-/// Starts a fade when the focus moves between the same blocks. Any other change of blocks, such as
-/// another tab or a split that opens or closes, shows its final state at once.
-priv fn follow_focus(mut s: Splits, old: Vec<Slot>, next: Vec<Slot>, now: u64) {
-    if !same_blocks(old, next) {
+/// Starts a fade when the focus moves between the same blocks, if `fades`. Any other change of
+/// blocks, such as another tab or a split that opens or closes, shows its final state at once.
+priv fn follow_focus(mut s: Splits, old: Vec<Slot>, next: Vec<Slot>, now: u64, fades: bool) {
+    if !fades || !same_blocks(old, next) {
         s.fade = .None
         return
     }
@@ -204,26 +203,27 @@ priv fn focused_block(slots: Vec<Slot>) -> Option<str> {
 priv fn level(fade: Option<Fade>, shown: brex.layout.ShownBlock) -> f32 {
     let target: f32 = if shown.focused { 1.0 } else { 0.0 }
     let .Some(running) = fade else { return target }
+    // Fast at first and then slower.
+    let left = 1.0 - (running.stepped - running.started).to_f32() / FADE_NS.to_f32()
     for (block, from) in running.from {
-        if block == shown.block_id { return from + (target - from) * running.eased }
+        if block == shown.block_id { return from + (target - from) * (1.0 - left * left) }
     }
     target
 }
 
-/// Moves a fade on to `now`, asking for a frame when one is due. It follows the clock, fast at
-/// first and then slower, so a late step lands where an earlier one would have led.
+/// Moves a fade on to `now`, asking for a frame when one is due. It follows the clock, so a late
+/// step lands where an earlier one would have led.
 pub fn Splits.step_fade(mut s: Splits, now: u64) {
-    let .Some(fade) = s.fade else { return }
+    let .Some(fade) = std.mem.replace(mut s.fade, .None) else { return }
     if now >= fade.started + FADE_NS {
-        s.fade = .None
         s.dirty = true
         return
     }
-    if now < fade.stepped + FADE_FRAME_NS { return }
 
-    let left = 1.0 - (now - fade.started).to_f32() / FADE_NS.to_f32()
-    s.fade = .Some(Fade { stepped: now, eased: 1.0 - left * left, ..fade.clone() })
-    s.dirty = true
+    let due = now >= fade.stepped + FADE_FRAME_NS
+    if due { s.dirty = true }
+    let stepped = if due { now } else { fade.stepped }
+    s.fade = .Some(Fade { stepped, ..move fade })
 }
 
 /// Shows the final state of a fade at once.

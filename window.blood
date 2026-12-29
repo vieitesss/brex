@@ -939,15 +939,14 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
 
 /// How long the next pass waits for input.
 priv fn wait_ms(live: brex.live.Live, drained: bool, changed: bool, now: u64) -> u64 {
-    // Under the menu or the question nothing blinks, scrolls or hovers: only output, a fade and the
-    // fonts being read ask for another pass.
-    if paneled(live) {
-        let fonts = if live.menu.wants_fonts() { FONT_POLL_MS } else { MAX_WAIT_MS }
-        let idle = std.num.min(fonts, brex.contents.Contents.fade_wait_ms(live.contents, now) ?? fonts)
-        return if !drained { 0u64 } else if changed { FRAME_NS / NS_PER_MS } else { idle }
-    }
+    // Under the menu or the question only output, and the fonts being read, ask for another pass.
+    let panel_ms: Option<u64> = if !paneled(live) { .None }
+        else if !drained { .Some(0u64) }
+        else if changed { .Some(FRAME_NS / NS_PER_MS) }
+        else if live.menu.wants_fonts() { .Some(FONT_POLL_MS) }
+        else { .Some(MAX_WAIT_MS) }
     brex.contents.Contents.wait_ms(live.contents, live.overlay is .Some(_),
-        brex.terminal.LoopWait { drained, changed }, now, MAX_WAIT_MS)
+        brex.terminal.LoopWait { drained, changed }, now, MAX_WAIT_MS, panel_ms)
 }
 
 /// One pass of the session loop: run queued actions, follow the view, read output, draw, wait for
@@ -2796,8 +2795,15 @@ test "the draw pass moves a fade on, and the loop wakes for it under the setting
         let _ = brex.contents.Contents.follow(mut live.contents, split_view(2u64, "b2", "horizontal", ["b1", "b2"]), mut win, (300.0, 160.0), now)
         assert brex.window.wait_ms(live, true, false, now) == 16u64
 
-        // A fade that started a second ago is over by the next pass.
-        let _ = brex.contents.Contents.follow(mut live.contents, split_view(3u64, "b1", "horizontal", ["b1", "b2"]), mut win, (300.0, 160.0), now - 1_000_000_000u64)
+        // A menu that opens in the middle of a fade lets it end: this fade started a second ago, so
+        // it is over by the next pass.
+        let started = now - 1_000_000_000u64
+        let midway = started + 90_000_000u64
+        live.menu.close()
+        let _ = brex.contents.Contents.follow(mut live.contents, split_view(3u64, "b1", "horizontal", ["b1", "b2"]), mut win, (300.0, 160.0), started)
+        live.contents.with_splits(|mut s: brex.splits.Splits| brex.splits.Splits.step_fade(mut s, midway))
+        live.menu.open((300.0, 160.0))
+        assert brex.window.wait_ms(live, true, false, midway) == 16u64
         let _ = brex.window.draw_pass(mut live, mut win, mut scene, mut drawn_at, test_colors(), (300.0, 160.0))
         assert drawn_at > 0u64
         assert brex.window.wait_ms(live, true, false, std.sys.Clock.now()) == brex.window.MAX_WAIT_MS
