@@ -1,11 +1,20 @@
 /// brex's colors: those of Omarchy's current theme, or the built-in dark palette.
 ///
-/// The only module that knows Omarchy's file.
+/// The only module that knows Omarchy's files.
 namespace brex.theme
 
 /// Where Omarchy keeps the current theme under the home directory, and where older versions did.
 priv const THEME_FILE: str = ".local/state/omarchy/current/theme/colors.toml"
 priv const OLDER_THEME_FILE: str = ".config/omarchy/current/theme/colors.toml"
+/// Omarchy rewrites these after each theme change, so their content says there was one.
+priv const GENERATION_FILE: str = ".local/state/omarchy/current/theme.generation"
+priv const OLDER_GENERATION_FILE: str = ".config/omarchy/current/theme.generation"
+
+/// The least time between two looks for a new theme.
+priv const LOOK_NS: u64 = 1_000_000_000
+
+/// How long a theme file may stay unusable after a change, while Omarchy is still replacing it.
+priv const SETTLE_NS: u64 = 5_000_000_000
 
 /// How much of the text's color the focus mark takes without an accent.
 priv const FOCUS_MIX: f32 = 0.65
@@ -13,6 +22,7 @@ priv const FOCUS_MIX: f32 = 0.65
 /// Above this sum of red, green and blue, a background is light.
 priv const LIGHT_BACKGROUND: u64 = 382
 
+@derive(Eq)
 pub struct Colors {
     terminal: ui.terminal.Theme,
     kind: ui.terminal.ThemeKind,
@@ -42,29 +52,90 @@ pub fn fg_bg(theme: ui.terminal.Theme) -> (ui.Color, ui.Color) {
     (ui.terminal.srgb_to_ui(theme.fg, 1.0), ui.terminal.srgb_to_ui(theme.bg, 1.0))
 }
 
+/// The colors brex draws with now, following Omarchy's theme under the home directory.
+pub struct Current {
+    pub colors: Colors,
+    priv home: Option<str> = .None,
+    priv generation: Option<str> = .None, // the last theme change seen
+    priv looked_at: Option<u64> = .None,
+    priv changed_at: Option<u64> = .None, // a change whose colors are still to be read
+}
+
 /// The colors of Omarchy's current theme under `home`, saying on stderr why a theme file that is
 /// there can't be used.
-pub fn load(home: Option<str>) -> Colors needs { std.sys.Fs, std.sys.Stdio } {
+pub fn Current.load(home: Option<str>) -> Current needs { std.sys.Fs, std.sys.Stdio } {
+    // Read before the colors, so a change made while they are read is not missed.
+    let generation = read_generation(home)
     let (colors, problem) = read(home)
-    if problem is .Some(why) { std.sys.Stdio.eprintln("brex: $why; using the built-in colors") }
-    colors
+    if problem is .Some(why) { report(why) }
+
+    Current { colors, home: home.clone(), generation }
+}
+
+/// Reads the colors again if the theme changed, looking at most once a second. Returns whether
+/// `colors` changed.
+pub fn Current.look(mut c: Current, now: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if c.looked_at is .Some(at) && now - at < LOOK_NS { return false }
+    c.looked_at = .Some(now)
+
+    let generation = read_generation(c.home)
+    if generation != c.generation {
+        c.generation = generation
+        c.changed_at = .Some(now)
+    }
+    let changed_at = c.changed_at ?? return false
+
+    let (colors, problem) = reread(c.home)
+    if problem is .Some(why) {
+        if now - changed_at < SETTLE_NS { return false }
+        report(why)
+    }
+    c.changed_at = .None
+
+    if colors == c.colors { return false }
+    c.colors = colors
+    true
+}
+
+priv fn report(why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("brex: $why; using the built-in colors")
+}
+
+/// What the generation file under `home` holds, if there is one.
+priv fn read_generation(home: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let dir = home ?? return .None
+    for name in [GENERATION_FILE, OLDER_GENERATION_FILE] {
+        let text = std.sys.Fs.read_text("$dir/$name") ?? continue
+        return .Some(text)
+    }
+    .None
+}
+
+/// `read` after a theme change, when having no theme file is a problem too.
+priv fn reread(home: Option<str>) -> (Colors, Option<str>) needs { std.sys.Fs } {
+    if theme_file(home) is .None { return (builtin(), .Some("the theme file is gone")) }
+    read(home)
+}
+
+priv fn theme_file(home: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let dir = home ?? return .None
+    for name in [THEME_FILE, OLDER_THEME_FILE] {
+        let file = "$dir/$name"
+        if std.sys.Fs.exists(file) ?? false { return .Some(file) }
+    }
+    .None
 }
 
 /// The colors of the theme file under `home`, and what is wrong with it when it can't be used.
 priv fn read(home: Option<str>) -> (Colors, Option<str>) needs { std.sys.Fs } {
-    let dir = home ?? return (builtin(), .None)
-    for name in [THEME_FILE, OLDER_THEME_FILE] {
-        let file = "$dir/$name"
-        if !(std.sys.Fs.exists(file) ?? false) { continue }
+    let file = theme_file(home) ?? return (builtin(), .None)
+    let text = std.sys.Fs.read_text(file) ?? return (builtin(), .Some("can't read $file"))
 
-        let text = std.sys.Fs.read_text(file) ?? return (builtin(), .Some("can't read $file"))
-        return try {
-            (parse(text)?, Option<str>.None)
-        } catch {
-            Unusable { key } => (builtin(), .Some("no usable $key in $file")),
-        }
+    try {
+        (parse(text)?, Option<str>.None)
+    } catch {
+        Unusable { key } => (builtin(), .Some("no usable $key in $file")),
     }
-    (builtin(), .None)
 }
 
 /// Reads a theme file as Omarchy does: each color by its name, else by the names it had before.
@@ -325,5 +396,124 @@ test "a theme file that can't be read gives the built-in palette, and says so" {
 
         assert_builtin(colors)
         assert problem == .Some("can't read $STATE_FILE")
+    }
+}
+
+priv const STATE_GENERATION: str = "/home/u/.local/state/omarchy/current/theme.generation"
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Puts `text` in the theme file under `home` and then, as Omarchy does, a new mark in the
+/// generation file.
+priv fn switch_theme(home: str, text: str, generation: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$home/$THEME_FILE"
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+    std.sys.write_text(file, text)?
+    std.sys.write_text("$home/$GENERATION_FILE", generation)?
+}
+
+priv fn latte() -> str {
+    CATPPUCCIN.replace("mode = \"dark\"", "mode = \"light\"").replace("\"#1e1e2e\"", "\"#eff1f5\"")
+}
+
+test "a new theme generation brings the new colors, looked for at most once a second" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        switch_theme("/home/u", CATPPUCCIN, "1")?
+        let theme = Current.load(.Some("/home/u"))
+        assert theme.colors.kind is .Dark
+        assert !theme.look(0u64)
+
+        // The theme file alone says nothing: the generation file does.
+        std.sys.write_text(STATE_FILE, latte())?
+        assert !theme.look(SECOND)
+
+        std.sys.write_text(STATE_GENERATION, "2")?
+        assert !theme.look(SECOND + SECOND / 2u64)
+        assert theme.colors.kind is .Dark
+        assert theme.look(SECOND * 2u64)
+        assert theme.colors.kind is .Light
+        assert theme.colors.terminal.bg == rgb(0xeff1f5u32)
+
+        switch_theme("/home/u", CATPPUCCIN, "3")?
+        assert theme.look(SECOND * 3u64)
+        assert theme.colors.kind is .Dark
+        assert theme.colors.terminal.bg == rgb(0x1e1e2eu32)
+    }
+}
+
+test "a new generation of the same colors changes nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        switch_theme("/home/u", CATPPUCCIN, "1")?
+        let theme = Current.load(.Some("/home/u"))
+
+        switch_theme("/home/u", CATPPUCCIN, "2")?
+        assert !theme.look(SECOND)
+    }
+}
+
+test "a theme file that is missing or half written after a change is read again, keeping the old colors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        switch_theme("/home/u", CATPPUCCIN, "1")?
+        let theme = Current.load(.Some("/home/u"))
+
+        std.sys.Fs.remove(STATE_FILE)?
+        std.sys.write_text(STATE_GENERATION, "2")?
+        assert !theme.look(SECOND)
+        assert theme.colors.terminal.bg == rgb(0x1e1e2eu32)
+
+        std.sys.write_text(STATE_FILE, "mode = \"light\"\nbackground = \"#eff1f5\"\n")?
+        assert !theme.look(SECOND * 2u64)
+        assert theme.colors.terminal.bg == rgb(0x1e1e2eu32)
+
+        std.sys.write_text(STATE_FILE, latte())?
+        assert theme.look(SECOND * 3u64)
+        assert theme.colors.terminal.bg == rgb(0xeff1f5u32)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a theme still bad after five seconds gives the whole built-in palette, saying so once" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        switch_theme("/home/u", CATPPUCCIN, "1")?
+        let theme = Current.load(.Some("/home/u"))
+
+        switch_theme("/home/u", "mode = \"light\"\n", "2")?
+        for second in 1u64..6u64 { assert !theme.look(SECOND * second) }
+        assert theme.colors.terminal.bg == rgb(0x1e1e2eu32)
+
+        assert theme.look(SECOND * 6u64)
+        assert_builtin(theme.colors)
+        assert !theme.look(SECOND * 7u64)
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: no usable background in $STATE_FILE; using the built-in colors\n"
+    }
+}
+
+test "a theme file gone for good gives the built-in colors, and a later theme is taken again" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        switch_theme("/home/u", CATPPUCCIN, "1")?
+        let theme = Current.load(.Some("/home/u"))
+
+        std.sys.Fs.remove(STATE_FILE)?
+        std.sys.Fs.remove(STATE_GENERATION)?
+        for second in 1u64..6u64 { assert !theme.look(SECOND * second) }
+        assert theme.look(SECOND * 6u64)
+        assert_builtin(theme.colors)
+
+        switch_theme("/home/u", latte(), "2")?
+        assert theme.look(SECOND * 7u64)
+        assert theme.colors.kind is .Light
+    }
+}
+
+test "without Omarchy the colors stay built in, until a theme appears" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let theme = Current.load(.Some("/home/u"))
+        for second in 0u64..8u64 { assert !theme.look(SECOND * second) }
+        assert_builtin(theme.colors)
+
+        switch_theme("/home/u", latte(), "1")?
+        assert theme.look(SECOND * 8u64)
+        assert theme.colors.kind is .Light
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }

@@ -26,7 +26,7 @@ priv struct Shell {
     picker: brex.session_picker.OpenPicker,
     input: Input,
     faces: brex.terminal.StyleFaces,
-    colors: brex.theme.Colors,
+    theme: brex.theme.Current,
     visible: bool = false,
 }
 
@@ -34,10 +34,10 @@ priv struct Shell {
 ///
 /// Without a connection it says why and waits to try again, over leaving: an app opened from a
 /// launcher has no terminal to print to.
-pub fn run(places: Places, colors: brex.theme.Colors, wanted: Wanted)
+pub fn run(places: Places, theme: brex.theme.Current, wanted: Wanted)
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { NoWindow, NotFound } {
-    let win = open_window(colors.kind)?
+    let win = open_window(theme.colors.kind)?
     defer win.close()
     let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.monospace())
 
@@ -49,7 +49,7 @@ pub fn run(places: Places, colors: brex.theme.Colors, wanted: Wanted)
         picker: brex.session_picker.OpenPicker.new(),
         input: Input.new((OPEN_W, OPEN_H)),
         faces,
-        colors: colors.clone(),
+        theme: theme.clone(),
     }
     let opening = clone_wanted(wanted)
     loop {
@@ -60,10 +60,7 @@ pub fn run(places: Places, colors: brex.theme.Colors, wanted: Wanted)
 }
 
 priv fn open_window(kind: ui.terminal.ThemeKind) -> ui.Window needs { ui.WindowHost } fails { NoWindow } {
-    let tokens: ui.tokens.Theme = match kind {
-        .Dark => .Dark,
-        .Light => .Light,
-    }
+    let tokens = window_theme(kind)
     let win = ui.Window.open(OPEN_W, OPEN_H, APP_ID, tokens, .Standard { start_hidden: true, min_w_pt: 240.0, min_h_pt: 140.0 })
     if !win.is_open() { fail NoWindow {} }
     win
@@ -74,6 +71,23 @@ priv fn clone_wanted(wanted: Wanted) -> Wanted {
         .Last => .Last,
         .Named { session, window } => .Named { session: session.clone(), window: window.clone() },
     }
+}
+
+/// The app window's own light or dark flag for a theme.
+priv fn window_theme(kind: ui.terminal.ThemeKind) -> ui.tokens.Theme {
+    match kind {
+        .Dark => .Dark,
+        .Light => .Light,
+    }
+}
+
+/// Reads Omarchy's theme again when it changed, and turns the app window light or dark with it.
+/// Returns whether the colors changed.
+priv fn follow_theme(mut win: ui.Window, mut theme: brex.theme.Current) -> bool
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !theme.look(std.sys.Clock.now()) { return false }
+    let _ = win.set_theme(window_theme(theme.colors.kind))
+    true
 }
 
 /// Runs the window over one connection to Rex. Returns what broke the connection, or none when
@@ -123,7 +137,7 @@ priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Contro
         match move next {
             .Quit => return,
             .Picker => {
-                next = run_picker(mut win, mut rex, mut poll, mut shell.picker, mut shell.input, mut scene, mut watches, shell.colors)?
+                next = run_picker(mut win, mut rex, mut poll, mut shell.picker, mut shell.input, mut scene, mut watches, mut shell.theme)?
             }
             .Session { session_id, session_label, view, window_seen, from, pending, created_at, after_end } => {
                 visits = record_visit(visits, session_id)
@@ -223,7 +237,7 @@ pub fn view_for_window(mut rex: brex.rex.Control, session: str, window: Option<s
 
 /// Shows `problem` until the user answers. Returns whether to try again.
 priv fn wait_to_retry(problem: str, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut shell: Shell) -> bool
-    needs { ui.WindowHost } {
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let _ = win.set_title(APP_ID)
     win.set_visible(true)
     shell.visible = true
@@ -231,7 +245,8 @@ priv fn wait_to_retry(problem: str, mut win: ui.Window, mut scene: ui.Scene<Noth
 
     let dirty = true
     loop {
-        if dirty { draw_problem(problem, mut win, mut scene, shell.colors, shell.input.size()) }
+        if follow_theme(mut win, mut shell.theme) { dirty = true }
+        if dirty { draw_problem(problem, mut win, mut scene, shell.theme.colors, shell.input.size()) }
         dirty = false
 
         shell.input.poll(win, MAX_WAIT_MS)
@@ -347,7 +362,7 @@ test "the next session is remembered and keeps the window size, while keys typed
         let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
         defer scene.close()
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
-        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), faces, colors: brex.theme.builtin(), visible: true }
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), faces, theme: brex.theme.Current.load(.None), visible: true }
         let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
         brex.last.save(SAVED, "old")?
 
@@ -417,7 +432,7 @@ test "three ended sessions move through visits in order even when Rex still list
         let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
         defer scene.close()
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
-        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), faces, colors: brex.theme.builtin(), visible: true }
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), faces, theme: brex.theme.Current.load(.None), visible: true }
         let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
         let opening = brex.window.Wanted.Named { session: "one", window: .None }
@@ -463,7 +478,7 @@ test "the picker shown at the start keeps its text, highlight and refusal" {
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
 
         let typed = typed_picker(sp_sessions([["s1", "dev"], ["s2", "notes"]]), "e", "conflict: earlier")
-        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), faces, colors: brex.theme.builtin() }
+        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), faces, theme: brex.theme.Current.load(.None) }
         let places = brex.window.Places { socket: "/rex.sock", last_file: .None }
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
         let opening = brex.window.Wanted.Last
@@ -505,7 +520,7 @@ test "a refused session shows the picker with its text and highlight, and the re
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
 
         let typed = typed_picker(sp_sessions([["s1", "dev"], ["s2", "notes"]]), "e", "")
-        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), faces, colors: brex.theme.builtin(), visible: true }
+        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), faces, theme: brex.theme.Current.load(.None), visible: true }
         let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
         brex.last.save(SAVED, "s1")?
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
@@ -562,5 +577,22 @@ test "a named session that doesn't exist is an error" {
             _ => ?,
         }
         assert message == "no session named nope"
+    }
+}
+
+test "a theme change while waiting for Rex repaints the problem screen" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let win = ui.Window.open(320.0, 240.0, "problem theme", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 320.0, 240.0)
+        defer scene.close()
+        let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((320.0, 240.0)), faces, theme: theme_turned_light("/home/u")? }
+
+        assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        assert !brex.window.wait_to_retry("gone", mut win, mut scene, mut shell)
+
+        assert shell.theme.colors.kind is .Light
+        assert filled_with(scene, brex.theme.fg_bg(shell.theme.colors.terminal).1)
     }
 }

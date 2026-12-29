@@ -43,7 +43,7 @@ Preconditions:
   A press on a border or gap reaches no block.
 - The accent is Omarchy's theme's: without a `colors.toml` under the private home
   (`/tmp/brex-verify-$UID/$RUN/home/.local/state/omarchy/current/theme/`, read when the window
-  opens) the focused border is gray.
+  opens and again after `current/theme.generation` changes) the focused border is gray.
 - Split blocks are drawn in their own rectangles. A floating block is drawn in its layer's bounds
   over the tiled blocks (the whole window when the layer has no bounds), and a zoomed block fills
   the window while `$d view` still shows Rex's other blocks.
