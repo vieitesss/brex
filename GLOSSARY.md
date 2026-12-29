@@ -48,6 +48,10 @@ _Avoid_: badge, indicator, spinner
 The strip along a **Block**'s top with its program, folder and buttons.
 _Avoid_: title bar, toolbar
 
+**Path label**:
+The one or two letters brex draws over a path on screen. Typing them chooses that path.
+_Avoid_: hint, tag, mark
+
 **Look**:
 How much room brex gives what it draws: Compact, the default, or Comfortable.
 _Avoid_: theme, which is only about colors
