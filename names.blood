@@ -35,6 +35,15 @@ pub enum TabName {
     Program { program: str, folder: Option<str> },
 }
 
+/// A tab as brex shows it: its name, and the names of the program that runs in it.
+@derive(Eq)
+pub struct Named {
+    pub window_id: str,
+    pub name: TabName,
+    /// The most telling first; empty while nothing is known to run.
+    pub programs: Vec<str>,
+}
+
 /// The name as one line of plain text.
 pub fn TabName.text(n: TabName) -> str {
     match n {
@@ -65,9 +74,9 @@ priv fn choose(label: Option<str>, facts: Option<Facts>, number: u64) -> TabName
     if known.title is .Some(title) && !left_behind(known) { return .Text(title.clone()) }
 
     let process = known.foreground.clone() ?? return .Text("$number")
-    let program = program_name(process)
-    if program.is_empty() { return .Text("$number") }
-    .Program { program, folder: folder_name(process, known.home) }
+    let names = program_names(process)
+    if names.is_empty() { return .Text("$number") }
+    .Program { program: names[0u64].clone(), folder: folder_name(process, known.home) }
 }
 
 /// Whether the process that set the title has ended. A title whose owner or whose terminal's
@@ -87,13 +96,18 @@ priv fn is_owner(process: brex.rex.Process, owner: brex.rex.Owner) -> bool {
     process.pid == owner.pid && process.name == owner.name
 }
 
-/// The first of the process's script, first argument and name, without its path or the dash
-/// that marks a login shell.
-priv fn program_name(process: brex.rex.Process) -> str {
-    let shown = given(process.script) ?? given(process.argv0) ?? process.name
-    let start = try { shown.rfind("/")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
-    let base = shown[start..shown.len()]
-    clean(if base.starts_with("-") { base[1..base.len()] } else { base })
+/// The names a process goes by: its script, first argument and name, each without its path or
+/// the dash that marks a login shell. The first is what it is shown as.
+priv fn program_names(process: brex.rex.Process) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in [given(process.script), given(process.argv0), .Some(process.name.clone())] {
+        let full = text ?? continue
+        let start = try { full.rfind("/")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
+        let base = full[start..full.len()]
+        let name = clean(if base.starts_with("-") { base[1..base.len()] } else { base })
+        if !name.is_empty() && !out.contains(name) { out.push(move name) }
+    }
+    out
 }
 
 /// Rex's text, unless it is missing or empty.
@@ -243,12 +257,16 @@ priv fn Names.queue(mut n: Names, window: brex.rex.Window) {
     if !n.terminals[at].asked { n.unasked.push(block_id.clone()) }
 }
 
-/// Each tab's name, by its window ID.
-pub fn Names.tab_names(n: Names, view: brex.rex.SessionView) -> Vec<(str, TabName)> {
+/// Each tab's name and program.
+pub fn Names.tabs(n: Names, view: brex.rex.SessionView) -> Vec<Named> {
     let windows = view.windows ?? []
-    let out: Vec<(str, TabName)> = []
+    let out: Vec<Named> = []
     for at in 0..windows.len() {
-        out.push((windows[at].window_id.clone(), Names.name(n, windows[at], at + 1u64)))
+        out.push(Named {
+            window_id: windows[at].window_id.clone(),
+            name: Names.name(n, windows[at], at + 1u64),
+            programs: Names.programs(n, windows[at]),
+        })
     }
     out
 }
@@ -264,14 +282,21 @@ pub fn Names.active_name(n: Names, view: brex.rex.SessionView) -> Option<TabName
 }
 
 priv fn Names.name(n: Names, window: brex.rex.Window, number: u64) -> TabName {
-    let facts: Option<Facts> = match brex.layout.focused_terminal(window) {
-        .Some(block_id) => match Names.find(n, block_id) {
-            .Some(at) => .Some(n.terminals[at].facts.clone()),
-            .None => .None,
-        },
-        .None => .None,
-    }
-    choose(brex.layout.user_label(window), facts, number)
+    choose(brex.layout.user_label(window), Names.facts(n, window), number)
+}
+
+/// The names of the program in the tab's focused terminal, whatever the tab is called.
+priv fn Names.programs(n: Names, window: brex.rex.Window) -> Vec<str> {
+    let facts = Names.facts(n, window) ?? return []
+    let process = facts.foreground.clone() ?? return []
+    program_names(process)
+}
+
+/// What is known about the tab's focused terminal.
+priv fn Names.facts(n: Names, window: brex.rex.Window) -> Option<Facts> {
+    let block_id = brex.layout.focused_terminal(window) ?? return .None
+    let at = Names.find(n, block_id) ?? return .None
+    .Some(n.terminals[at].facts.clone())
 }
 
 priv fn Names.find(n: Names, block_id: str) -> Option<u64> {
@@ -405,6 +430,21 @@ test "a program is named by its script, else its first argument, else its name, 
     assert choose(.None, .Some(bare), 1u64).text() == "top"
 }
 
+test "a tab says what runs in it, also under a label or a title" {
+    let script = brex.rex.Process { name: "node", argv0: .Some("node"), script: .Some("/usr/lib/pi/pi") }
+    assert program_names(script) == ["pi", "node"]
+    assert program_names(shell(10u64)) == ["zsh"]
+
+    let names = Names.new()
+    names.terminals = [Terminal { block_id: "b", facts: editing("a title", .None) }]
+    let window = brex.rex.Window {
+        window_id: "w", label: "notes", focused_block_id: .Some("b"),
+        layers: .Some([brex.rex.test_names_layer("b")]),
+    }
+    assert Names.name(names, window, 1u64) == TabName.Text("notes")
+    assert Names.programs(names, window) == ["nvim"]
+}
+
 test "a title left behind by a program that ended doesn't name the tab" {
     let ended: Option<brex.rex.Owner> = .Some(brex.rex.Owner { pid: 30u64, name: "vim" })
     assert choose(.None, .Some(editing("old", ended)), 1u64).text() == "nvim ~/code/app"
@@ -441,3 +481,8 @@ test "an empty script, first argument or folder counts as missing" {
     let script_empty = brex.rex.Process { name: "zsh", argv0: .Some("nvim"), script: .Some("") }
     assert choose(.None, .Some(Facts { foreground: .Some(script_empty) }), 1u64).text() == "nvim"
 }
+
+namespace brex.rex
+
+// The names' tests live in `brex.names`, which can't see this namespace's test helpers.
+priv fn test_names_layer(id: str) -> Layer { test_tiled(brex.layout.TERMINAL, [id.clone()]) }

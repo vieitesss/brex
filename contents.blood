@@ -11,9 +11,9 @@ priv fn area_below(bar: brex.tabbar.State, window: (f32, f32)) -> brex.terminal.
     let (width, height) = window
     brex.terminal.Rect {
         x: 0.0,
-        y: bar.height,
+        y: bar.sizes.bar_h,
         width,
-        height: brex.tabbar.pane_height(height, bar.height),
+        height: brex.tabbar.pane_height(height, bar.sizes.bar_h),
     }
 }
 
@@ -126,7 +126,7 @@ pub fn Contents.read_names(mut c: Contents, mut rex: brex.rex.Control, session: 
 }
 
 priv fn name_tabs(mut c: Contents, view: brex.rex.SessionView) {
-    if brex.tabbar.State.set_tab_names(mut c.tabs_bar, brex.names.Names.tab_names(c.names, view)) {
+    if brex.tabbar.State.set_tab_names(mut c.tabs_bar, brex.names.Names.tabs(c.names, view)) {
         c.tabs_dirty = true
     }
 }
@@ -165,7 +165,7 @@ priv fn Contents.set_density(mut c: Contents, density: brex.look.Density, view: 
     mut win: ui.Window, window: (f32, f32), covered: bool, now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     c.density = density
-    c.tabs_bar.height = brex.look.sizes(density).bar_h
+    c.tabs_bar.sizes = brex.look.sizes(density)
     Contents.resize(mut c, view, mut win, window, covered, now)
 }
 
@@ -296,7 +296,7 @@ priv fn owner(mut c: Contents, kind: u32, button: ui.Button) -> Owner {
         }
         .Moved { redraw } => {
             if redraw { c.tabs_dirty = true }
-            let over_bar = kind == ui.engine.EV_MOVE && brex.tabbar.over(y, c.tabs_bar.height)
+            let over_bar = kind == ui.engine.EV_MOVE && brex.tabbar.over(y, c.tabs_bar.sizes.bar_h)
             if over_bar && brex.splits.Splits.scrollbar_holds_pointer(c.splits) {
                 .Scrollbar
             } else {
@@ -345,7 +345,7 @@ priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.Hos
 /// Scrolls the tab strip when the pointer is over the bar or holds a tab, and the block under it otherwise.
 priv fn handle_wheel(mut c: Contents, mut win: ui.Window, event: ui.engine.HostEvent,
     wheel: brex.input.Wheel, now: u64) needs { ui.WindowHost } {
-    let on_bar = brex.tabbar.over(c.pointer.1, c.tabs_bar.height)
+    let on_bar = brex.tabbar.over(c.pointer.1, c.tabs_bar.sizes.bar_h)
     if !on_bar && !brex.tabbar.State.holds_tab(c.tabs_bar) {
         Contents.feed(mut c, mut win, event, now)
         return
@@ -362,8 +362,8 @@ priv struct Screen {
 priv fn draw_screen<Msg: std.Clone + std.Storable>(splits: brex.splits.Splits, bar: brex.tabbar.State,
     screen: Screen, mut v: ui.View<Msg>) {
     v.col("brex_screen", ui.Box.fill()) { mut v =>
-        brex.tabbar.draw(bar, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
-        brex.splits.Splits.draw(splits, screen.colors, bar.height, mut v)
+        brex.tabbar.draw(bar, brex.terminal.FONT_SIZE, screen.fg, screen.bg, screen.colors.clone(), mut v)
+        brex.splits.Splits.draw(splits, screen.colors, bar.sizes.bar_h, mut v)
     }
 }
 
@@ -397,7 +397,7 @@ priv fn test_forget_names(mut c: Contents) {
 
 /// Sets the bar's height to one no density has.
 priv fn test_set_bar_height(mut c: Contents, height: f32) {
-    c.tabs_bar.height = height
+    c.tabs_bar.sizes.bar_h = height
 }
 
 /// Sizes the bar alone, leaving the blocks and the need to draw as they were.
@@ -428,7 +428,7 @@ priv fn test_resize_bar(mut c: brex.contents.Contents, width: f32) {
 priv fn contents_showing(mut win: ui.Window, move t: brex.terminal.Terminal, window: (f32, f32))
     -> brex.contents.Contents needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     let block = t.block()
-    let view = view_of(1u64, block, brex.layout.TERMINAL, [block.clone()])
+    let view = test_view(1u64, block, brex.layout.TERMINAL, [block.clone()])
     let contents = brex.contents.Contents.new()
     let _ = brex.contents.Contents.follow(mut contents, view, mut win, window, 0u64)
     brex.contents.Contents.add(mut contents, mut win, move t, 0u64)
@@ -544,7 +544,7 @@ test "a new size places the blocks, and they draw again at once unless covered" 
         defer scene.close()
         let contents = contents_showing(mut win, test_terminal("b", (8, 20))?, (300.0, 160.0))
         defer contents.close()
-        let view = view_of(1u64, "b", brex.layout.TERMINAL, ["b"])
+        let view = test_view(1u64, "b", brex.layout.TERMINAL, ["b"])
         brex.contents.Contents.resize(mut contents, view, mut win, (300.0, 160.0), false, 0u64)
         brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
 
@@ -656,6 +656,65 @@ test "new colors reach every block, the lines and the bar, though Rex refuses on
             let drawn = contents.with_splits(|mut s: brex.splits.Splits| test_splits_with_terminal(mut s, block,
                 |mut t: brex.terminal.Terminal| t.colors()))
             assert drawn == .Some((fg, bg))
+        }
+    }
+}
+
+/// Colors whose foreground, accent and red slot are all `ink`.
+priv fn inked(ink: ui.terminal.Srgb) -> brex.theme.Colors {
+    let colors = test_colors()
+    colors.terminal.fg = ink
+    colors.terminal.ansi[1u64] = ink
+    colors.accent = .Some(ui.Color.srgb(ink.r, ink.g, ink.b, 1.0))
+    colors
+}
+
+test "new colors redraw an open tab bar's icons, active border and names" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.open(400.0, 160.0, "contents-tab-recolor", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let contents = contents_with_tabs(mut win, ["w0", "w1"])?
+        defer contents.close()
+        // An agent's icon takes the red slot.
+        let bar = brex.tabbar.State.new()
+        test_swap_bar(mut contents, mut bar)
+        let _ = brex.tabbar.State.set_tab_names(mut bar, [brex.names.Named {
+            window_id: "w0", name: brex.names.TabName.Text("notes"), programs: ["claude"],
+        }])
+        test_swap_bar(mut contents, mut bar)
+        let strip = ui.Id.root().child("brex_screen").child("brex_tabbar").child("brex_tab_viewport")
+            .child("brex_tab_strip")
+        let tab = strip.index(0u64).child("brex_tab")
+
+        for ink in [ui.terminal.Srgb { r: 210u8, g: 15u8, b: 57u8 }, ui.terminal.Srgb { r: 64u8, g: 160u8, b: 43u8 }] {
+            contents.with_splits(|mut s: brex.splits.Splits| {
+                try brex.splits.Splits.recolor(mut s, mut c, inked(ink))
+            })?
+            assert brex.contents.Contents.needs_draw(contents)
+            brex.contents.Contents.draw(mut contents, inked(ink), mut win, mut scene)
+
+            let fb = ui.engine.FrameBuffers.new()
+            fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+            ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+            let want = ui.Color.srgb(ink.r, ink.g, ink.b, 1.0)
+            let .Some(r) = scene.rect_of(tab) else { assert false; return }
+            let .Some(icon) = scene.rect_of(tab.child("brex_icon")) else { assert false; return }
+            assert fb.quads.any { q =>
+                let at: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+                (at[0u64] - icon.x).abs() < 0.01 && (at[1u64] - icon.y).abs() < 0.01
+                    && test_splits_premul_matches(q.fill, want)
+            }
+            assert test_splits_border_at(fb, r.x, r.y, r.w, r.h, want) is .Some(_)
+            let bytes = scene.slab.v.decl.bytes.view_of()
+            assert fb.runs.any { run =>
+                std.text.from_utf8_lossy(bytes[run.byte_off.to_u64()..run.byte_off.to_u64() + run.byte_len.to_u64()]) == "notes"
+                    && run.rgba[0u64] == ink.r && run.rgba[1u64] == ink.g && run.rgba[2u64] == ink.b
+            }
         }
     }
 }
@@ -783,7 +842,7 @@ priv fn contents_with_tabs(mut win: ui.Window, ids: [str])
     test_feed(mut t, "\u{1b}[?1003h\u{1b}[?1006h")
     let contents = contents_showing(mut win, move t, (400.0, 160.0))
     // The block is in the first tab, so that the terminal stays shown.
-    let view = view_of(2u64, "b", brex.layout.TERMINAL, ["b"])
+    let view = test_view(2u64, "b", brex.layout.TERMINAL, ["b"])
     let windows = view.windows ?? []
     let others = tabs_view(2u64, "w0", ids).windows ?? []
     windows[0u64].window_id = "w0"
