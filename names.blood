@@ -38,12 +38,12 @@ pub fn TabName.text(n: TabName) -> str {
 
 /// What Rex has said about one terminal.
 priv struct Facts {
-    title: str = "",
+    title: Option<str> = .None,
     owner: Option<brex.rex.Owner> = .None,
     foreground: Option<brex.rex.Process> = .None,
     /// The processes that started the foreground one, nearest first.
     ancestors: Vec<brex.rex.Process> = [],
-    home: str = "",
+    home: Option<str> = .None,
 }
 
 /// The first of: the label the user gave the tab, the title of the program in its focused
@@ -52,7 +52,7 @@ priv fn choose(label: Option<str>, facts: Option<Facts>, number: u64) -> TabName
     if label is .Some(given) { return .Text(given.clone()) }
     let known = facts ?? return .Text("$number")
 
-    if !known.title.is_empty() && !left_behind(known) { return .Text(known.title.clone()) }
+    if known.title is .Some(title) && !left_behind(known) { return .Text(title.clone()) }
 
     let process = known.foreground.clone() ?? return .Text("$number")
     let program = program_name(process)
@@ -87,17 +87,31 @@ priv fn program_name(process: brex.rex.Process) -> str {
 }
 
 /// The process's working directory, with the home directory written as `~`.
-priv fn folder_name(process: brex.rex.Process, home: str) -> Option<str> {
+priv fn folder_name(process: brex.rex.Process, home: Option<str>) -> Option<str> {
     let cwd = process.cwd.clone() ?? return .None
     if cwd.is_empty() { return .None }
-    if home.len() > 1u64 {
-        if cwd == home { return .Some("~") }
-        if cwd.starts_with("$home/") {
-            let below = cwd[home.len()..cwd.len()]
+    // A home of `/` would write every folder as under `~`.
+    if home is .Some(dir) && dir.len() > 1u64 {
+        if cwd == dir { return .Some("~") }
+        if cwd.starts_with("$dir/") {
+            let below = cwd[dir.len()..cwd.len()]
             return .Some(clean("~$below"))
         }
     }
     .Some(clean(cwd))
+}
+
+/// A program's title as we keep it, or none when nothing of it shows.
+priv fn kept_title(text: str) -> Option<str> {
+    let title = clean(text)
+    if title.is_empty() { return .None }
+    .Some(title)
+}
+
+/// The home directory, when Rex knows it.
+priv fn kept_home(home: str) -> Option<str> {
+    if home.is_empty() { return .None }
+    .Some(home.clone())
 }
 
 /// Leaves out control characters and line breaks, and cuts a very long text.
@@ -232,7 +246,7 @@ priv fn Names.take_news(mut n: Names, mut rex: brex.rex.Control, now: u64) {
         let at = Names.find(n, item.block_id) ?? continue
         match item.news {
             .Title(reply) => {
-                n.terminals[at].facts.title = clean(reply.title)
+                n.terminals[at].facts.title = kept_title(reply.title)
                 n.terminals[at].facts.owner = reply.owner.clone()
             }
             .Processes { foreground, ancestors } => {
@@ -261,11 +275,11 @@ priv fn asked_facts(mut rex: brex.rex.Control, session: str, block_id: str) -> O
         let title = rex.title(session, block_id)?
         let processes = rex.processes(session, block_id)?
         .Some(Facts {
-            title: clean(title.title),
+            title: kept_title(title.title),
             owner: title.owner.clone(),
             foreground: processes.foreground.clone(),
             ancestors: processes.ancestors ?? [],
-            home: processes.home.clone(),
+            home: kept_home(processes.home),
         })
     } catch {
         brex.rex.Error.Refused { .. } => .None,
@@ -290,7 +304,7 @@ priv fn editor() -> brex.rex.Process {
 }
 
 priv fn editing(title: str, owner: Option<brex.rex.Owner>) -> Facts {
-    Facts { title: title.clone(), owner: owner.clone(), foreground: .Some(editor()), ancestors: [shell(10u64)], home: "/home/u" }
+    Facts { title: kept_title(title), owner: owner.clone(), foreground: .Some(editor()), ancestors: [shell(10u64)], home: .Some("/home/u") }
 }
 
 test "a user's label wins over the title, the program and the number" {
@@ -309,9 +323,9 @@ test "a title wins over the program, and the program over the number" {
 
 test "a program is named by its script, else its first argument, else its name, without path or dash" {
     let home: Option<str> = .Some("~")
-    let at_prompt = Facts { foreground: .Some(shell(10u64)), home: "/home/u" }
+    let at_prompt = Facts { foreground: .Some(shell(10u64)), home: .Some("/home/u") }
     assert choose(.None, .Some(at_prompt), 1u64) == TabName.Program { program: "zsh", folder: home }
-    let script = Facts { foreground: .Some(brex.rex.Process { name: "node", argv0: .Some("node"), script: .Some("/usr/lib/pi/cli.js"), cwd: .Some("/home/uma") }), home: "/home/u" }
+    let script = Facts { foreground: .Some(brex.rex.Process { name: "node", argv0: .Some("node"), script: .Some("/usr/lib/pi/cli.js"), cwd: .Some("/home/uma") }), home: .Some("/home/u") }
     assert choose(.None, .Some(script), 1u64).text() == "cli.js /home/uma"
     let bare = Facts { foreground: .Some(brex.rex.Process { name: "top" }) }
     assert choose(.None, .Some(bare), 1u64).text() == "top"
