@@ -8,8 +8,9 @@ session runs out of tabs. The question is a panel over the dimmed session with w
 ## Sub-features
 
 - `confirm-never`, the default, closes at once.
-- `confirm-automatic` asks when a program other than a shell runs in what would close, or brex
-  doesn't know yet what runs there.
+- `confirm-automatic` asks when a program other than a shell runs in what would close, a shell
+  runs a script or a `-c` command there (read from `/proc`), or brex doesn't know yet what runs
+  there. A shell at its prompt, nested ones included, closes at once.
 - `confirm-always` asks every time.
 - `confirm-answer` takes Enter for the chosen button (at first Close), Escape, the arrows, Tab and
   clicks; a click outside the panel cancels.

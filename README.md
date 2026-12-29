@@ -75,8 +75,10 @@ shows in every open brex window within about a second.
 | `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"never"` |
 | `last_tab` | `"close_session"` removes a session that runs out of tabs, `"keep_session"` gives it a new one | `"close_session"` |
 
-`"automatic"` asks when a program other than the shell runs in what would close. A terminal
-whose program brex doesn't know yet counts as running one. The question takes Enter for the
+`"automatic"` asks when a program other than the shell runs in what would close. A shell
+running a script or a `-c` command counts as one too: brex reads that from `/proc`, so it only
+tells on Linux, with the Rex server on the same machine. A terminal whose program brex doesn't
+know yet counts as running one. The question takes Enter for the
 chosen button, at first Close, and Escape to cancel; the arrows and Tab move between the buttons,
 and a click outside the panel cancels. brex doesn't ask when a program ends by itself or when
 another client closes something.

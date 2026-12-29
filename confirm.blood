@@ -57,22 +57,25 @@ pub struct Question {
     priv chosen: Choice = .Close,
     /// Whether it has changed since it was drawn.
     pub dirty: bool = true,
-    priv drawn_in: Option<brex.theme.Colors> = .None,
+    /// The colors and the look it was last drawn in.
+    priv drawn_in: Option<(brex.theme.Colors, brex.look.Density)> = .None,
 }
 
 pub fn Question.new(move target: Target, move programs: Vec<str>) -> Question {
     Question { target, programs }
 }
 
-/// Whether the question or the colors changed since it was last drawn.
-pub fn Question.stale(q: Question, colors: brex.theme.Colors) -> bool {
-    q.dirty || q.drawn_in is .Some(last) && last != colors
+/// Whether the question, the colors or the look changed since it was last drawn.
+pub fn Question.stale(q: Question, colors: brex.theme.Colors, density: brex.look.Density) -> bool {
+    if q.dirty { return true }
+    let (last_colors, last_density) = q.drawn_in.clone() ?? return false
+    last_colors != colors || last_density != density
 }
 
-/// Notes that it is on screen in `colors`.
-pub fn Question.drawn(mut q: Question, colors: brex.theme.Colors) {
+/// Notes that it is on screen in `colors` and `density`.
+pub fn Question.drawn(mut q: Question, colors: brex.theme.Colors, density: brex.look.Density) {
     q.dirty = false
-    q.drawn_in = .Some(colors.clone())
+    q.drawn_in = .Some((colors.clone(), density))
 }
 
 /// Takes one event from the app window, of `window` points. Returns the answer, once given.
@@ -92,7 +95,9 @@ pub fn Question.feed(mut q: Question, event: brex.input.Event, density: brex.loo
 /// Enter presses the chosen button, Escape cancels, and the arrows and Tab move between them.
 priv fn feed_key(mut q: Question, event: ui.engine.HostEvent) -> Option<Choice> {
     let chord = (event.mods & (brex.keys.BIT_CTRL | brex.keys.BIT_ALT | brex.keys.BIT_SUPER)) != 0u32
-    if chord { return .None }
+    // A key that repeats may have been held since before the question was asked.
+    let held = (event.mods & ui.engine.MOD_REPEAT) != 0u32
+    if chord || held { return .None }
 
     let key = event.a
     if key == ui.engine.HOST_KEY_ESCAPE { return .Some(.Cancel) }
@@ -150,12 +155,15 @@ priv fn place(q: Question, density: brex.look.Density, window: (f32, f32)) -> Pl
     let y = std.num.max(0.0, std.num.min(below_bar, window.1 - height))
 
     let button_y = y + height - brex.look.BORDER - sizes.field_margin - sizes.row_h
-    let close_x = x + width - brex.look.BORDER - sizes.field_margin - sizes.button_w
-    let cancel_x = close_x - sizes.field_margin - sizes.button_w
+    // The buttons share what the margins leave, up to their usual width.
+    let share = (width - brex.look.BORDER * 2.0 - sizes.field_margin * 3.0) / 2.0
+    let button_w = std.num.max(0.0, std.num.min(sizes.button_w, share))
+    let close_x = x + width - brex.look.BORDER - sizes.field_margin - button_w
+    let cancel_x = close_x - sizes.field_margin - button_w
     Place {
         panel: ui.Rect.new(x, y, width, height),
-        cancel: ui.Rect.new(cancel_x, button_y, sizes.button_w, sizes.row_h),
-        close: ui.Rect.new(close_x, button_y, sizes.button_w, sizes.row_h),
+        cancel: ui.Rect.new(cancel_x, button_y, button_w, sizes.row_h),
+        close: ui.Rect.new(close_x, button_y, button_w, sizes.row_h),
         named,
         more,
     }
@@ -213,21 +221,21 @@ pub fn draw<Msg>(q: Question, density: brex.look.Density, window: (f32, f32), co
                     let left = at.cancel.x - at.panel.x - brex.look.BORDER
                     v.spacer("brex_confirm_before", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: sizes.row_h })
                     let cancel = if q.chosen is .Cancel { st.chosen } else { button_style }
-                    v.row("brex_confirm_cancel", button_box(sizes, cancel), { mut v => label("Cancel", st, mut v) })
+                    v.row("brex_confirm_cancel", button_box(at.cancel, cancel), { mut v => label("Cancel", st, mut v) })
                     v.spacer("brex_confirm_between", ui.Sizing.Fixed { pt: sizes.field_margin }, ui.Sizing.Fixed { pt: sizes.row_h })
                     let close = if q.chosen is .Close { st.chosen } else { button_style }
-                    v.row("brex_confirm_close", button_box(sizes, close), { mut v => label("Close", st, mut v) })
+                    v.row("brex_confirm_close", button_box(at.close, close), { mut v => label("Close", st, mut v) })
                 })
             })
         })
     })
 }
 
-priv fn button_box(sizes: brex.look.Picker, style: ui.StyleId) -> ui.Box {
+priv fn button_box(rect: ui.Rect, style: ui.StyleId) -> ui.Box {
     ui.Box {
         style,
-        w: ui.Sizing.Fixed { pt: sizes.button_w },
-        h: ui.Sizing.Fixed { pt: sizes.row_h },
+        w: ui.Sizing.Fixed { pt: rect.w },
+        h: ui.Sizing.Fixed { pt: rect.h },
         align: ui.Align.Center,
     }
 }
@@ -241,6 +249,13 @@ priv fn label<Msg>(text: str, st: brex.picker.Styles, mut v: ui.View<Msg>) {
 
 priv fn key(named: i32) -> brex.input.Event {
     brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: named, b: 0, t_ns: 0u64 })
+}
+
+/// A repeat of a key being held down.
+priv fn held_key(named: i32) -> brex.input.Event { chord_key(ui.engine.MOD_REPEAT, named) }
+
+priv fn chord_key(mods: u32, named: i32) -> brex.input.Event {
+    brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: named, b: 0, t_ns: 0u64 })
 }
 
 priv fn press_on(rect: ui.Rect) -> brex.input.Event {
@@ -276,6 +291,29 @@ test "left, right and Tab move between the buttons" {
     assert answered([left, left, right, enter]) == .Some(.Close)
     assert answered([tab, enter]) == .Some(.Cancel)
     assert answered([tab, tab, enter]) == .Some(.Close)
+}
+
+test "a key held since before the question does not answer it, and a fresh press does" {
+    let q = asking([])
+    let left = ui.engine.HOST_KEY_LEFT
+    let enter = ui.engine.HOST_KEY_ENTER
+
+    for named in [left, enter, ui.engine.HOST_KEY_ESCAPE] {
+        assert Question.feed(mut q, held_key(named), .Compact, WINDOW) is .None
+    }
+
+    assert Question.feed(mut q, key(enter), .Compact, WINDOW) == .Some(.Close)
+}
+
+test "a chord does nothing" {
+    let q = asking([])
+    for mods in [brex.keys.BIT_CTRL, brex.keys.BIT_ALT, brex.keys.BIT_SUPER] {
+        for named in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_ESCAPE, ui.engine.HOST_KEY_LEFT] {
+            assert Question.feed(mut q, chord_key(mods, named), .Compact, WINDOW) is .None
+        }
+    }
+
+    assert Question.feed(mut q, key(ui.engine.HOST_KEY_ENTER), .Compact, WINDOW) == .Some(.Close)
 }
 
 test "a click answers on a button and outside the panel, and nowhere else" {
@@ -362,6 +400,34 @@ test "the buttons are drawn where a click on them lands" {
             assert same(shown.cancel, at.cancel)
             assert same(shown.close, at.close)
         }
+    }
+}
+
+test "a narrow window narrows the buttons to keep them inside the panel's margins" {
+    provide { ui.WindowHost } {
+        let window: (f32, f32) = (240.0, 160.0)
+        for density in [brex.look.Density.Compact, .Comfortable] {
+            let q = asking(["vim"])
+            let at = place(q, density, window)
+            let margin = brex.look.BORDER + brex.look.picker(density).field_margin
+
+            assert at.cancel.x >= at.panel.x + margin
+            assert at.close.x + at.close.w <= at.panel.x + at.panel.w - margin
+            assert at.cancel.x + at.cancel.w < at.close.x
+
+            let shown = drawn(q, density, window)
+            assert same(shown.cancel, at.cancel) && same(shown.close, at.close)
+        }
+    }
+}
+
+test "a window with room for exactly its lines names every program it would" {
+    for density in [brex.look.Density.Compact, .Comfortable] {
+        let q = asking(["vim", "htop", "cargo"])
+        let exact = place(q, density, WINDOW).panel.h
+
+        let at = place(q, density, (600.0, exact))
+        assert at.named == 3u64 && at.more == 0u64
     }
 }
 

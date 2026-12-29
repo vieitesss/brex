@@ -145,9 +145,8 @@ priv fn program_names(process: brex.rex.Process) -> Vec<str> {
     let out: Vec<str> = []
     for text in [given(process.script), given(process.argv0), .Some(process.name.clone())] {
         let full = text ?? continue
-        let start = try { full.rfind("/")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
-        let base = full[start..full.len()]
-        let name = clean(if base.starts_with("-") { base[1..base.len()] } else { base })
+        let base = brex.shell.base_name(full)
+        let name = clean(if base.starts_with("-") { base[1..base.len()] } else { base[0u64..base.len()] })
         if !name.is_empty() && !out.contains(name) { out.push(move name) }
     }
     out
@@ -386,24 +385,31 @@ pub fn Names.folder(n: Names, block_id: str) -> Option<str> {
     n.terminals[at].folder.clone()
 }
 
-/// The programs a close of `block_ids` would end: each terminal's, unless it is a shell. One
-/// whose program isn't known yet counts, as an unknown one.
-pub fn Names.busy(n: Names, block_ids: [str]) -> Vec<str> {
+/// The programs a close of `block_ids` would end: each terminal's, unless it is a shell at its
+/// prompt. One whose program isn't known yet counts, as an unknown one.
+pub fn Names.busy(n: Names, block_ids: [str]) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for block_id in block_ids {
-        let program = Names.program_in(n, block_id) ?? UNKNOWN_PROGRAM
-        if !brex.icons.is_shell(program) { out.push(program.clone()) }
+        if Names.ending(n, block_id) is .Some(program) { out.push(program.clone()) }
     }
     out
 }
 
-/// The name of what runs in a terminal, when known.
-priv fn Names.program_in(n: Names, block_id: str) -> Option<str> {
-    let at = Names.find(n, block_id) ?? return .None
-    let process = n.terminals[at].facts.foreground.clone() ?? return .None
+/// What a close of this terminal would end, by name: none for a shell at its prompt.
+priv fn Names.ending(n: Names, block_id: str) -> Option<str> needs { std.sys.Fs } {
+    let unknown: Option<str> = .Some(UNKNOWN_PROGRAM)
+    let at = Names.find(n, block_id) ?? return unknown
+    let process = n.terminals[at].facts.foreground.clone() ?? return unknown
     let programs = program_names(process)
-    if programs.is_empty() { return .None }
-    .Some(programs[0u64].clone())
+    if programs.is_empty() { return unknown }
+
+    let program = programs[0u64].clone()
+    if !brex.icons.is_shell(program) { return .Some(program) }
+    match brex.shell.runs(process.pid, process.name) ?? return .None {
+        .Prompt => .None,
+        .Command => .Some(program),
+        .Script(path) => .Some(clean(brex.shell.base_name(path))),
+    }
 }
 
 /// What runs in each terminal known to run something.
@@ -721,20 +727,64 @@ test "what runs in a terminal is its program and folder, whatever title it sets"
 }
 
 test "every program but a shell counts as running, and so does a terminal not known yet" {
-    let shell_only = Facts { foreground: .Some(shell(10u64)) }
-    let script = brex.rex.Process { pid: 21u64, name: "bash", script: .Some("/home/u/build.sh") }
-    let names = Names.new()
-    names.terminals = [
-        Terminal { block_id: "shell", facts: shell_only },
-        Terminal { block_id: "editor", facts: editing("a title", .None) },
-        Terminal { block_id: "script", facts: Facts { foreground: .Some(script) } },
-        Terminal { block_id: "unasked", facts: Facts {} },
-    ]
+    provide { std.sys.MemFs } {
+        let shell_only = Facts { foreground: .Some(shell(10u64)) }
+        let script = brex.rex.Process { pid: 21u64, name: "bash", script: .Some("/home/u/build.sh") }
+        let names = Names.new()
+        names.terminals = [
+            Terminal { block_id: "shell", facts: shell_only },
+            Terminal { block_id: "editor", facts: editing("a title", .None) },
+            Terminal { block_id: "script", facts: Facts { foreground: .Some(script) } },
+            Terminal { block_id: "unasked", facts: Facts {} },
+        ]
 
-    assert Names.busy(names, ["shell"]).is_empty()
-    assert Names.busy(names, ["shell", "editor", "script"]) == ["nvim", "build.sh"]
-    assert Names.busy(names, ["unasked", "editor"]) == ["unknown program", "nvim"]
-    assert Names.busy(names, ["not listed"]) == ["unknown program"]
+        assert Names.busy(names, ["shell"]).is_empty()
+        assert Names.busy(names, ["shell", "editor", "script"]) == ["nvim", "build.sh"]
+        assert Names.busy(names, ["unasked", "editor"]) == ["unknown program", "nvim"]
+        assert Names.busy(names, ["not listed"]) == ["unknown program"]
+    }
+}
+
+/// A /proc with the user's brex and one process, a shell with these arguments.
+priv fn fake_proc(comm: str, uid: str, args: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self")?
+    std.sys.Fs.make_dir_all("/proc/10")?
+    std.sys.write_text("/proc/self/status", "Name:\tbrex\nUid:\t1000\t1000\t1000\t1000\n")?
+    std.sys.write_text("/proc/10/status", "Name:\t$comm\nUid:\t$uid\t$uid\t$uid\t$uid\n")?
+    std.sys.write_text("/proc/10/comm", "$comm\n")?
+    let cmdline = ""
+    for arg in args { cmdline = "$cmdline$arg\0" }
+    std.sys.write_text("/proc/10/cmdline", cmdline)?
+}
+
+test "a shell running a script or a command counts as running, one at its prompt doesn't" {
+    provide { std.sys.MemFs } {
+        let names = Names.new()
+        names.terminals = [Terminal { block_id: "a", facts: Facts { foreground: .Some(shell(10u64)) } }]
+        let name = shell(10u64).name
+
+        // Linux names a `#!` script's process after the script, cut to 15 bytes.
+        for comm in [name.clone(), "a-very-long-scr"] {
+            fake_proc(comm, "1000", ["/bin/sh", "./a-very-long-script.sh"])?
+            assert Names.busy(names, ["a"]) == ["a-very-long-script.sh"]
+        }
+
+        fake_proc(name, "1000", ["bash", "-c", "read x"])?
+        assert Names.busy(names, ["a"]).len() == 1u64
+
+        // Started through a link, such as sh to bash, it is named after the link.
+        fake_proc("sh", "1000", ["/bin/sh", "-c", "read x"])?
+        assert Names.busy(names, ["a"]).len() == 1u64
+
+        fake_proc(name, "1000", ["bash", "-l"])?
+        assert Names.busy(names, ["a"]).is_empty()
+
+        // Another program or another user's process: the pid is not the one Rex means.
+        fake_proc("other", "1000", ["bash", "run.sh"])?
+        assert Names.busy(names, ["a"]).is_empty()
+        fake_proc(name, "0", ["bash", "run.sh"])?
+        assert Names.busy(names, ["a"]).is_empty()
+    }
 }
 
 test "a terminal's folder is remembered after its program has ended" {
