@@ -30,7 +30,7 @@ To install to another directory or choose a specific release, set `BREX_PREFIX` 
 on `sh`:
 
 ```sh
-curl -fsSL https://github.com/vieitesss/brex/releases/latest/download/install.sh | BREX_PREFIX=/opt/brex BREX_VERSION=v0.1.0 sh
+curl -fsSL https://github.com/vieitesss/brex/releases/latest/download/install.sh | BREX_PREFIX=/opt/brex BREX_VERSION=v0.2.0 sh
 ```
 
 ## Use
@@ -119,20 +119,21 @@ mise run install                      # build this checkout and install it in ~/
 
 The commit hook checks the working tree, not only what is staged.
 
-brex uses a [fork of Blood](https://github.com/vieitesss/blood) (branch `linux-text-fixes-v0.0.25`) for
+brex uses a [fork of Blood](https://github.com/vieitesss/blood) (branch `linux-text-fixes-v0.0.25-emoji`) for
 Linux text fixes: missing characters come from other installed fonts, fixed-width ones first for
-terminal text, right-to-left words keep their order, and text draws at every size with bitmap fonts. To
+terminal text, right-to-left words keep their order, text draws at every size with bitmap fonts, and
+emoji draw in color from a font such as Noto Color Emoji. To
 move to a new Blood release, copy its commits onto the new tag in a new branch, push it, set the release
 in `mise.toml` and the pinned commit in `package.blood`, then run `blood pkg lock`. Keep the old branch:
 earlier brex commits pin it. brex returns to the official packages once Blood has these fixes.
 
 `tools/blood-release` says whether the newest Blood release has them: it draws text with that release's own
 code. It needs Terminess Nerd Font Mono, a Chinese font, an Arabic font and a fixed-width font with `✻`
-and `⎿`, such as Adwaita Mono. When it reports every fix, set the release in `mise.toml`, make the
+and `⎿`, such as Adwaita Mono, and a color emoji font such as Noto Color Emoji. When it reports every fix, set the release in `mise.toml`, make the
 dependencies in `package.blood` `.Blood` again, run `blood pkg lock` and `mise run check`, then delete
 the tool and these two paragraphs.
 
-To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.1.0`.
+To release, set the new version in `package.blood` and `rex.blood`, then push a tag such as `v0.2.0`.
 
 ## License
 
