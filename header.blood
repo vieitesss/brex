@@ -109,7 +109,14 @@ pub struct Pointer {
     priv over: Option<Hit> = .None,
     priv held: Option<Press> = .None,
     priv clicked: Option<Click> = .None,
+    priv moved_at: u64 = 0,
+    /// The pointer rested too long: until it moves, a header over its block isn't there.
+    priv put_away: bool = false,
 }
+
+/// How long a header over its block stays after the pointer's last move. Blood announces no
+/// pointer leaving the window, so this is also what takes the header away then.
+priv const HOVER_NS: u64 = 2_000_000_000
 
 pub fn Pointer.new() -> Pointer { Pointer {} }
 
@@ -128,6 +135,25 @@ pub fn Pointer.holds(p: Pointer, mouse: ui.Button) -> bool {
         .None => false,
     }
 }
+
+/// Notes a move of the pointer, which brings back a header that was put away.
+pub fn Pointer.moved(mut p: Pointer, now: u64) {
+    p.moved_at = now
+    p.put_away = false
+}
+
+/// When the header the pointer is on has had its time, unless it holds a press.
+pub fn Pointer.expires_at(p: Pointer) -> Option<u64> {
+    if p.over is .None || p.held is .Some(_) { return .None }
+    .Some(p.moved_at + HOVER_NS)
+}
+
+pub fn Pointer.put_away(mut p: Pointer) {
+    p.over = .None
+    p.put_away = true
+}
+
+pub fn Pointer.is_put_away(p: Pointer) -> bool { p.put_away }
 
 /// Forgets where the pointer was, as when the headers move from under it.
 pub fn Pointer.leave(mut p: Pointer) { p.over = .None }
@@ -682,6 +708,99 @@ test "a single block's header shows while the pointer is at its top, and takes t
         let report = terminal_got(mut contents)
         assert report.ends_with("\u{1b}[<0;1;1M")
     }
+}
+
+test "a single block's header goes 2 seconds after the pointer stops, and a move brings it back" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(400.0)
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let t = test_terminal("b", (8, 20))?
+        test_feed(mut t, "\u{1b}[?1000h\u{1b}[?1006h")
+        let contents = contents_showing(mut win, move t, (400.0, 160.0))
+        defer contents.close()
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert test_header_wake(mut contents, 0u64) is .None
+
+        let on: (f32, f32) = (100.0, 30.0)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, on, 1_000_000_000u64)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert test_header_buttons_drawn(scene)
+        assert test_header_wake(mut contents, 1_000_000_000u64) == .Some(2_000u64)
+
+        brex.contents.Contents.tick(mut contents, mut win, 2_999_999_999u64)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert test_header_buttons_drawn(scene)
+        brex.contents.Contents.tick(mut contents, mut win, 3_000_000_000u64)
+        assert brex.contents.Contents.needs_draw(contents)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert !test_header_buttons_drawn(scene)
+        assert test_header_wake(mut contents, 3_000_000_000u64) is .None
+
+        // What shows there now is the program's first row, and so is a click on it.
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_DOWN, on, 3_500_000_000u64)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_UP, on, 3_500_000_000u64)
+        assert terminal_got(mut contents).contains("\u{1b}[<0;")
+
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, on, 4_000_000_000u64)
+        brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+        assert test_header_buttons_drawn(scene)
+        assert test_header_wake(mut contents, 4_000_000_000u64) == .Some(2_000u64)
+    }
+}
+
+test "the loop's wait is cut short for a header that is due" {
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(400.0)
+        defer win.close()
+        // A block with no terminal yet, so that nothing else asks to be woken early.
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = test_view(1u64, "b", brex.layout.TERMINAL, ["b"])
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (400.0, 160.0), 0u64)
+        let calm = brex.terminal.LoopWait { drained: true, changed: false }
+        assert brex.contents.Contents.wait_ms(contents, false, calm, 0u64, 1_000u64) == 1_000u64
+
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, (100.0, 30.0), 1_000_000_000u64)
+        assert brex.contents.Contents.wait_ms(contents, false, calm, 2_500_000_000u64, 1_000u64) == 500u64
+    }
+}
+
+test "a single block's header stays while one of its buttons is held" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(400.0)
+        defer win.close()
+        let contents = contents_showing(mut win, test_terminal("b", (8, 20))?, (400.0, 160.0))
+        defer contents.close()
+
+        // The close button, at the end of the header under the 26 point bar.
+        let close = test_header_button(brex.terminal.Rect { x: 0.0, y: 26.0, width: 400.0, height: 20.0 }, 0u64)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, close, 0u64)
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_DOWN, close, 0u64)
+        assert test_header_wake(mut contents, 5_000_000_000u64) is .None
+        brex.contents.Contents.tick(mut contents, mut win, 5_000_000_000u64)
+        let heard = test_header_take(mut contents, mut win, ui.engine.EV_UP, close, 5_000_000_000u64)
+        assert test_header_asks(heard, "b", .Some(.Close))
+    }
+}
+
+test "the loop never wakes for a reserved header" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(300.0)
+        defer win.close()
+        let contents = test_header_contents(mut win, "vertical")?
+        defer contents.close()
+        let close = test_header_button(test_header_of(mut contents, "a"), 0u64)
+
+        let _ = test_header_take(mut contents, mut win, ui.engine.EV_MOVE, close, 0u64)
+        assert test_header_wake(mut contents, 0u64) is .None
+    }
+}
+
+/// When the blocks ask to be woken to put a header away.
+priv fn test_header_wake(mut c: brex.contents.Contents, now: u64) -> Option<u64> {
+    c.with_splits(|mut s: brex.splits.Splits| brex.splits.Splits.header_wait_ms(s, now))
 }
 
 test "under a reserved header the program's first row is just below it, and text is selected there" {

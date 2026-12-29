@@ -367,6 +367,8 @@ pub fn Splits.holds_pointer(s: Splits, button: ui.Button) -> bool {
 /// block can have it.
 pub fn Splits.header_event(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32),
     now: u64) -> brex.header.Took needs { ui.WindowHost } {
+    if event.kind == ui.engine.EV_MOVE { brex.header.Pointer.moved(mut s.headers, now) }
+
     let hit = header_hit(s, mut win, pointer)
     let before = brex.header.Pointer.over(s.headers)
     let took = brex.header.Pointer.take(mut s.headers, event.kind, ui.engine.button_from_mods(event.mods), move hit,
@@ -383,14 +385,31 @@ pub fn Splits.release_headers(mut s: Splits) {
     brex.header.Pointer.release(mut s.headers)
 }
 
+/// When the header the pointer is on is to be put away: only one that lies over its block is.
+priv fn hover_expiry(s: Splits) -> Option<u64> {
+    let .Some(over) = brex.header.Pointer.over(s.headers) else { return .None }
+    for i in 0u64..s.slots.len_linear() {
+        let shown = s.slots[i].shown
+        if shown.block_id == over.block && shown.headed { return .None }
+    }
+    brex.header.Pointer.expires_at(s.headers)
+}
+
+/// How long the loop may wait before a header is to be put away, when one is.
+pub fn Splits.header_wait_ms(s: Splits, now: u64) -> Option<u64> {
+    let .Some(at) = hover_expiry(s) else { return .None }
+    .Some(brex.tabbar.ms_until(at, now))
+}
+
 /// The header under a point, unless a block in front of it has the point. A header that lies over
-/// its block counts whether or not it is drawn yet.
+/// its block counts whether or not it is drawn yet, but not once it was put away.
 priv fn header_hit(s: Splits, mut win: ui.Window, pointer: (f32, f32)) -> Option<brex.header.Hit>
     needs { ui.WindowHost } {
     let (x, y) = pointer
     for i in 0u64..s.slots.len_linear() {
         let shown = s.slots[i].shown
-        if shown.header is .Some(header) && inside(header.rect, x, y) {
+        let there = shown.headed || !brex.header.Pointer.is_put_away(s.headers)
+        if shown.header is .Some(header) && there && inside(header.rect, x, y) {
             let part = brex.header.part_at(mut win, header, shown, running_in(s.running, shown.block_id), x, y)
             return .Some(brex.header.Hit { block: shown.block_id.clone(), part })
         }
@@ -694,9 +713,15 @@ pub fn Splits.type_queued(mut s: Splits, mut rex: brex.rex.Control) -> Vec<LoadR
     })?
 }
 
-/// Runs every shown terminal's timers after a batch of input.
+/// Runs every shown terminal's timers after a batch of input, and puts away a header the pointer
+/// has rested on too long.
 pub fn Splits.tick(mut s: Splits, mut win: ui.Window, now: u64) needs { ui.WindowHost } {
     each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.tick(mut t, mut win, now))
+
+    let .Some(at) = hover_expiry(s) else { return }
+    if now < at { return }
+    brex.header.Pointer.put_away(mut s.headers)
+    s.dirty = true
 }
 
 /// Whether any shown terminal still has unsent keys.
