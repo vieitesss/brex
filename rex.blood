@@ -1300,6 +1300,47 @@ priv fn test_replies(messages: Vec<str>) -> (Control, std.os.Fd) needs { std.sys
     (c, move server)
 }
 
+/// Test-only: a session as Rex describes it before it has any window.
+priv fn test_session(revision: u64, session_id: str, label: str) -> SessionView {
+    SessionView { revision, session_id: .Some(session_id.clone()), label: label.clone(), windows: .Some([]) }
+}
+
+/// Test-only: session "s" on its one window, "w1", holding `layers`. An empty `focus` focuses nothing.
+priv fn test_layers_view(revision: u64, focus: str, layers: Vec<Layer>) -> SessionView {
+    let focused: Option<str> = if focus.is_empty() { .None } else { .Some(focus.clone()) }
+
+    let view = test_session(revision, "s", "dev")
+    view.active_window_id = .Some("w1")
+    view.windows = .Some([Window { window_id: "w1", label: "work", focused_block_id: focused, layers: .Some(layers.clone()) }])
+    view
+}
+
+/// Test-only: `test_layers_view` with one tiled layer of blocks.
+priv fn view_of(revision: u64, focus: str, creator: str, ids: [str]) -> SessionView {
+    test_layers_view(revision, focus, [test_tiled(creator, ids)])
+}
+
+priv fn test_tiled(creator: str, ids: [str]) -> Layer {
+    let blocks: Vec<Block> = []
+    for id in ids { blocks.push(Block { block_id: .Some(id.clone()), creator_name: creator.clone() }) }
+
+    Layer { layer_id: .Some("l1"), kind: "tiled", state: "normal", blocks: .Some(move blocks) }
+}
+
+priv fn test_leaf(id: str) -> Layout {
+    Layout { rect: [0.0, 0.0, 1.0, 1.0], block_id: .Some(id.clone()) }
+}
+
+priv fn test_split(direction: str, ratio: f32, move before: Layout, move after: Layout) -> Layout {
+    Layout {
+        rect: [0.0, 0.0, 1.0, 1.0],
+        split: .Some(Split { split_id: "split", direction: direction.clone(), ratio, before: move before, after: move after }),
+    }
+}
+
+/// Test-only: the text of Rex's reply that describes `view`.
+priv fn test_reply(view: SessionView) -> str { std.json.encode(view) }
+
 priv fn ok(id: u64, payload: str) -> str {
     "{\"type\":\"response\",\"id\":\"${id}\",\"payload\":${payload}}"
 }
@@ -1972,7 +2013,7 @@ test "switching sessions with a window attaches, focuses it, and releases the ol
 
 test "switching sessions without a window still releases the old one" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let target = test_reply(test_session(2, "t", "work"))
         let (c, server) = test_replies([
             ok(1, "{\"view\":${target}}"),
             ok(2, "{}"),
@@ -1995,7 +2036,7 @@ test "switching sessions without a window still releases the old one" {
 
 test "opening a first session attaches without releasing anything" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let target = test_reply(test_session(2, "t", "work"))
         let (c, server) = test_replies([ok(1, "{\"view\":${target}}")])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
@@ -2040,7 +2081,7 @@ test "a switch refused at attach keeps the old session and its events" {
 
 test "a switch missing its window keeps old events arriving during it" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let target = test_reply(test_session(2, "t", "work"))
         let (c, server) = test_replies([
             session_event("s", 6),
             session_event("t", 7),
@@ -2129,7 +2170,7 @@ test "switching by window name focuses it and rereads the view" {
 
 test "a switch missing a named window rolls back an existing old session" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let target = test_reply(test_session(2, "t", "work"))
         let (c, server) = test_replies([
             ok(1, "{\"view\":${target}}"),
             ok(2, "{}"),
@@ -2157,7 +2198,7 @@ test "a switch missing a named window rolls back an existing old session" {
 
 test "switching with a call replies before releasing the old session" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let target = test_reply(test_session(2, "t", "work"))
         let (c, server) = test_replies([
             ok(1, "{\"view\":${target}}"),
             ok(3, "{}"),
@@ -2201,7 +2242,7 @@ test "a refused switch with a call replies with the refusal and keeps the old se
 test "releasing an old session that is already gone is not an error" {
     for code in ["not_found", "session_not_found"] {
         provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
-            let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+            let target = test_reply(test_session(2, "t", "work"))
             let (c, server) = test_replies([
                 ok(1, "{\"view\":${target}}"),
                 failed(2, code, "already gone"),
@@ -2266,7 +2307,7 @@ test "news of blocks is taken only for the followed session" {
 
 test "a finished switch leaves no news of the old session" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
-        let target = "{\"revision\":2,\"session_id\":\"t\",\"label\":\"work\",\"active_window_id\":null,\"windows\":[]}"
+        let target = test_reply(test_session(2, "t", "work"))
         let (c, server) = test_replies([
             title_event("before", "a"),
             title_event_of("t", "new", "b"),
