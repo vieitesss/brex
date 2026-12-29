@@ -85,8 +85,11 @@ Preconditions:
 - Tabs have one width for all, at most 220 points, and start from the left beside the session's
   name. In session `alpha` in compact density the first starts near x 84, and with three tabs they
   end near x 304, 524 and 744. Past the last tab the bar does nothing when clicked.
-- With many tabs they shrink to 72 points, then scroll. At that width only a letter of the name
-  shows beside the icon, or just `…` in comfortable.
+- With many tabs they shrink to 110 points (119 in comfortable), then scroll. At that width some
+  seven characters of the name show beside the icon, such as `notes r…`. At 1200 points wide, about
+  ten tabs show at once.
+- Tab names are drawn in the UI font. Accents, symbols and Chinese draw; emoji show as empty boxes,
+  in the terminal too.
 - Ending the last tab's program (or closing it) destroys the session in Rex when no detached block remains, and the window moves to another session instead of the picker. It opens the latest session shown earlier in this window that Rex still has, else the session after the ended one in Rex's order wrapping around, else a new session named by Rex. A session that ended leaves the window's visit order even if Rex still has a detached block. The picker returns only when brex created that session within two seconds, the picker was already open, or creating a session was refused.
 - Keys, text, and paste typed as brex opens the next session by itself are thrown away until the new session is on screen plus 300 ms. A key held through the change does not repeat into the new session, and releasing it leaves no modifier stuck. Resize, focus, closing the window, and the pointer still work during that time. User switches and the picker are unchanged.
 - Focus is shared by every client of the session. Another client, `$d rex` included, can move it.
