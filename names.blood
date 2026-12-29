@@ -288,6 +288,7 @@ priv fn breaks_line(cp: u32) -> bool {
 priv struct Terminal {
     block_id: str,
     facts: Facts,
+    folder: Option<str> = .None, // the last directory its program was seen in
     asked: bool = false,
 }
 
@@ -327,7 +328,12 @@ pub fn Names.follow(mut n: Names, view: brex.rex.SessionView) {
     let kept: Vec<Terminal> = []
     for block_id in brex.layout.terminal_ids(view) {
         let terminal = match Names.find(n, block_id) {
-            .Some(at) => Terminal { block_id: block_id.clone(), facts: n.terminals[at].facts.clone(), asked: n.terminals[at].asked },
+            .Some(at) => Terminal {
+                block_id: block_id.clone(),
+                facts: n.terminals[at].facts.clone(),
+                folder: n.terminals[at].folder.clone(),
+                asked: n.terminals[at].asked,
+            },
             .None => Terminal { block_id: block_id.clone(), facts: Facts {} },
         }
         kept.push(move terminal)
@@ -367,6 +373,17 @@ priv fn Names.queue_focused(mut n: Names, window: brex.rex.Window) {
 priv fn Names.queue(mut n: Names, block_id: str) {
     let at = Names.find(n, block_id) ?? return
     if !n.terminals[at].asked { n.unasked.push(block_id.clone()) }
+}
+
+priv fn note_folder(mut terminal: Terminal) {
+    let process = terminal.facts.foreground.clone() ?? return
+    if given(process.cwd) is .Some(cwd) { terminal.folder = .Some(cwd.clone()) }
+}
+
+/// The directory a terminal's program was last seen in, also once it has ended.
+pub fn Names.folder(n: Names, block_id: str) -> Option<str> {
+    let at = Names.find(n, block_id) ?? return .None
+    n.terminals[at].folder.clone()
 }
 
 /// The programs a close of `block_ids` would end: each terminal's, unless it is a shell. One
@@ -559,6 +576,7 @@ priv fn Names.apply(mut n: Names, item: brex.rex.BlockNews) {
         .Processes { foreground, ancestors } => {
             n.terminals[at].facts.foreground = foreground.clone()
             n.terminals[at].facts.ancestors = ancestors.clone()
+            note_folder(mut n.terminals[at])
         }
         .Status { id, record } => put_record(mut n.terminals[at].facts.records, id, record)
     }
@@ -581,6 +599,7 @@ priv fn Names.ask(mut n: Names, mut rex: brex.rex.Control, session: str, block_i
     let at = Names.find(n, block_id) ?? return
     n.terminals[at].asked = true
     n.terminals[at].facts = asked_facts(mut rex, session, block_id)? ?? return
+    note_folder(mut n.terminals[at])
 }
 
 /// What Rex says about a terminal now, or none when it refuses, as for one just closed.
@@ -716,6 +735,19 @@ test "every program but a shell counts as running, and so does a terminal not kn
     assert Names.busy(names, ["shell", "editor", "script"]) == ["nvim", "build.sh"]
     assert Names.busy(names, ["unasked", "editor"]) == ["unknown program", "nvim"]
     assert Names.busy(names, ["not listed"]) == ["unknown program"]
+}
+
+test "a terminal's folder is remembered after its program has ended" {
+    let names = Names.new()
+    names.terminals = [Terminal { block_id: "a", facts: Facts {} }]
+    assert Names.folder(names, "a") is .None
+
+    Names.apply(mut names, brex.rex.BlockNews { block_id: "a", news: .Processes { foreground: .Some(editor()), ancestors: [] } })
+    Names.apply(mut names, brex.rex.BlockNews { block_id: "a", news: .Processes { foreground: .None, ancestors: [] } })
+    Names.follow(mut names, one_tab("", ["a"]))
+
+    assert Names.folder(names, "a") == .Some("/home/u/code/app")
+    assert Names.folder(names, "not listed") is .None
 }
 
 test "a title left behind by a program that ended doesn't name the tab" {

@@ -4,7 +4,7 @@ namespace brex.window
 pub const FRAME_NS: u64 = 8_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 priv const MAX_WAIT_MS: u64 = 1_000
-priv const CREATED_EMPTY_NS: u64 = 2_000_000_000
+priv const SHORT_LIVED_NS: u64 = 2_000_000_000
 /// A key typed as one session ends can reach the next before the user notices. Wait about the
 /// time a person needs to notice after the new session is shown before accepting keys.
 priv const AUTO_OPEN_QUIET_NS: u64 = 300_000_000
@@ -38,7 +38,7 @@ priv fn open_first_tab(mut rex: brex.rex.Control, session: str, view: brex.rex.S
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let windows = view.windows ?? []
     if !windows.is_empty() { return view.clone() }
-    rex.new_window(session, brex.actions.shell_layout(.None))?
+    rex.new_window(session, brex.actions.shell_layout(.None), .None)?
     return rex.view(session)?
 }
 
@@ -125,6 +125,7 @@ priv fn run_session_next(session: str, session_label: str, path: str, mut win: u
         view: view.clone(),
         shown: "",
         after_end,
+        created_at,
     }
     let overlay: Option<brex.session_picker.OpenPicker> = .None
     let outcome = try {
@@ -220,6 +221,11 @@ priv enum AfterEnd {
     Refused { action: str, code: str, message: str },
 }
 
+/// Whether what brex saw open at `since` has lived too short to be worth opening again.
+pub fn short_lived(since: Option<u64>, now: u64) -> bool {
+    since is .Some(at) && now >= at && now - at < SHORT_LIVED_NS
+}
+
 /// Removes the session when it has no block left, then opens another session, or returns to the
 /// picker when one is open, when a session brex made just ended, or when creating is refused.
 priv fn leave_session(mut win: ui.Window, mut rex: brex.rex.Control,
@@ -237,7 +243,7 @@ priv fn leave_session(mut win: ui.Window, mut rex: brex.rex.Control,
         false
     }
     let now = std.sys.Clock.now()
-    let quick = emptied && created_at is .Some(at) && now >= at && now - at < CREATED_EMPTY_NS
+    let quick = emptied && short_lived(created_at, now)
     let stay_picker = overlay is .Some(_) || quick
 
     let sessions: Vec<brex.rex.Session> = if stay_picker {
@@ -679,6 +685,7 @@ priv fn arrange_session(mut contents: brex.contents.Contents, settings: brex.set
     view: brex.rex.SessionView, mut win: ui.Window, window: (f32, f32), covered: bool, now: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     brex.contents.Contents.set_confirm_close(mut contents, settings.confirm_close)
+    brex.contents.Contents.set_last_tab(mut contents, settings.last_tab)
     brex.contents.Contents.set_tab_names(mut contents, settings.tab_names, view)
     brex.contents.Contents.set_look(mut contents, settings.look, view, mut win, window, covered, now)
 }
@@ -1174,7 +1181,7 @@ priv fn change_font_size(mut live: brex.live.Live, mut win: ui.Window, mut input
 priv fn focus_clicked_block(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex.rex.Control, input: Input,
     block: str, event: ui.engine.HostEvent, now: u64,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt) -> SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let keep_press = true
     try {
@@ -2781,6 +2788,120 @@ test "under the question the programs' output keeps arriving, keys stay back and
         assert brex.window.wait_ms(live, true, false, std.sys.Clock.now()) == brex.window.MAX_WAIT_MS
         assert brex.window.wait_ms(live, false, false, std.sys.Clock.now()) == 0u64
     }
+}
+
+/// A session whose only tab is `b1`, with keep_session on, against a server that answers `replies`.
+priv fn kept_session(mut win: ui.Window, replies: Vec<str>, created_at: Option<u64>)
+    -> (brex.live.Live, brex.rex.Control, std.os.Fd, std.os.Fd)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Unix } fails { brex.rex.Error, std.sys.IoError } {
+    let (c, server) = test_replies(replies)?
+    errdefer c.close()
+    errdefer std.sys.Net.close_quiet(move server)
+    let (t, peer) = pass_terminal("b1", (24, 80))?
+    let state = brex.live.SessionState {
+        path: "/work",
+        session: "s",
+        label: "dev",
+        view: test_view(1u64, "b1", brex.layout.TERMINAL, ["b1"]),
+        shown: "",
+        created_at,
+    }
+    let live = live_of(mut win, move state, move t, (300.0, 160.0))
+    brex.contents.Contents.set_last_tab(mut live.contents, .KeepSession)
+    (move live, move c, move server, move peer)
+}
+
+/// A view with no tab left.
+priv fn emptied(revision: u64) -> str {
+    test_reply(test_view(revision, "x", brex.layout.TERMINAL, []))
+}
+
+test "with keep_session, a session out of tabs gets one in the closed tab's folder, asked for once per emptying" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let win = ui.Window.open(300.0, 160.0, "keep", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512u64, 300.0, 160.0)
+        defer scene.close()
+        let (live, c, server, peer) = kept_session(mut win, [
+            ok(1, "{\"title\":\"\"}"),
+            ok(2, "{\"foreground\":{\"pid\":7,\"name\":\"zsh\",\"cwd\":\"/home/u/app\"},\"home\":\"/home/u\"}"),
+            ok(3, "{\"records\":[]}"),
+            ok(4, emptied(2u64)),
+            ok(5, "{}"),
+            ok(6, test_reply(test_view(3u64, "b2", brex.layout.TERMINAL, ["b2"]))),
+        ], .None)?
+        defer std.sys.Net.close_quiet(move server)
+        defer std.sys.Net.close_quiet(move peer)
+        defer c.close()
+        defer live.close()
+        let input = brex.window.Input.new((300.0, 160.0))
+        let _ = live.follow_view(mut win, mut c, input, test_open)?
+        brex.contents.Contents.draw(mut live.contents, test_colors(), mut win, mut scene)
+        brex.contents.Contents.read_names(mut live.contents, mut c, "s", live.state.view, 0u64)?
+
+        let outcome = live.reread_view(mut win, mut c, input, test_open)?
+
+        assert outcome is .Continue
+        assert brex.layout.total_blocks(live.state.view) == 1u64
+        let asked = serve_until(server, "session.new_window")?
+        let sent = asked[asked.len() - 1u64]
+        assert sent.contains("\"cwd\":\"/home/u/app\"")
+        assert sent.contains("\"idempotency_key\":\"brex-keep-s-2\"")
+    }
+}
+
+test "with keep_session, a new tab that ends at once ends the session as close_session does" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        // The new tab has ended by the time the view is read.
+        let (live, c, server, peer) = kept_session(mut win, [
+            ok(1, emptied(2u64)), ok(2, "{}"), ok(3, emptied(3u64)),
+        ], .None)?
+        defer std.sys.Net.close_quiet(move server)
+        defer std.sys.Net.close_quiet(move peer)
+        defer c.close()
+        defer live.close()
+        let input = brex.window.Input.new((300.0, 160.0))
+
+        let outcome = live.reread_view(mut win, mut c, input, test_open)?
+
+        assert outcome is .Emptied
+        assert c.next_id == 4u64
+    }
+}
+
+test "keep_session opens nothing in a session brex made that empties at once, or when Rex refuses" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let input = brex.window.Input.new((300.0, 160.0))
+        {
+            let (live, c, server, peer) = kept_session(mut win, [ok(1, emptied(2u64))], .Some(std.sys.Clock.now()))?
+            defer std.sys.Net.close_quiet(move server)
+            defer std.sys.Net.close_quiet(move peer)
+            defer c.close()
+            defer live.close()
+
+            assert live.reread_view(mut win, mut c, input, test_open)? is .Emptied
+            assert c.next_id == 2u64
+        }
+        let (live, c, server, peer) = kept_session(mut win, [ok(1, emptied(2u64)), failed(2, "conflict", "busy")], .None)?
+        defer std.sys.Net.close_quiet(move server)
+        defer std.sys.Net.close_quiet(move peer)
+        defer c.close()
+        defer live.close()
+
+        assert live.reread_view(mut win, mut c, input, test_open)? is .Emptied
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: session.new_window: conflict: busy\n"
+    }
+}
+
+test "a tab is short-lived for two seconds, and only one brex has seen open" {
+    assert brex.window.short_lived(.Some(10u64), 10u64)
+    assert brex.window.short_lived(.Some(10u64), 2_000_000_009u64)
+    assert !brex.window.short_lived(.Some(10u64), 2_000_000_010u64)
+    assert !brex.window.short_lived(.None, 10u64)
 }
 
 test "a click on another block sends its press once" {

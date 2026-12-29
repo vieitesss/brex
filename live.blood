@@ -10,6 +10,7 @@ pub struct SessionState {
     pub view: brex.rex.SessionView,
     pub shown: str,
     pub after_end: bool = false, // opened by brex after another session ended
+    pub created_at: Option<u64> = .None, // when brex made it
 }
 
 /// The view, shown blocks, and watches, followed together by one session's loop. Only this
@@ -22,6 +23,7 @@ pub struct Live {
     priv watches: Watches,
     priv refused: Vec<str> = [], // blocks left empty until the view changes
     priv followed: Option<u64> = .None, // the view revision `refused` belongs to
+    priv kept_at: Option<u64> = .None, // when brex last opened a tab to keep the session
 }
 
 pub fn Live.new(move state: SessionState) -> Live {
@@ -99,12 +101,54 @@ priv fn drop_question_of_ended(mut live: Live) {
     }
 }
 
+/// What closing the last tab does.
+@derive(Copy, Eq)
+pub enum LastTab { CloseSession, KeepSession }
+
+/// Gives a session that ran out of tabs a new one, in the folder of the tab that closed, when the
+/// settings keep it. Returns `.Continue` once the view has been read again, and `.Emptied` when
+/// the session is to be left.
+priv fn keep_session(mut live: Live, mut rex: brex.rex.Control) -> brex.window.SessionOutcome
+    needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { brex.rex.Error } {
+    if !brex.contents.Contents.keeps_session(live.contents) { return .Emptied }
+
+    // A tab that lived this short says its shell ends at once: another would too.
+    let now = std.sys.Clock.now()
+    if brex.window.short_lived(live.kept_at, now) || brex.window.short_lived(live.state.created_at, now) {
+        return .Emptied
+    }
+
+    // Each app window on the session sees the same emptied view, so Rex opens one tab for them all.
+    let key = "brex-keep-${live.state.session}-${live.state.view.revision}"
+    let layout = brex.actions.shell_layout(brex.contents.Contents.last_folder(live.contents))
+    try {
+        rex.new_window(live.state.session, layout, .Some(key))?
+    } catch {
+        brex.rex.Error.Refused { code, message } => {
+            let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
+            std.sys.Stdio.eprintln("brex: session.new_window: $detail")
+            return .Emptied
+        }
+        e => fail e,
+    }
+    live.kept_at = .Some(now)
+
+    match read_view(mut rex, live.state.session)? {
+        .Some(seen) => {
+            live.state.view = seen
+            .Continue
+        }
+        .None => .Gone,
+    }
+}
+
 /// Follows the view: ends when it has no blocks, opens blocks new to the active tab, keeps the
 /// rest, and watches the new descriptors. A refused block stays empty until the view changes;
 /// rereading a changed view tries again.
 pub fn Live.follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let revision = live.state.view.revision
     let changed = match live.followed {
@@ -115,7 +159,12 @@ pub fn Live.follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Co
 
     let again = true
     while again {
-        if brex.layout.total_blocks(live.state.view) == 0u64 { return .Emptied }
+        if brex.layout.total_blocks(live.state.view) == 0u64 {
+            match keep_session(mut live, mut rex)? {
+                .Continue => continue,
+                outcome => return outcome,
+            }
+        }
 
         // The name goes in before the tabs: the other order can scroll the strip too far.
         update_name(live.state, mut win, mut live.contents)
@@ -161,7 +210,7 @@ pub fn Live.follow_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Co
 /// Takes Rex's events, rereads the view once when they are newer, and follows it.
 pub fn Live.catch_up(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     live.state.view = match sync_events(mut rex, live.state.session, live.state.view)? {
         .Some(seen) => seen,
@@ -193,7 +242,7 @@ priv fn sync_events(mut rex: brex.rex.Control, session: str, view: brex.rex.Sess
 /// Rereads the view, after something changed it, and follows it.
 pub fn Live.reread_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     match read_view(mut rex, live.state.session)? {
         .None => .Gone,
@@ -209,7 +258,7 @@ pub fn Live.reread_view(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Co
 pub fn Live.send_typed(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
     now: u64,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let step = if live.overlay is .Some(_) {
         type_splits(mut live.contents, live.state.session, mut rex)?
@@ -228,7 +277,7 @@ pub fn Live.send_typed(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Con
 priv fn refresh_splits(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Control, input: brex.window.Input,
     move seen: brex.rex.SessionView, move blocks: Vec<str>,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> Attempt) -> brex.window.SessionOutcome
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     live.state.view = seen
     match live.follow_view(mut win, mut rex, input, open)? {
@@ -678,7 +727,7 @@ test "a refused step 6 request maps conflict, session loss, and other errors" {
 }
 
 test "sending what was typed cancels a scrollbar drag in a block whose load was refused" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let t = test_terminal("b", (4, 12))?
         let win = ui.Window.headless(.Dark)
         let state = brex.live.SessionState {
@@ -836,7 +885,7 @@ test "the session name follows the title, the program, and a switched session" {
 }
 
 test "a follow with no stream change keeps the window watches, and following after control watches the streams again" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let win = ui.Window.open(300.0, 160.0, "watches keep", .Dark, .Headless { scale: .Scale1x })
         defer win.close()
         let (c, server) = test_replies([])?
@@ -870,7 +919,7 @@ test "a follow with no stream change keeps the window watches, and following aft
 }
 
 test "a swap moves the window watches to the new stream" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
@@ -903,7 +952,7 @@ test "a swap moves the window watches to the new stream" {
 }
 
 test "a label or active tab change redraws while the terminal stays" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
@@ -940,7 +989,7 @@ test "a label or active tab change redraws while the terminal stays" {
 }
 
 test "following a swapped view opens its terminal and reveals the new active tab" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
         let labels: [str; 6] = ["t1", "t2", "t3", "t4", "t5", "t6"]
         let (c, server) = test_replies([])?
@@ -976,7 +1025,7 @@ test "following a swapped view opens its terminal and reveals the new active tab
 }
 
 test "a view that shortens the name and switches tabs scrolls only as far as the new tab needs" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let ids: [str; 6] = ["w1", "w2", "w3", "w4", "w5", "w6"]
         let labels: [str; 6] = ["t1", "t2", "t3", "t4", "t5", "t6"]
         let (c, server) = test_replies([])?
@@ -1012,7 +1061,7 @@ test "a view that shortens the name and switches tabs scrolls only as far as the
 }
 
 test "a refused block is not asked for again until the view changes" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
@@ -1041,7 +1090,7 @@ test "a refused block is not asked for again until the view changes" {
 }
 
 test "a tab whose only block is refused ends" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
@@ -1139,7 +1188,7 @@ test "any other error opening a block fails with it" {
 }
 
 test "catching up with a newer view opens the new block and keeps the others" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([ok(1, test_reply(split_view(2u64, "b1", "horizontal", ["b1", "b2"])))])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
@@ -1168,7 +1217,7 @@ test "catching up with a newer view opens the new block and keeps the others" {
 }
 
 test "a session destroyed or no longer found ends catching up, rereading, and sending" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([
             failed(1, "session_not_found", "gone"),
             failed(2, "session_not_found", "gone"),

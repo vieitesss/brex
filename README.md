@@ -73,12 +73,18 @@ shows in every open brex window within about a second.
 | `dim_splits` | `true` dims the other splits | `true` |
 | `split_headers` | `true` shows headers beside other splits, and on hover | `true` |
 | `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"never"` |
+| `last_tab` | `"close_session"` removes a session that runs out of tabs, `"keep_session"` gives it a new one | `"close_session"` |
 
 `"automatic"` asks when a program other than the shell runs in what would close. A terminal
 whose program brex doesn't know yet counts as running one. The question takes Enter for the
 chosen button, at first Close, and Escape to cancel; the arrows and Tab move between the buttons,
 and a click outside the panel cancels. brex doesn't ask when a program ends by itself or when
 another client closes something.
+
+With `"close_session"`, brex removes a session when its last tab closes and opens the one you were
+in before, or a new one. With `"keep_session"`, the session you are looking at gets a new tab in
+the folder of the tab that closed, or your home, whoever closed it. A new tab that lives under 2
+seconds ends the session as `"close_session"` does, so a broken shell can't open tabs forever.
 
 A tab name you give by hand is used whatever `tab_names` says. brex ignores a key it doesn't know.
 A bad value counts as that key's default, and brex names the line on stderr.
