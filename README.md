@@ -119,17 +119,19 @@ mise run install                      # build this checkout and install it in ~/
 
 The commit hook checks the working tree, not only what is staged.
 
-brex uses a [fork of Blood](https://github.com/vieitesss/blood) (branch `linux-text-fixes-v0.0.25-emoji`) for
+brex uses a [fork of Blood](https://github.com/vieitesss/blood) (branch `linux-text-fixes-v0.0.25-ttc`) for
 Linux text fixes: missing characters come from other installed fonts, fixed-width ones first for
-terminal text, right-to-left words keep their order, text draws at every size with bitmap fonts, and
-emoji draw in color from a font such as Noto Color Emoji. To
+terminal text, right-to-left words keep their order, text draws at every size with bitmap fonts,
+emoji draw in color from a font such as Noto Color Emoji, and a font after the first in its collection
+file (`.ttc`) can be chosen. To
 move to a new Blood release, copy its commits onto the new tag in a new branch, push it, set the release
 in `mise.toml` and the pinned commit in `package.blood`, then run `blood pkg lock`. Keep the old branch:
 earlier brex commits pin it. brex returns to the official packages once Blood has these fixes.
 
 `tools/blood-release` says whether the newest Blood release has them: it draws text with that release's own
 code. It needs Terminess Nerd Font Mono, a Chinese font, an Arabic font and a fixed-width font with `✻`
-and `⎿`, such as Adwaita Mono, and a color emoji font such as Noto Color Emoji. When it reports every fix, set the release in `mise.toml`, make the
+and `⎿`, such as Adwaita Mono, a color emoji font such as Noto Color Emoji, and a font collection such as
+Noto CJK. When it reports every fix, set the release in `mise.toml`, make the
 dependencies in `package.blood` `.Blood` again, run `blood pkg lock` and `mise run check`, then delete
 the tool and these two paragraphs.
 

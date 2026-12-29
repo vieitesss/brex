@@ -35,21 +35,31 @@ priv struct Match {
     file: str,
 }
 
+// Fontconfig holds a variable font's named instance in the high 16 bits of a face's index.
+priv const FIRST_INSTANCE: u64 = 65_536;
+
 /// One outline face of an installed family.
 priv struct Face {
     weight: f64,
     slant: f64,
     width: f64,
-    /// Where the face is in its file; only a file's first can be loaded from its path.
+    /// Where the face is in its file, as fontconfig numbers it.
     index: u64,
     file: str,
+}
+
+priv fn Face.is_instance(f: Face) -> bool { f.index >= FIRST_INSTANCE }
+
+/// The face as `Window.font` takes it: its file, with its index when it isn't the first one.
+priv fn Face.spec(f: Face) -> str {
+    if f.index == 0u64 { f.file.clone() } else { "${f.file}#${f.index}" }
 }
 
 /// The plain face when a family was chosen, and the files of the styles; a style fontconfig can't
 /// name has none.
 pub struct Styles {
-    /// The chosen family's regular file, or its name when only the window can find it; none for the
-    /// system's monospace.
+    /// The chosen family's regular face (see `Face.spec`), or its name when only the window can
+    /// find it; none for the system's monospace.
     pub plain: Option<str> = .None,
     pub bold: Option<str>,
     pub italic: Option<str>,
@@ -134,8 +144,8 @@ pub fn Listing.close(move l: Listing) needs { std.sys.Process } {
     std.sys.IoChild.abort(move child)
 }
 
-/// The names in `output` of the families a terminal can use: monospace, with a face the window
-/// can load from its file. `Listing.start` asks only for faces with letters.
+/// The names in `output` of the families a terminal can use: monospace, with a static face the
+/// window can load. `Listing.start` asks only for faces with letters.
 priv fn families(output: str) -> Vec<str> {
     let found: Vec<str> = []
     for line in output.lines() {
@@ -153,8 +163,7 @@ priv fn families(output: str) -> Vec<str> {
         if spacing < TERMINAL_SPACING { continue }
 
         let face = parse_face(rest[bar + 1u64..rest.len()].clone()) ?? continue
-        // A collection's later faces can't be loaded from the file.
-        if face.index == 0u64 && !family.is_empty() && !found.contains(family) { found.push(family) }
+        if !face.is_instance() && !family.is_empty() && !found.contains(family) { found.push(family) }
     }
     found.sort_by_key(|name: str| name.lower())
     found
@@ -167,8 +176,7 @@ priv fn family_with(lister: str, matcher: str, family: str) -> Styles needs { st
     let faces = list_faces(lister, family) ?? return by_name(family)
     if faces.is_empty() { return monospace_with(matcher) }
 
-    // A collection's later faces can't be loaded from the file.
-    let plain = nearest(faces, .None, REGULAR_WEIGHT, UPRIGHT_SLANT) ?? return matched(matcher, family)
+    let plain = nearest(faces, false, .None, REGULAR_WEIGHT, UPRIGHT_SLANT) ?? return matched(matcher, family)
 
     Styles {
         plain: .Some(plain.clone()),
@@ -193,17 +201,20 @@ priv fn matched(matcher: str, family: str) -> Styles needs { std.sys.Process } {
 priv fn style_of(faces: Vec<Face>, plain: str, heavy: bool, slanted: bool) -> Option<str> {
     let weight = if heavy { BOLD_WEIGHT } else { REGULAR_WEIGHT }
     let slant = if slanted { ITALIC_SLANT } else { UPRIGHT_SLANT }
-    let file = nearest(faces, .Some((heavy, slanted)), weight, slant)?
-    if file == plain { return .None }
-    .Some(file)
+    let kind: Option<(bool, bool)> = .Some((heavy, slanted))
+
+    // A variable font's instance only stands in for a style no static face gives.
+    let spec = nearest(faces, false, kind, weight, slant) ?? nearest(faces, true, kind, weight, slant)?
+    if spec == plain { return .None }
+    .Some(spec)
 }
 
-/// The loadable file nearest to normal width, then to `slant`, then to `weight`, among the faces
-/// that are heavy and slanted as `kind` says, or among all of them.
-priv fn nearest(faces: Vec<Face>, kind: Option<(bool, bool)>, weight: f64, slant: f64) -> Option<str> {
-    let best: Option<(f64, str)> = .None
+/// The face nearest to normal width, then to `slant`, then to `weight`, among the static faces or
+/// the named `instances`, and among those heavy and slanted as `kind` says, or all of them.
+priv fn nearest(faces: Vec<Face>, instances: bool, kind: Option<(bool, bool)>, weight: f64, slant: f64) -> Option<str> {
+    let best: Option<(f64, u64, str, str)> = .None
     for face in faces {
-        if face.index != 0u64 { continue }
+        if face.is_instance() != instances { continue }
         if kind is .Some((heavy, slanted))
             && (heavy != (face.weight >= DEMIBOLD_WEIGHT) || slanted != (face.slant > UPRIGHT_SLANT)) {
             continue
@@ -212,15 +223,16 @@ priv fn nearest(faces: Vec<Face>, kind: Option<(bool, bool)>, weight: f64, slant
         // Each difference is under 1000, so each outranks the ones after it.
         let off = (face.width - NORMAL_WIDTH).abs() * 1_000_000.0 + (face.slant - slant).abs() * 1_000.0
             + (face.weight - weight).abs()
-        // The list comes in no order, so the path settles a tie.
+        // The list comes in no order, so the face's place in its file, then the path, settle a tie.
         let better = match best {
-            .Some((least, file)) => off < least || (off == least && face.file < file),
+            .Some((least, index, file, _)) =>
+                off < least || (off == least && (face.index < index || (face.index == index && face.file < file))),
             .None => true,
         }
-        if better { best = .Some((off, face.file.clone())) }
+        if better { best = .Some((off, face.index, face.file.clone(), face.spec())) }
     }
-    let (_, file) = best?
-    .Some(file)
+    let (_, _, _, spec) = best?
+    .Some(spec)
 }
 
 /// Every outline face of `family`; none when fontconfig can't answer.
@@ -453,7 +465,14 @@ case "$3" in
     printf '80|100|100|0|True|/fonts/my-italic.ttf\n'
     printf '200|0|100|0|True|/fonts/my-bold.ttf\n'
     printf '80|0|100|0|True|/fonts/my|regular.ttf\n' ;;
-':family=Collected') printf '80|0|100|2|True|/fonts/collection.ttc\n' ;;
+':family=Collected')
+    printf '80|0|100|2|True|/fonts/c.ttc\n'
+    printf '200|0|100|196610|True|/fonts/c.ttc\n'
+    printf '210|0|100|3|True|/fonts/c.ttc\n'
+    printf '80|100|100|131074|True|/fonts/c.ttc\n' ;;
+':family=Instances')
+    printf '80|0|100|65536|True|/fonts/i.ttc\n'
+    printf '200|0|100|131072|True|/fonts/i.ttc\n' ;;
 ':family=Bitmap') printf '80|0|100|0|False|/fonts/bitmap.otb\n' ;;
 ':family=Emoji')
     # Color bitmaps are scalable to fontconfig, but have no outlines.
@@ -486,6 +505,22 @@ test "a chosen family gives its own files, and one the system lacks gives the mo
     }
 }
 
+test "a face later in a collection is named by its index, and an instance only fills a missing style" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-collection")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-match")?
+        test_fake_program(program, FAMILY_SCRIPT)?
+
+        let chosen = family_with(program, program, "Collected")
+        assert chosen.plain == .Some("/fonts/c.ttc#2")
+        // The static bold wins over an instance nearer to bold's weight.
+        assert chosen.bold == .Some("/fonts/c.ttc#3")
+        assert chosen.italic == .Some("/fonts/c.ttc#131074")
+        assert chosen.bold_italic is .None
+    }
+}
+
 test "a family with no file the window can load gives the monospace ones when a match misses it" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td = std.r#test.TempDir.with_prefix("brex-fonts-unloadable")?
@@ -493,7 +528,7 @@ test "a family with no file the window can load gives the monospace ones when a 
         let program = td.join("fc-match")?
         test_fake_program(program, FAMILY_SCRIPT)?
 
-        for family in ["Collected", "Bitmap", "Emoji"] {
+        for family in ["Instances", "Bitmap", "Emoji"] {
             let styles = family_with(program, program, family)
             assert styles.plain is .None
             assert styles.bold == .Some("/fonts/bold.ttf")
@@ -536,6 +571,7 @@ printf 'Dual\t90|80|0|100|0|True|/fonts/dual.ttf\n'
 printf 'Proportional\t|80|0|100|0|True|/fonts/p.ttf\n'
 printf 'Bitmap\t110|80|0|100|0|False|/fonts/b.otb\n'
 printf 'Collected\t100|80|0|100|2|True|/fonts/c.ttc\n'
+printf 'Instanced\t100|200|0|100|196610|True|/fonts/i.ttc\n'
 printf 'Ranges\t100|[0 210]|0|100|0|True|/fonts/v.ttf\n'
 case "$*" in
   *:charset=20-7e*) ;;
@@ -565,7 +601,7 @@ test "the monospace families the window can load are read without waiting for fc
         assert std.sys.Clock.now() - started < 100_000_000u64
 
         let .Read(families) = read_all(mut listing) else { assert false; listing.close(); return }
-        assert families == ["Alpha Mono", "Dual", "zeta Mono"]
+        assert families == ["Alpha Mono", "Collected", "Dual", "zeta Mono"]
         listing.close()
     }
 }
