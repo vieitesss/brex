@@ -903,6 +903,8 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     brex.contents.Contents.load_pictures(mut live.contents, mut win)
+    // Here rather than with the other timers, which don't run under a panel or the picker.
+    live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.step_fade(mut splits, now))
 
     let changed = brex.contents.Contents.needs_draw(live.contents) || win.has_pending_submit()
     if paneled(live) {
@@ -937,10 +939,11 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
 
 /// How long the next pass waits for input.
 priv fn wait_ms(live: brex.live.Live, drained: bool, changed: bool, now: u64) -> u64 {
-    // Under the menu or the question nothing blinks, scrolls or hovers: only output, and the fonts
-    // being read, ask for another pass.
+    // Under the menu or the question nothing blinks, scrolls or hovers: only output, a fade and the
+    // fonts being read ask for another pass.
     if paneled(live) {
-        let idle = if live.menu.wants_fonts() { FONT_POLL_MS } else { MAX_WAIT_MS }
+        let fonts = if live.menu.wants_fonts() { FONT_POLL_MS } else { MAX_WAIT_MS }
+        let idle = std.num.min(fonts, brex.contents.Contents.fade_wait_ms(live.contents, now) ?? fonts)
         return if !drained { 0u64 } else if changed { FRAME_NS / NS_PER_MS } else { idle }
     }
     brex.contents.Contents.wait_ms(live.contents, live.overlay is .Some(_),
@@ -2773,6 +2776,32 @@ priv fn named_key(named: i32) -> ui.engine.HostEvent {
 
 priv fn side_by_side(move view: SessionView) -> brex.live.SessionState {
     brex.live.SessionState { path: "/work", session: "s", label: "dev", view, shown: "" }
+}
+
+test "the draw pass moves a fade on, and the loop wakes for it under the settings menu too" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "fade", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
+        defer scene.close()
+        let state = side_by_side(split_view(1u64, "b1", "horizontal", ["b1", "b2"]))
+        let (t, peer) = pass_terminal("b1", (24, 80))?
+        defer std.sys.Net.close_quiet(move peer)
+        let live = live_of(mut win, move state, move t, (300.0, 160.0))
+        defer live.contents.close()
+        live.menu.open((300.0, 160.0))
+        let drawn_at = 0u64
+
+        let now = std.sys.Clock.now()
+        let _ = brex.contents.Contents.follow(mut live.contents, split_view(2u64, "b2", "horizontal", ["b1", "b2"]), mut win, (300.0, 160.0), now)
+        assert brex.window.wait_ms(live, true, false, now) == 16u64
+
+        // A fade that started a second ago is over by the next pass.
+        let _ = brex.contents.Contents.follow(mut live.contents, split_view(3u64, "b1", "horizontal", ["b1", "b2"]), mut win, (300.0, 160.0), now - 1_000_000_000u64)
+        let _ = brex.window.draw_pass(mut live, mut win, mut scene, mut drawn_at, test_colors(), (300.0, 160.0))
+        assert drawn_at > 0u64
+        assert brex.window.wait_ms(live, true, false, std.sys.Clock.now()) == brex.window.MAX_WAIT_MS
+    }
 }
 
 test "with confirm_close, a close by keys asks first, holds the keys back and closes what it asked about" {

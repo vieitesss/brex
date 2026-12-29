@@ -8,6 +8,10 @@ priv const UNFOCUSED_OPACITY_DARK: f32 = 0.5
 priv const UNFOCUSED_OPACITY_LIGHT: f32 = 0.83
 priv const LABEL_TINT: f32 = 0.85
 priv const POINTER_OUTSIDE: f32 = -1.0
+/// How long the highlight and the dimming take to follow the focus, and the time between the
+/// fade's frames.
+priv const FADE_NS: u64 = 180_000_000
+priv const FADE_FRAME_NS: u64 = 16_000_000
 
 priv enum Content {
     Label,
@@ -57,8 +61,20 @@ pub struct LoadRefusal {
     pub message: str,
 }
 
+/// The highlight and the dimming on their way to the split that gained the focus. A block's level
+/// says how much it looks focused, from 0 to 1.
+priv struct Fade {
+    started: u64,
+    stepped: u64,
+    /// How much of the way the last step came.
+    eased: f32 = 0.0,
+    /// The level each block had on screen when the focus moved.
+    from: Vec<(str, f32)>,
+}
+
 /// The terminals shown in the active tab.
 pub struct Splits {
+    priv fade: Option<Fade> = .None,
     priv slots: Vec<Slot> = Vec.new_linear<Slot>(),
     priv app_focused: bool = true,
     priv pending_keys: Vec<str> = [],
@@ -137,6 +153,7 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
         if s.laid_out { s.dirty = true }
         brex.header.Pointer.leave(mut s.headers)
     }
+    follow_focus(mut s, old_slots, next, now)
     s.laid_out = true
 
     let empty = std.mem.replace(mut s.slots, move next)
@@ -152,6 +169,75 @@ pub fn Splits.set_running(mut s: Splits, running: Vec<brex.names.Running>) {
     if s.running == running { return }
     s.running = running.clone()
     s.dirty = true
+}
+
+/// Starts a fade when the focus moves between the same blocks. Any other change of blocks, such as
+/// another tab or a split that opens or closes, shows its final state at once.
+priv fn follow_focus(mut s: Splits, old: Vec<Slot>, next: Vec<Slot>, now: u64) {
+    if !same_blocks(old, next) {
+        s.fade = .None
+        return
+    }
+    if focused_block(old) == focused_block(next) { return }
+
+    let from: Vec<(str, f32)> = []
+    for i in 0u64..old.len_linear() {
+        from.push((old[i].shown.block_id.clone(), level(s.fade, old[i].shown)))
+    }
+    s.fade = .Some(Fade { started: now, stepped: now, from })
+}
+
+priv fn same_blocks(old: Vec<Slot>, next: Vec<Slot>) -> bool {
+    if old.len_linear() != next.len_linear() { return false }
+    for i in 0u64..next.len_linear() {
+        if slot_index(old, next[i].shown.block_id) is .None { return false }
+    }
+    true
+}
+
+priv fn focused_block(slots: Vec<Slot>) -> Option<str> {
+    let .Some(ix) = focused_index(slots) else { return .None }
+    .Some(slots[ix].shown.block_id.clone())
+}
+
+/// How much a block looks focused: all or nothing, or on the way there during a fade.
+priv fn level(fade: Option<Fade>, shown: brex.layout.ShownBlock) -> f32 {
+    let target: f32 = if shown.focused { 1.0 } else { 0.0 }
+    let .Some(running) = fade else { return target }
+    for (block, from) in running.from {
+        if block == shown.block_id { return from + (target - from) * running.eased }
+    }
+    target
+}
+
+/// Moves a fade on to `now`, asking for a frame when one is due. It follows the clock, fast at
+/// first and then slower, so a late step lands where an earlier one would have led.
+pub fn Splits.step_fade(mut s: Splits, now: u64) {
+    let .Some(fade) = s.fade else { return }
+    if now >= fade.started + FADE_NS {
+        s.fade = .None
+        s.dirty = true
+        return
+    }
+    if now < fade.stepped + FADE_FRAME_NS { return }
+
+    let left = 1.0 - (now - fade.started).to_f32() / FADE_NS.to_f32()
+    s.fade = .Some(Fade { stepped: now, eased: 1.0 - left * left, ..fade.clone() })
+    s.dirty = true
+}
+
+/// Shows the final state of a fade at once.
+pub fn Splits.end_fade(mut s: Splits) {
+    if s.fade is .None { return }
+    s.fade = .None
+    s.dirty = true
+}
+
+/// How long the loop may wait before the next frame of a fade, while one runs.
+pub fn Splits.fade_wait_ms(s: Splits, now: u64) -> Option<u64> {
+    let .Some(fade) = s.fade else { return .None }
+    let at = std.num.min(fade.stepped + FADE_FRAME_NS, fade.started + FADE_NS)
+    .Some(brex.tabbar.ms_until(at, now))
 }
 
 /// Attaches a terminal the window opened for a shown terminal block.
@@ -282,6 +368,7 @@ pub fn Splits.set_font_size(mut s: Splits, mut win: ui.Window, size_pt: f32) nee
 /// Gives every live terminal the new colors, and asks for a frame.
 pub fn Splits.recolor(mut s: Splits, mut rex: brex.rex.Control, colors: brex.theme.Colors)
     needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    Splits.end_fade(mut s)
     for i in 0u64..s.slots.len_linear() {
         let result = with_slot(mut s, i, |mut t: brex.terminal.Terminal| {
             try brex.terminal.Terminal.recolor(mut t, mut rex, colors.clone())
@@ -501,19 +588,21 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, look: brex.look.Loo
     // A lone block has nothing to be told apart from.
     let mark = if several && look.highlight_split { theme.focus_mark(fg, bg) } else { faint }
 
-    // The focused border goes over the lines it shares, so it is drawn after the last of those.
-    let focused = focused_index(s.slots)
-    let focus_after: Option<u64> = match focused {
-        .Some(ix) => .Some(last_drawn_beside(s.slots, ix)),
-        .None => .None,
-    }
+    let lit = lit_borders(s)
 
     v.stack("brex_splits", ui.Box { style: area_style, ..ui.Box.fill() }, { mut v =>
         for n in 0u64..s.slots.len_linear() {
             let i = s.slots.len_linear() - 1u64 - n
             let slot = s.slots[i]
-            let dimmed = several && look.dim_splits && !slot.shown.focused
-            draw_slot(slot, i, top, styles, dimmed, mut v)
+            let strength = if several && look.dim_splits { level(s.fade, slot.shown) } else { 1.0 }
+            let dim: Option<ui.StyleId> = if strength <= 0.0 {
+                .Some(styles.dimmed)
+            } else if strength < 1.0 {
+                .Some(v.style(ui.Style { opacity: opacity + (1.0 - opacity) * strength, ..ui.Style.plain() }))
+            } else {
+                .None
+            }
+            draw_slot(slot, i, top, styles, dim ?? styles.plain, mut v)
             let under_pointer: Option<brex.header.Part> = match over {
                 .Some(hit) if hit.block == slot.shown.block_id => .Some(hit.part),
                 _ => .None,
@@ -524,7 +613,6 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, look: brex.look.Loo
                     _ => .None,
                 }
                 let colors = brex.header.Colors { fg, bg, line: faint }
-                let dim: Option<ui.StyleId> = if dimmed { .Some(styles.dimmed) } else { .None }
                 v.col_at("brex_header_slot", i, down_to(header.rect, top), { mut v =>
                     v.col_at("brex_header", i, sized(header.rect, styles.block), { mut v =>
                         let running = running_in(s.running, slot.shown.block_id)
@@ -536,14 +624,49 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, look: brex.look.Loo
                     })
                 })
             }
-            if slot.shown.framed && !slot.shown.focused {
+            if slot.shown.framed && !slot.shown.focused && level(s.fade, slot.shown) <= 0.0 {
                 draw_border("brex_border", i, brex.look.frame_of(slot.shown), top, faint, mut v)
             }
-            if focus_after == .Some(i) && focused is .Some(ix) && s.slots[ix].shown.framed {
-                draw_border("brex_focus_border", ix, brex.look.frame_of(s.slots[ix].shown), top, mark, mut v)
+            for border in lit {
+                if border.after != i { continue }
+                let color = ui.Color.over_srgb(faint, mark, border.level)
+                draw_border("brex_focus_border", border.ix, brex.look.frame_of(s.slots[border.ix].shown), top, color, mut v)
             }
         }
     })
+}
+
+/// A border with some of the highlight, and the block it is drawn after.
+@derive(Copy) priv struct Lit {
+    ix: u64,
+    level: f32,
+    after: u64,
+}
+
+/// The borders of the focused block and of those fading, faintest first. They go over the lines
+/// they share, so borders that meet are all drawn after the last block beside any of them.
+priv fn lit_borders(s: Splits) -> Vec<Lit> {
+    let lit: Vec<Lit> = []
+    for i in 0u64..s.slots.len_linear() {
+        let shown = s.slots[i].shown
+        let strength = level(s.fade, shown)
+        if !shown.framed || !(shown.focused || strength > 0.0) { continue }
+        lit.push(Lit { ix: i, level: strength, after: last_drawn_beside(s.slots, i) })
+    }
+
+    for _ in 0u64..lit.len() {
+        for a in 0u64..lit.len() {
+            for b in 0u64..lit.len() {
+                if shares_line(s.slots[lit[a].ix].shown, s.slots[lit[b].ix].shown) {
+                    lit[a].after = std.num.min(lit[a].after, lit[b].after)
+                }
+            }
+        }
+    }
+    lit.sort_by({ a, b =>
+        if a.level < b.level { std.Ordering.Less } else if a.level > b.level { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    lit
 }
 
 /// The front-most block that shares a line with the block at `ix`, or `ix` itself.
@@ -602,14 +725,14 @@ priv struct SlotStyles {
     plain: ui.StyleId,
 }
 
-priv fn draw_slot<Msg>(slot: Slot, i: u64, top: f32, styles: SlotStyles, dimmed: bool, mut v: ui.View<Msg>) {
+priv fn draw_slot<Msg>(slot: Slot, i: u64, top: f32, styles: SlotStyles, style: ui.StyleId, mut v: ui.View<Msg>) {
     let rect = slot.shown.rect
 
     v.col_at("brex_block_slot", i, down_to(rect, top), { mut v =>
         v.col_at("brex_block", i, sized(rect, styles.block), { mut v =>
             // Inside the block's own color, so dimming never shows what is behind the block.
             let content = ui.Box {
-                style: if dimmed { styles.dimmed } else { styles.plain },
+                style,
                 align: ui.Align.Center,
                 justify: ui.Justify.Center,
                 ..ui.Box.fill()
@@ -2545,6 +2668,7 @@ test "floating blocks draw over the tiled block with their own border" {
         focused.blocks[0].framed = true
         focused.blocks[1].framed = true
         assert s.update(mut win, focused, 0u64).len() == 0u64
+        s.step_fade(TEST_MOVE)
         let scene_focused = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
         defer scene_focused.close()
         let fb_focused = test_splits_frame(s, mut win, mut scene_focused)
@@ -2930,6 +3054,7 @@ test "the focused block's border is whole, over the shared line too, and the oth
 
         for focus in ["a", "b"] {
             assert s.update(mut win, test_splits_pair(focus, false, .Compact), 0u64).len() == 0u64
+            s.step_fade(TEST_MOVE)
             let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
             defer scene.close()
             let fb = test_splits_frame_with(s, colors.clone(), mut win, mut scene)
@@ -2948,6 +3073,7 @@ test "the focused block's border is whole, over the shared line too, and the oth
         }
 
         assert s.update(mut win, test_splits_pair("a", false, .Comfortable), 0u64).len() == 0u64
+        s.step_fade(TEST_MOVE)
         let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
         defer scene.close()
         let fb = test_splits_frame_with(s, colors.clone(), mut win, mut scene)
@@ -3023,6 +3149,190 @@ test "the highlight and the dimming of splits can each be turned off" {
         let undimmed = test_splits_frame_with(s, test_colors(), mut win, mut other, brex.look.Look { dim_splits: false })
         assert test_splits_text_alpha(other, undimmed, "beta") == 255u8
         assert test_splits_border_at(undimmed, 0.0, 24.0, 151.0, 136.0, strong) is .Some(_)
+    }
+}
+
+/// The time the focus moves in the tests of the fade, and a millisecond.
+priv const TEST_MOVE: u64 = 1_000_000_000
+priv const TEST_MS: u64 = 1_000_000
+
+/// How opaque `alpha` and `beta` are drawn, and whether the borders of `a` and `b` have the colors
+/// `left` and `right` of the way from faint to the accent.
+priv fn test_splits_fade_picture(mut s: brex.splits.Splits, mut win: ui.Window, left: f32, right: f32,
+    look: brex.look.Look = brex.look.Look {}) -> (u8, u8) needs { ui.WindowHost } {
+    let accent = ui.terminal.srgb_to_ui(ui.terminal.Srgb { r: 137u8, g: 180u8, b: 250u8 }, 1.0)
+    let colors = brex.theme.test_accent_theme(accent)
+    s.prepare_frames(mut win)
+    let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+    defer scene.close()
+    let fb = test_splits_frame_with(s, colors.clone(), mut win, mut scene, look)
+    let (fg, bg) = brex.splits.Splits.colors(s, colors)
+    let faint = ui.Color.over_srgb(bg, fg, 0.20)
+
+    let a_color = ui.Color.over_srgb(faint, accent, left)
+    let b_color = ui.Color.over_srgb(faint, accent, right)
+    // The stronger border is drawn last, so the line between them never jumps.
+    match (test_splits_border_at(fb, 0.0, 24.0, 151.0, 136.0, a_color),
+        test_splits_border_at(fb, 150.0, 24.0, 150.0, 136.0, b_color)) {
+        (.Some(a_at), .Some(b_at)) => {
+            assert left <= right || b_at < a_at
+            assert right <= left || a_at < b_at
+        }
+        (_, _) => assert false,
+    }
+    (test_splits_text_alpha(scene, fb, "alpha"), test_splits_text_alpha(scene, fb, "beta"))
+}
+
+/// Two terminals side by side, `alpha` with the focus and `beta`.
+priv fn test_splits_fade_pair(mut s: brex.splits.Splits, mut win: ui.Window)
+    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let _ = s.update(mut win, test_splits_pair("a", true, .Compact), 0u64)
+    s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+    s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+    test_splits_feed_shown(mut s, "a", "alpha")
+    test_splits_feed_shown(mut s, "b", "beta")
+}
+
+priv fn test_near(alpha: u8, wanted: u8) -> bool {
+    alpha + 3u8 >= wanted && alpha <= wanted + 3u8
+}
+
+test "a focus that moves back midway carries on from what is on screen" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        test_splits_fade_pair(mut s, mut win)?
+        let _ = s.update(mut win, test_splits_pair("b", true, .Compact), TEST_MOVE)
+        s.step_fade(TEST_MOVE + 90u64 * TEST_MS)
+
+        let _ = s.update(mut win, test_splits_pair("a", true, .Compact), TEST_MOVE + 100u64 * TEST_MS)
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 0.25, 0.75)
+        assert test_near(a, 159u8) && test_near(b, 223u8)
+
+        s.step_fade(TEST_MOVE + 190u64 * TEST_MS)
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 0.8125, 0.1875)
+        assert test_near(a, 231u8) && test_near(b, 151u8)
+
+        s.step_fade(TEST_MOVE + 280u64 * TEST_MS)
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 1.0, 0.0)
+        assert a == 255u8 && test_near(b, 127u8)
+        assert s.fade_wait_ms(TEST_MOVE + 280u64 * TEST_MS) is .None
+    }
+}
+
+test "a fade asks for a frame every 16 ms, a late step ends it, and then it asks for nothing" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        test_splits_fade_pair(mut s, mut win)?
+        assert s.fade_wait_ms(TEST_MOVE) is .None
+
+        let _ = s.update(mut win, test_splits_pair("b", true, .Compact), TEST_MOVE)
+        s.prepare_frames(mut win)
+        assert s.fade_wait_ms(TEST_MOVE) == .Some(16u64)
+        s.step_fade(TEST_MOVE + 15u64 * TEST_MS)
+        assert !s.needs_redraw()
+
+        s.step_fade(TEST_MOVE + 170u64 * TEST_MS)
+        assert s.needs_redraw()
+        // The last frame comes when the fade ends, not 16 ms after the one before.
+        assert s.fade_wait_ms(TEST_MOVE + 170u64 * TEST_MS) == .Some(10u64)
+
+        s.prepare_frames(mut win)
+        s.step_fade(TEST_MOVE + 5_000u64 * TEST_MS)
+        assert s.needs_redraw()
+        assert s.fade_wait_ms(TEST_MOVE + 5_000u64 * TEST_MS) is .None
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 0.0, 1.0)
+        assert test_near(a, 127u8) && b == 255u8
+
+        s.step_fade(TEST_MOVE + 6_000u64 * TEST_MS)
+        assert !s.needs_redraw()
+    }
+}
+
+test "opening, another tab, and a split that opens or closes show the final state at once" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let _ = s.update(mut win, test_splits_labels("a", "b", "a"), TEST_MOVE)
+        assert s.fade_wait_ms(TEST_MOVE) is .None // brex opening
+
+        let _ = s.update(mut win, test_splits_labels("c", "d", "d"), TEST_MOVE)
+        assert s.fade_wait_ms(TEST_MOVE) is .None // another tab or session
+
+        let opened = test_splits_shown([
+            test_splits_block("c", "c", false, false, test_splits_rect(0.0, 24.0, 150.0, 136.0)),
+            test_splits_block("d", "d", false, false, test_splits_rect(151.0, 24.0, 149.0, 136.0)),
+            test_splits_block("e", "e", false, true, test_splits_rect(0.0, 24.0, 10.0, 10.0)),
+        ])
+        let _ = s.update(mut win, opened, TEST_MOVE)
+        assert s.fade_wait_ms(TEST_MOVE) is .None // a split opening
+
+        let _ = s.update(mut win, test_splits_labels("c", "d", "c"), TEST_MOVE)
+        assert s.fade_wait_ms(TEST_MOVE) is .None // a split closing
+
+        // A fade under way ends when the blocks change.
+        let _ = s.update(mut win, test_splits_labels("c", "d", "d"), TEST_MOVE)
+        assert s.fade_wait_ms(TEST_MOVE) is .Some(_)
+        let _ = s.update(mut win, test_splits_labels("a", "b", "a"), TEST_MOVE)
+        assert s.fade_wait_ms(TEST_MOVE) is .None
+    }
+}
+
+/// Two labelled blocks side by side, with `focus` focused.
+priv fn test_splits_labels(first: str, second: str, focus: str) -> brex.layout.Shown {
+    test_splits_shown([
+        test_splits_block(first, first, false, focus == first, test_splits_rect(0.0, 24.0, 150.0, 136.0)),
+        test_splits_block(second, second, false, focus == second, test_splits_rect(151.0, 24.0, 149.0, 136.0)),
+    ])
+}
+
+test "a turned off highlight or dimming does not fade, the other does" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        test_splits_fade_pair(mut s, mut win)?
+        let _ = s.update(mut win, test_splits_pair("b", true, .Compact), TEST_MOVE)
+        s.step_fade(TEST_MOVE + 90u64 * TEST_MS)
+
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 0.0, 0.0, brex.look.Look { highlight_split: false })
+        assert test_near(a, 159u8) && test_near(b, 223u8)
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 0.25, 0.75, brex.look.Look { dim_splits: false })
+        assert a == 255u8 && b == 255u8
+    }
+}
+
+test "the highlight and the dimming fade from the split that loses the focus to the one that gains it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        test_splits_fade_pair(mut s, mut win)?
+
+        let _ = s.update(mut win, test_splits_pair("b", true, .Compact), TEST_MOVE)
+        s.step_fade(TEST_MOVE)
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 1.0, 0.0)
+        assert a == 255u8 && test_near(b, 127u8)
+
+        // Half the time gone, three quarters of the way there.
+        s.step_fade(TEST_MOVE + 90u64 * TEST_MS)
+        assert s.needs_redraw()
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 0.25, 0.75)
+        assert test_near(a, 159u8) && test_near(b, 223u8)
+
+        s.step_fade(TEST_MOVE + 180u64 * TEST_MS)
+        assert s.needs_redraw()
+        let (a, b) = test_splits_fade_picture(mut s, mut win, 0.0, 1.0)
+        assert test_near(a, 127u8) && b == 255u8
     }
 }
 
