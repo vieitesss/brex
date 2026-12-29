@@ -15,7 +15,8 @@ the feature. `$d` is `.agents/skills/verify-brex/scripts/drive`, run from the re
 - `$d key` takes `wtype` arguments. Release modifiers in the same command.
 - Coordinates are output points on the hidden screen, which starts at 1000x700 (the same as
   window points while the window fills it). Tab bar: 26 points tall (32 in the Comfortable density), so y 12 is on it; `+` 16 points in from the right edge.
-  Picker rows: y 60, 88, 116, and so on by 28.
+  Picker: a panel 500 points wide in the middle (520 Comfortable). On the 1000 wide screen, click at
+  x 500; rows are centred on y 98, 125, 152, and so on by 27 (Comfortable: 115, 149, 183, by 34).
 - `$d title` is the quickest check: `PROGRAM — SESSION · tab N/M · block N/M`. In the picker with no
   session open it is `brex`.
 - The commands wait briefly for the window. If a result looks one step behind, ask again before
