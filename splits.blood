@@ -267,6 +267,12 @@ pub fn Splits.redraw_drawings(mut s: Splits) {
     each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.redraw(mut t))
 }
 
+/// Gives every live terminal new faces; `set_font_size` then measures them.
+pub fn Splits.set_faces(mut s: Splits, faces: brex.terminal.StyleFaces) {
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.set_faces(mut t, faces))
+    s.dirty = true
+}
+
 /// Changes every live terminal's font size in points and makes it refit its block.
 pub fn Splits.set_font_size(mut s: Splits, mut win: ui.Window, size_pt: f32) needs { ui.WindowHost } {
     each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.set_font_size(mut t, mut win, size_pt))
@@ -438,7 +444,7 @@ pub fn Splits.presented(mut s: Splits) {
 /// Draws all shown blocks, each clipped to its own rectangle, with its border around it and
 /// those without the focus dimmed. The area starts `top` points down the window, the frame the
 /// rectangles are in.
-pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, top: f32, mut v: ui.View<Msg>) {
+pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, look: brex.look.Look, top: f32, mut v: ui.View<Msg>) {
     let (fg, bg) = Splits.colors(s, theme)
     let area_style = v.style(ui.Style { bg: .Some(bg), ..ui.Style.plain() })
     let label = ui.Color.over_srgb(bg, fg, LABEL_TINT)
@@ -457,7 +463,7 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, top: f32, mut v: ui
     let several = s.slots.len() > 1u64
     let faint = ui.Color.over_srgb(bg, fg, BORDER_FAINT)
     // A lone block has nothing to be told apart from.
-    let mark = if several { theme.focus_mark(fg, bg) } else { faint }
+    let mark = if several && look.highlight_split { theme.focus_mark(fg, bg) } else { faint }
 
     // The focused border goes over the lines it shares, so it is drawn after the last of those.
     let focused = focused_index(s.slots)
@@ -470,7 +476,7 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, top: f32, mut v: ui
         for n in 0u64..s.slots.len_linear() {
             let i = s.slots.len_linear() - 1u64 - n
             let slot = s.slots[i]
-            let dimmed = several && !slot.shown.focused
+            let dimmed = several && look.dim_splits && !slot.shown.focused
             draw_slot(slot, i, top, styles, dimmed, mut v)
             let under_pointer: Option<brex.header.Part> = match over {
                 .Some(hit) if hit.block == slot.shown.block_id => .Some(hit.part),
@@ -2335,11 +2341,12 @@ test "loading skips an ended terminal" {
 /// Where the test boards start, whatever height the bar has.
 priv const TEST_SPLITS_TOP: f32 = 24.0
 
-priv fn test_splits_app_draw(s: brex.splits.Splits, colors: brex.theme.Colors, mut v: ui.View<TestSplitsMsg>) {
+priv fn test_splits_app_draw(s: brex.splits.Splits, colors: brex.theme.Colors, mut v: ui.View<TestSplitsMsg>,
+    look: brex.look.Look = brex.look.Look {}) {
     v.col("test_splits_screen", ui.Box.fill(), { mut v =>
         v.spacer("test_splits_bar", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TEST_SPLITS_TOP })
         v.col("test_splits_area", ui.Box.fill(), { mut v =>
-            brex.splits.Splits.draw(s, colors, TEST_SPLITS_TOP, mut v)
+            brex.splits.Splits.draw(s, colors, look, TEST_SPLITS_TOP, mut v)
         })
     })
 }
@@ -2405,10 +2412,10 @@ test "draws all blocks of the active tab in one frame, each in its own rectangle
 }
 
 priv fn test_splits_render_with(s: brex.splits.Splits, colors: brex.theme.Colors, mut win: ui.Window,
-    mut scene: ui.Scene<TestSplitsMsg>) needs { ui.WindowHost } {
+    mut scene: ui.Scene<TestSplitsMsg>, look: brex.look.Look = brex.look.Look {}) needs { ui.WindowHost } {
     let _ = scene.step_host_text_with(TestSplitsApp {}, mut win, win.host_text(), {
         |_app: TestSplitsApp, mut v: ui.View<TestSplitsMsg>| {
-            test_splits_app_draw(s, colors, mut v)
+            test_splits_app_draw(s, colors, mut v, look)
         }
     })
 }
@@ -2419,8 +2426,9 @@ priv fn test_splits_frame(s: brex.splits.Splits, mut win: ui.Window, mut scene: 
 }
 
 priv fn test_splits_frame_with(s: brex.splits.Splits, colors: brex.theme.Colors, mut win: ui.Window,
-    mut scene: ui.Scene<TestSplitsMsg>) -> ui.engine.FrameBuffers needs { ui.WindowHost } {
-    test_splits_render_with(s, colors, mut win, mut scene)
+    mut scene: ui.Scene<TestSplitsMsg>, look: brex.look.Look = brex.look.Look {}) -> ui.engine.FrameBuffers
+    needs { ui.WindowHost } {
+    test_splits_render_with(s, colors, mut win, mut scene, look)
     let fb = ui.engine.FrameBuffers.new()
     fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
     ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
@@ -2937,6 +2945,38 @@ test "a block alone has no border" {
             let fb = test_splits_frame(s, mut win, mut scene)
             assert test_splits_borders(fb) == 0u64
         }
+    }
+}
+
+test "the highlight and the dimming of splits can each be turned off" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(300.0, 160.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+
+        assert s.update(mut win, test_splits_pair("a", true, .Compact), 0u64).len() == 2u64
+        s.add(mut win, test_terminal("a", (4, 12))?, 0u64)
+        s.add(mut win, test_terminal("b", (4, 12))?, 0u64)
+        test_splits_feed_shown(mut s, "a", "alpha")
+        test_splits_feed_shown(mut s, "b", "beta")
+        s.prepare_frames(mut win)
+
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let fb = test_splits_frame_with(s, test_colors(), mut win, mut scene, brex.look.Look { highlight_split: false })
+        let (fg, bg) = brex.splits.Splits.colors(s, test_colors())
+        let strong = ui.Color.over_srgb(bg, fg, 0.65)
+        let faint = ui.Color.over_srgb(bg, fg, 0.20)
+        assert test_splits_border_at(fb, 0.0, 24.0, 151.0, 136.0, strong) is .None
+        assert test_splits_border_at(fb, 0.0, 24.0, 151.0, 136.0, faint) is .Some(_)
+        assert test_splits_text_alpha(scene, fb, "beta") < 255u8
+
+        let other = ui.Scene.open<TestSplitsMsg>(64u64, 300.0, 160.0)
+        defer other.close()
+        let undimmed = test_splits_frame_with(s, test_colors(), mut win, mut other, brex.look.Look { dim_splits: false })
+        assert test_splits_text_alpha(other, undimmed, "beta") == 255u8
+        assert test_splits_border_at(undimmed, 0.0, 24.0, 151.0, 136.0, strong) is .Some(_)
     }
 }
 
