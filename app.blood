@@ -446,6 +446,107 @@ test "three ended sessions move through visits in order even when Rex still list
     }
 }
 
+test "the picker shown at the start keeps its text, highlight and refusal" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let (c, server) = test_replies([
+            ok(1, "{\"bindings\":[],\"actions\":[],\"config\":{\"hash\":\"h\"}}"),
+            ok(2, TWO_SESSIONS),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.open(300.0, 160.0, "start", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
+        defer scene.close()
+        let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+
+        let state = brex.picker.State.new()
+        let sessions: Vec<brex.rex.Session> = [
+            brex.rex.Session { session_id: "s1", label: "dev" },
+            brex.rex.Session { session_id: "s2", label: "notes" },
+        ]
+        let _ = brex.picker.State.set_sessions(mut state, move sessions)
+        let _ = brex.picker.State.set_text(mut state, "e")
+        let _ = brex.picker.State.move_by(mut state, 1)
+        let _ = brex.picker.State.set_message(mut state, "conflict: earlier")
+        let typed = brex.session_picker.OpenPicker.from_state(.None, move state)
+        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), faces, colors: brex.theme.builtin() }
+        let places = brex.window.Places { socket: "/rex.sock", last_file: .None }
+        assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let opening = brex.window.Wanted.Last
+        brex.window.window_loop(places, mut win, mut c, mut scene, mut shell, mut opening)?
+
+        let shown = brex.session_picker.OpenPicker.state(shell.picker)
+        assert shown.text == "e"
+        assert shown.message == "conflict: earlier"
+        assert brex.picker.rows(shown).len() == 3u64
+        match brex.picker.State.selected(shown) {
+            .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "s2",
+            _ => assert false,
+        }
+        let .Some(initial) = next_frame(server) else { assert false; return }
+        assert initial.method == "client.keymap"
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        assert c.next_id == 3u64
+    }
+}
+
+test "a refused session shows the picker with its text and highlight, and the refusal" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let view = "{\"revision\":1,\"session_id\":\"s1\",\"label\":\"dev\"}"
+        let (c, server) = test_replies([
+            ok(1, "{\"bindings\":[],\"actions\":[],\"config\":{\"hash\":\"h\"}}"),
+            ok(2, TWO_SESSIONS),
+            ok(3, "{\"view\":$view}"),
+            failed(4, "conflict", "no room"),
+            ok(5, TWO_SESSIONS),
+            ok(6, "{}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let win = ui.Window.open(300.0, 160.0, "refused", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
+        defer scene.close()
+        let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
+
+        let state = brex.picker.State.new()
+        let sessions: Vec<brex.rex.Session> = [
+            brex.rex.Session { session_id: "s1", label: "dev" },
+            brex.rex.Session { session_id: "s2", label: "notes" },
+        ]
+        let _ = brex.picker.State.set_sessions(mut state, move sessions)
+        let _ = brex.picker.State.set_text(mut state, "e")
+        let _ = brex.picker.State.move_by(mut state, 1)
+        let typed = brex.session_picker.OpenPicker.from_state(.None, move state)
+        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), faces, colors: brex.theme.builtin(), visible: true }
+        let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
+        brex.last.save(SAVED, "s1")?
+        assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let opening = brex.window.Wanted.Last
+        brex.window.window_loop(places, mut win, mut c, mut scene, mut shell, mut opening)?
+
+        let shown = brex.session_picker.OpenPicker.state(shell.picker)
+        assert shown.text == "e"
+        assert shown.message == "conflict: no room"
+        assert brex.picker.rows(shown).len() == 3u64
+        match brex.picker.State.selected(shown) {
+            .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "s2",
+            _ => assert false,
+        }
+        let .Some(initial) = next_frame(server) else { assert false; return }
+        assert initial.method == "client.keymap"
+        expect_sent(server, "session.list", "{}")
+        expect_sent(server, "session.attach", "{\"session_id\":\"s1\"}")
+        expect_sent(server, "session.new_window", "{\"session_id\":\"s1\",\"layout\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\"}}}")
+        expect_sent(server, "session.attach_all", "{\"event_scope\":\"session\"}")
+        expect_sent(server, "session.detach", "{\"session_id\":\"s1\"}")
+        assert c.next_id == 7u64
+    }
+}
+
 test "visit order keeps each session once, latest last, and drops one that ended" {
     let visits: Vec<str> = []
     visits = brex.window.record_visit(visits, "a")
