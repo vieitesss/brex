@@ -10,6 +10,7 @@ Rules a reviewer can check in a diff. `AGENTS.md` covers layout and naming.
 ## Types
 
 - **Types say only what can happen.** Use an enum when fields can't vary on their own, and `Option` in place of a sentinel such as `""`. Delete an enum that maps one-to-one onto another.
+- **Return a terminal on its own.** On the loop's path, never clone a `Terminal`, `Slot`, `Splits`, `Contents` or `Live`, or return one inside a tuple or `Option`: Blood copies its whole scrollback.
 
 ## Visibility
 
