@@ -103,6 +103,10 @@ Preconditions:
 
 ## Gotchas
 
+- The hidden sway has a keyboard only while `wtype` runs, so brex otherwise has no focus (its
+  cursor is hollow) and a visit to a tab clears no `done` or `error` mark. Hold one while you
+  click: `$d key -s 15000 -k Shift_L &`.
+- ctrl+alt+1 and ctrl+alt+2 are the only number keys the private config binds. Click the others.
 - Reports from a command that then ends: `working` and `blocked` go with it. Report from the shell
   itself with `printf`, or keep the command running with `sleep`.
 - A drag starts after 5 points sideways, and the tab moves a place once its leading edge passes a neighbour's middle: half a tab's width, then a whole width for each further place.
