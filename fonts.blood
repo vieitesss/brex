@@ -144,29 +144,52 @@ pub fn Listing.close(move l: Listing) needs { std.sys.Process } {
     std.sys.IoChild.abort(move child)
 }
 
-/// The names in `output` of the families a terminal can use: monospace, with a static face the
-/// window can load. `Listing.start` asks only for faces with letters.
+/// The names in `output` of the families a terminal can use, with a static face the window can
+/// load: those fontconfig says are monospace, and those it says nothing about whose name does.
+/// `Listing.start` asks only for faces with letters.
 priv fn families(output: str) -> Vec<str> {
-    let found: Vec<str> = []
+    let declared: Vec<str> = []
+    let named: Vec<str> = []
+    let proportional: Vec<str> = []
     for line in output.lines() {
         let tab = line.find("\t") ?? continue
         let family = line[0u64..tab].clone()
         let rest = line[tab + 1u64..line.len()].clone()
 
         let bar = rest.find("|") ?? continue
+        let face = parse_face(rest[bar + 1u64..rest.len()].clone()) ?? continue
+        if face.is_instance() || family.is_empty() { continue }
+
+        if bar == 0u64 {
+            if says_mono(family) { named.push(family) }
+            continue
+        }
+
         let spacing = try {
             std.num.parse_u64(rest[0u64..bar])?
         } catch {
             std.Malformed { .. } => continue,
             std.Overflow { .. } => continue,
         }
-        if spacing < TERMINAL_SPACING { continue }
+        if spacing < TERMINAL_SPACING { proportional.push(family) } else { declared.push(family) }
+    }
 
-        let face = parse_face(rest[bar + 1u64..rest.len()].clone()) ?? continue
-        if !face.is_instance() && !family.is_empty() && !found.contains(family) { found.push(family) }
+    for family in named {
+        if !proportional.contains(family) { declared.push(family.clone()) }
+    }
+    let found: Vec<str> = []
+    for family in declared {
+        if !found.contains(family) { found.push(family.clone()) }
     }
     found.sort_by_key(|name: str| name.lower())
     found
+}
+
+/// Whether a family's name says it is monospace. Nerd Fonts' `Propo` families are not, though
+/// their names may hold `Mono`.
+priv fn says_mono(family: str) -> bool {
+    let words = family.split(" ")
+    words.contains("Mono") && !words.contains("Propo")
 }
 
 /// The files of `family`, listed rather than matched: a user's config can put its own monospace
@@ -573,6 +596,14 @@ printf 'Bitmap\t110|80|0|100|0|False|/fonts/b.otb\n'
 printf 'Collected\t100|80|0|100|2|True|/fonts/c.ttc\n'
 printf 'Instanced\t100|200|0|100|196610|True|/fonts/i.ttc\n'
 printf 'Ranges\t100|[0 210]|0|100|0|True|/fonts/v.ttf\n'
+# Fontconfig declares no spacing for some monospace fonts, and for most proportional ones.
+printf 'Named Mono\t|80|0|100|0|True|/fonts/n.ttf\n'
+printf 'Named Mono Propo\t|80|0|100|0|True|/fonts/np.ttf\n'
+printf 'Monolith\t|80|0|100|0|True|/fonts/m.ttf\n'
+printf 'Dots Mono\t|80|0|100|0|False|/fonts/d.otb\n'
+printf 'Later Mono\t|80|0|100|65536|True|/fonts/l.ttf\n'
+printf 'Wide Mono\t|80|0|100|0|True|/fonts/w.ttf\n'
+printf 'Wide Mono\t0|200|0|100|0|True|/fonts/w-bold.ttf\n'
 case "$*" in
   *:charset=20-7e*) ;;
   *) printf 'Icons\t100|80|0|100|0|True|/fonts/icons.ttf\n' ;;
@@ -601,7 +632,7 @@ test "the monospace families the window can load are read without waiting for fc
         assert std.sys.Clock.now() - started < 100_000_000u64
 
         let .Read(families) = read_all(mut listing) else { assert false; listing.close(); return }
-        assert families == ["Alpha Mono", "Collected", "Dual", "zeta Mono"]
+        assert families == ["Alpha Mono", "Collected", "Dual", "Named Mono", "zeta Mono"]
         listing.close()
     }
 }
