@@ -40,6 +40,7 @@ section may follow when something can't be driven. Keep implementation details o
 - [Session picker](./session-picker.md): open, filter, create and switch sessions.
 - [Tabs](./tabs.md): open, switch and close tabs with keys and the tab bar.
 - [Blocks](./blocks.md): split, move focus, zoom and close.
+- [Closing](./closing.md): asking before a close, and what closing the last tab does.
 - [Terminal](./terminal.md): typing, scrolling, the scrollbar, copy and paste.
 - [Opening](./opening.md): the last session, flags, errors, and Rex not running.
 
