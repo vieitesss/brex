@@ -1,8 +1,8 @@
 # Blocks
 
 A tab can hold several blocks. The user splits the current one, moves between them, zooms one and
-closes it. brex draws the tiled blocks in their split layout, outlines the focused one and says
-which one it is in the title.
+closes it. brex draws the tiled blocks in their split layout, gives each a border with the focused one's in
+the theme's accent, dims the text of the others and says which one is focused in the title.
 
 ## Sub-features
 
@@ -24,7 +24,7 @@ Preconditions:
 
 - The baseline, then `$d open -s alpha`. The title says `block 1/1`.
 
-- **Split right, side by side.** Run `$d key -M ctrl -k space -m ctrl v`, then `$d title` and `$d shot split`. The title says `block 2/2`, and the shot shows two terminals side by side with the focused one outlined.
+- **Split right, side by side.** Run `$d key -M ctrl -k space -m ctrl v`, then `$d title` and `$d shot split`. The title says `block 2/2`, and the shot shows two terminals side by side, the focused one with a whole accent border and the other dimmed.
 - **Split down.** Run `$d key -M ctrl -k space -m ctrl -- -`, then `$d title` and `$d view alpha`. The title says `block 3/3`, and Rex shows one tab with 3 blocks.
 - **Move left.** Run `$d key -M ctrl -k space -m ctrl h`, then `$d title`. It says `block 1/3`.
 - **Keys follow the focus.** Run `$d key "echo in-first" -k Return`, then `$d capture alpha` and `$d shot focus`. Both show `in-first`.
@@ -37,6 +37,13 @@ Preconditions:
 
 ## Gotchas
 
+- With one block, and for a zoomed one, there is no border or padding. Otherwise, in the Compact
+  density (the default) neighbours share one 1-point line and the blocks reach the window's edges;
+  in Comfortable (`DEFAULT` in `look.blood`, a rebuild) there are 4 points between and around them.
+  A press on a border or gap reaches no block.
+- The accent is Omarchy's theme's: without a `colors.toml` under the private home
+  (`/tmp/brex-verify-$UID/$RUN/home/.local/state/omarchy/current/theme/`, read when the window
+  opens) the focused border is gray.
 - Split blocks are drawn in their own rectangles. A floating block is drawn in its layer's bounds
   over the tiled blocks (the whole window when the layer has no bounds), and a zoomed block fills
   the window while `$d view` still shows Rex's other blocks.
