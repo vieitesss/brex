@@ -35,3 +35,11 @@ _Avoid_: session list, switcher
 **Last session**:
 The **Session** that an **App window** most recently opened or switched to.
 _Avoid_: recent session, default session
+
+**Status record**:
+One thing a program in a **Block** says about itself: working, blocked, done or failed. Rex keeps it.
+_Avoid_: status event, notification
+
+**Status mark**:
+The shape at a tab's end that shows the most urgent **Status record** of its **Window**.
+_Avoid_: badge, indicator, spinner

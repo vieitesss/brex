@@ -41,6 +41,8 @@ priv const DRAG_SLOP: f32 = 5.0
 priv const EDGE_W: f32 = 24.0
 /// Time between the tabs the strip scrolls by under a dragged tab.
 priv const SCROLL_STEP_NS: u64 = 250_000_000
+/// Time between the steps a ring without progress turns by: 4 a second.
+priv const TURN_STEP_NS: u64 = 250_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 
 /// How much of the text's colour a folder keeps over the tab behind it.
@@ -114,6 +116,9 @@ pub struct State {
     sizes: brex.look.Sizes = brex.look.sizes(brex.look.DEFAULT),
     drag: Option<Drag> = .None,
     tabs_named: Vec<brex.names.Named> = [],
+    /// How far the rings without progress have turned, and when they last did.
+    turn: u64 = 0u64,
+    turned_at: Option<u64> = .None,
 }
 
 pub fn State.new() -> State { State {} }
@@ -263,7 +268,7 @@ priv fn State.named(s: State, tab: brex.layout.Tab) -> brex.names.Named {
     for named in s.tabs_named {
         if named.window_id == tab.window_id { return named.clone() }
     }
-    brex.names.Named { window_id: tab.window_id.clone(), name: brex.names.TabName.Text(tab.label.clone()), programs: [] }
+    brex.names.Named { window_id: tab.window_id.clone(), name: brex.names.TabName.Text(tab.label.clone()), programs: [], status: .None }
 }
 
 /// Sets the session name and measured text width, saying whether drawing is needed.
@@ -321,8 +326,31 @@ pub fn State.end_drag(mut s: State) -> bool {
     moving
 }
 
-/// Scrolls the strip under a tab held near one of its ends. Returns whether the bar needs drawing.
+/// Lets time pass: scrolls the strip under a tab held near one of its ends, and turns the rings
+/// without progress. Returns whether the bar needs drawing.
 pub fn State.tick(mut s: State, now: u64) -> bool {
+    let turned = State.turn_rings(mut s, now)
+    let scrolled = State.scroll_held(mut s, now)
+    turned || scrolled
+}
+
+priv fn State.turn_rings(mut s: State, now: u64) -> bool {
+    if !State.ring_turns(s) {
+        s.turned_at = .None
+        return false
+    }
+    let .Some(last) = s.turned_at else {
+        s.turned_at = .Some(now)
+        return false
+    }
+    if now < last + TURN_STEP_NS { return false }
+
+    s.turn = (s.turn + 1u64) % brex.icons.RING_TURNS
+    s.turned_at = .Some(now)
+    true
+}
+
+priv fn State.scroll_held(mut s: State, now: u64) -> bool {
     let .Some(.Moving { press, scroll_at }) = s.drag.clone() else { return false }
 
     let way = edge_scroll(State.metrics(s), State.strip_x(s))
@@ -344,12 +372,41 @@ pub fn State.tick(mut s: State, now: u64) -> bool {
     moved
 }
 
-/// How long the loop may wait before the strip has to scroll again, when it is scrolling.
+/// How long the loop may wait before the strip has to scroll again or a ring has to turn, when
+/// either is going on.
 pub fn State.wait_ms(s: State, now: u64) -> Option<u64> {
+    let turn = State.turn_wait_ms(s, now)
+    let scroll = State.scroll_wait_ms(s, now)
+    let waited = scroll ?? return turn
+    .Some(std.num.min(waited, turn ?? waited))
+}
+
+priv fn State.scroll_wait_ms(s: State, now: u64) -> Option<u64> {
     let .Some(.Moving { scroll_at, .. }) = s.drag else { return .None }
     let .Some(at) = scroll_at else { return .None }
-    if at <= now { return .Some(0u64) }
-    .Some((at - now + NS_PER_MS - 1u64) / NS_PER_MS)
+    .Some(ms_until(at, now))
+}
+
+priv fn State.turn_wait_ms(s: State, now: u64) -> Option<u64> {
+    if !State.ring_turns(s) { return .None }
+    let last = s.turned_at ?? now
+    .Some(ms_until(last + TURN_STEP_NS, now))
+}
+
+priv fn ms_until(at: u64, now: u64) -> u64 {
+    if at <= now { return 0u64 }
+    (at - now + NS_PER_MS - 1u64) / NS_PER_MS
+}
+
+/// Whether a ring without progress is on the visible part of the strip.
+priv fn State.ring_turns(s: State) -> bool {
+    let m = State.metrics(s)
+    let mark_at = m.tab_w - s.sizes.tab_gap - s.sizes.tab_pad - s.sizes.status
+    for place in m.first..s.tabs.len() {
+        if (place - m.first).to_f32() * m.tab_w + mark_at >= m.visible_w { break }
+        if State.named(s, s.tabs[place]).status == .Some(.Working { progress: .None }) { return true }
+    }
+    false
 }
 
 /// The pointer's distance into the strip.
@@ -617,6 +674,7 @@ priv struct TabStyles {
     active_names: NameStyles,
     quiet_names: NameStyles,
     font: ui.Font,
+    turn: u64,
 }
 
 /// The styles of a name in `color` on a tab filled with `behind`.
@@ -628,7 +686,7 @@ priv fn name_styles<Msg>(color: ui.Color, behind: ui.Color, font: ui.Font, mut v
     }
 }
 
-priv fn tab_styles<Msg>(sizes: brex.look.Sizes, p: Palette, font: ui.Font, mut v: ui.View<Msg>) -> TabStyles {
+priv fn tab_styles<Msg>(sizes: brex.look.Sizes, p: Palette, font: ui.Font, turn: u64, mut v: ui.View<Msg>) -> TabStyles {
     let base = ui.Style { clip_children: true, ..ui.Style.plain().with_pad_xy(sizes.tab_pad, 0.0) }
     TabStyles {
         plain: v.style(base),
@@ -637,6 +695,7 @@ priv fn tab_styles<Msg>(sizes: brex.look.Sizes, p: Palette, font: ui.Font, mut v
         active_names: name_styles(p.fg, p.active, font, mut v),
         quiet_names: name_styles(p.quiet_fg, p.track, font, mut v),
         font,
+        turn,
     }
 }
 
@@ -720,7 +779,7 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
     let sizes = state.sizes
     let m = State.metrics(state)
     let viewport = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
-    let styles = tab_styles(sizes, p, font, mut v)
+    let styles = tab_styles(sizes, p, font, state.turn, mut v)
     let slot_w = ui.Sizing.Fixed { pt: m.tab_w }
 
     v.stack("brex_tab_viewport", ui.Box {
@@ -766,8 +825,8 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
     })
 }
 
-/// Draws one tab in a slot `slot_w` wide: its program's icon, its name, and the room kept for
-/// its status mark.
+/// Draws one tab in a slot `slot_w` wide: its program's icon, its name, and its status mark at
+/// the end, in the room that is kept for it.
 priv fn draw_tab<Msg>(named: brex.names.Named, look: Look, sizes: brex.look.Sizes, slot_w: f32,
     styles: TabStyles, colors: brex.theme.Colors, p: Palette, mut v: ui.View<Msg>) {
     let width = std.num.max(0.0, slot_w - sizes.tab_gap)
@@ -782,6 +841,12 @@ priv fn draw_tab<Msg>(named: brex.names.Named, look: Look, sizes: brex.look.Size
         if look == .Active {
             let at = ui.Rect.new(0.0, 0.0, width, sizes.tab_h)
             let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), border_w: brex.look.BORDER, border_color: p.mark })
+        }
+        // A row takes paint only before its children, so the mark goes first.
+        if named.status is .Some(mark) {
+            let left = width - sizes.tab_pad - sizes.status
+            let top = (sizes.tab_h - sizes.status) / 2.0
+            brex.icons.draw_status(mark, left, top, sizes.status, styles.turn, p.mark, p.line, colors, mut v)
         }
         brex.icons.draw(named.programs, sizes.badge, p.fg, p.bg, colors, mut v)
         v.spacer("brex_tab_icon_gap", ui.Sizing.Fixed { pt: sizes.badge_gap }, ui.Sizing.Fill)
@@ -930,7 +995,7 @@ priv fn bar_for(view: brex.rex.SessionView, window_w: f32, name_text_w: f32) -> 
 }
 
 priv fn named(window_id: str, name: brex.names.TabName) -> brex.names.Named {
-    brex.names.Named { window_id: window_id.clone(), name: name.clone(), programs: [] }
+    brex.names.Named { window_id: window_id.clone(), name: name.clone(), programs: [], status: .None }
 }
 
 priv fn left_button() -> ui.Button {
@@ -1948,27 +2013,34 @@ test "a dragged tab is drawn on top, with a gap where it will land" {
     }
 }
 
-/// The texts a bar `width` points wide draws for one tab running `program`.
-priv fn program_texts(program: str, width: f32) -> Vec<str> needs { ui.WindowHost } {
+/// The texts a bar `width` points wide draws for one tab running `program` in `folder`.
+priv fn program_texts(program: str, folder: str, width: f32) -> Vec<str> needs { ui.WindowHost } {
     let bar = bar_for(view_of_ids(.Some("w0"), ["w0"]), width, 0.0)
-    let name = brex.names.TabName.Program { program: program.clone(), folder: .Some("~/code/app") }
+    let name = brex.names.TabName.Program { program: program.clone(), folder: .Some(folder.clone()) }
     let _ = State.set_tab_names(mut bar, [named("w0", name)])
     drawn_texts(bar)
 }
 
 test "a running program shows with its folder, cut from its start before the program is" {
     provide { ui.WindowHost } {
-        let wide = program_texts("nvim", 300.0)
+        let wide = program_texts("nvim", "~/code/app", 300.0)
         assert wide.contains("nvim") && wide.contains(" ~/code/app")
 
-        let narrow = program_texts("nvim", 180.0)
+        // Too long to show whole in any font.
+        let narrow = program_texts("nvim", "~/code/nested/projects/app", 180.0)
         assert narrow.contains("nvim")
         assert narrow.any { t => t.starts_with(" …") && t.ends_with("/app") }
 
-        let narrower = program_texts("nvim", 120.0)
-        assert narrower.contains("nvim") && narrower.all { t => !t.contains("app") }
+        // How long a name leaves the folder no room depends on the font, so grow it until then.
+        let program: str = "nvim"
+        let narrower = program_texts(program, "~/code/app", 120.0)
+        while (narrower.any { t => t.starts_with(" …") }) {
+            program.push("m")
+            narrower = program_texts(program, "~/code/app", 120.0)
+        }
+        assert narrower.contains(program) && narrower.all { t => !t.contains("app") }
 
-        let tiny = program_texts("a-program-with-a-long-name", 120.0)
+        let tiny = program_texts("a-program-with-a-long-name", "~/code/app", 120.0)
         assert tiny.any { t => t.ends_with("…") && !t.contains("/") }
     }
 }
@@ -2080,7 +2152,7 @@ priv fn accented(accent: ui.Color) -> brex.theme.Colors {
 }
 
 priv fn running(window_id: str, title: str, program: str) -> brex.names.Named {
-    brex.names.Named { window_id: window_id.clone(), name: brex.names.TabName.Text(title.clone()), programs: [program.clone()] }
+    brex.names.Named { window_id: window_id.clone(), name: brex.names.TabName.Text(title.clone()), programs: [program.clone()], status: .None }
 }
 
 priv fn bar_with(density: brex.look.Density) -> State {
@@ -2189,6 +2261,132 @@ test "a name is cut before the icon, the room for the status mark and the border
             assert label.x + label.w <= tab.x + tab.w - sizes.tab_pad - sizes.status - sizes.badge_gap
         }
     }
+}
+
+/// A bar of two tabs, the first working or whatever `status` says, the second with no mark.
+priv fn marked(density: brex.look.Density, status: brex.names.Mark) -> State {
+    let bar = bar_with(density)
+    let first = running("w0", "a", "vim")
+    first.status = .Some(status)
+    let _ = State.set_tab_names(mut bar, [first, running("w1", "b", "vim")])
+    bar
+}
+
+/// The square kept for a tab's mark.
+priv fn mark_square(tab: ui.Rect, sizes: brex.look.Sizes) -> ui.Rect {
+    ui.Rect.new(tab.x + tab.w - sizes.tab_pad - sizes.status, tab.y + (tab.h - sizes.status) / 2.0,
+        sizes.status, sizes.status)
+}
+
+/// The quads of `color` that lie within `r`.
+priv fn Drawn.within(d: Drawn, r: ui.Rect, color: ui.Color) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    for (rect, fill, _, _) in d.quads {
+        let inside = rect[0u64] >= r.x - 0.01 && rect[1u64] >= r.y - 0.01
+            && rect[0u64] + rect[2u64] <= r.x + r.w + 0.01 && rect[1u64] + rect[3u64] <= r.y + r.h + 0.01
+        if inside && same_ink(fill, color) { out.push(rect) }
+    }
+    out
+}
+
+/// The quads of `color` in the first tab's mark.
+priv fn mark_dots(bar: State, colors: brex.theme.Colors, color: ui.Color) -> Vec<[f32; 4]> needs { ui.WindowHost } {
+    let sizes = bar.sizes
+    let out = drawn(bar, 600.0, colors)
+    out.within(mark_square(out.tabs[0u64], sizes), color)
+}
+
+test "each mark is drawn at its tab's end in its color, in both densities" {
+    provide { ui.WindowHost } {
+        let accent = ui.Color.srgb(10u8, 20u8, 200u8, 1.0)
+        let colors = accented(accent)
+        for density in [brex.look.Density.Compact, brex.look.Density.Comfortable] {
+            let sizes = brex.look.sizes(density)
+            for (status, color) in [(brex.names.Mark.Working { progress: .None }, accent), (.Blocked, colors.ansi(3u64)),
+                (.Done, colors.ansi(2u64)), (.Error, colors.ansi(1u64))] {
+                let out = drawn(marked(density, status), 600.0, colors.clone())
+                assert out.within(mark_square(out.tabs[0u64], sizes), color).len() > 8u64
+                assert out.within(mark_square(out.tabs[1u64], sizes), color).is_empty()
+            }
+        }
+    }
+}
+
+test "each mark has a shape of its own" {
+    provide { ui.WindowHost } {
+        let colors = brex.rex.test_tabbar_colors()
+        let sizes = brex.look.sizes(brex.look.DEFAULT)
+        let shapes: Vec<str> = []
+        for status in [brex.names.Mark.Working { progress: .None }, .Blocked, .Done, .Error] {
+            let out = drawn(marked(brex.look.DEFAULT, status), 600.0, colors.clone())
+            let square = mark_square(out.tabs[0u64], sizes)
+            let shape = ""
+            for (rect, _, _, _) in out.quads {
+                if rect[2u64] < 2.0 && rect[0u64] >= square.x - 0.01 { shape.push("${rect[0u64] - square.x},${rect[1u64] - square.y};") }
+            }
+            assert !shapes.contains(shape)
+            shapes.push(move shape)
+        }
+    }
+}
+
+test "a working ring fills as far as the program says" {
+    provide { ui.WindowHost } {
+        let accent = ui.Color.srgb(10u8, 20u8, 200u8, 1.0)
+        let colors = accented(accent)
+        let sizes = brex.look.sizes(brex.look.DEFAULT)
+        let filled: Vec<u64> = []
+        for progress in [0u64, 25u64, 100u64] {
+            let out = drawn(marked(brex.look.DEFAULT, .Working { progress: .Some(progress) }), 600.0, colors.clone())
+            let square = mark_square(out.tabs[0u64], sizes)
+            let dots = out.within(square, accent)
+            // A quarter of the way is the quarter from the top to the right.
+            if progress == 25u64 {
+                for dot in dots {
+                    assert dot[0u64] + dot[2u64] / 2.0 >= square.x + square.w / 2.0 - 0.01
+                    assert dot[1u64] + dot[3u64] / 2.0 <= square.y + square.h / 2.0 + 0.01
+                }
+            }
+            filled.push(dots.len())
+        }
+        assert filled[0u64] == 0u64 && filled[1u64] == 12u64 && filled[2u64] == 48u64
+    }
+}
+
+test "a ring without progress turns 4 times a second at most, and only it wakes the bar" {
+    provide { ui.WindowHost } {
+        let accent = ui.Color.srgb(10u8, 20u8, 200u8, 1.0)
+        let colors = accented(accent)
+        let bar = marked(brex.look.DEFAULT, .Working { progress: .None })
+        let first = mark_dots(bar, colors.clone(), accent)
+        assert first.len() < 48u64
+
+        assert !State.tick(mut bar, 1_000_000_000u64)
+        assert State.wait_ms(bar, 1_000_000_000u64) == .Some(250u64)
+        assert !State.tick(mut bar, 1_249_999_999u64)
+        assert State.tick(mut bar, 1_250_000_000u64)
+        assert mark_dots(bar, colors.clone(), accent) != first
+        assert State.wait_ms(bar, 1_300_000_000u64) == .Some(200u64)
+
+        for still in [brex.names.Mark.Working { progress: .Some(40u64) }, .Blocked, .Done, .Error] {
+            let other = marked(brex.look.DEFAULT, still)
+            assert !State.tick(mut other, 1_000_000_000u64) && !State.tick(mut other, 2_000_000_000u64)
+            assert State.wait_ms(other, 2_000_000_000u64) is .None
+        }
+    }
+}
+
+test "a ring scrolled out of the strip doesn't turn" {
+    let bar = bar_for(view_of(.Some(0u64), ["0", "1", "2", "3", "4", "5", "6", "7"]), 300.0, 0.0)
+    let last = running("w7", "a", "vim")
+    last.status = .Some(.Working { progress: .None })
+    let _ = State.set_tab_names(mut bar, [last])
+    assert !State.tick(mut bar, 0u64) && !State.tick(mut bar, 1_000_000_000u64)
+    assert State.wait_ms(bar, 1_000_000_000u64) is .None
+
+    let _ = State.scroll(mut bar, 8i64)
+    assert !State.tick(mut bar, 2_000_000_000u64)
+    assert State.tick(mut bar, 3_000_000_000u64)
 }
 
 test "the session's name is bold, after an icon" {

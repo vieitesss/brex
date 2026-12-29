@@ -18,3 +18,4 @@ Rules a reviewer can check in a diff. `AGENTS.md` covers layout and naming.
 ## Tests
 
 - **Re-guard dropped assertions.** For each assertion `tools/dropped-asserts` lists, the report or pull request names the test that guards it now and shows that test failing when the guarded code is broken.
+- **Any font.** A test passes whatever fonts the machine has: give text room to spare, or measure it with the window, before asserting what is drawn, cut or placed.

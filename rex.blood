@@ -205,6 +205,18 @@ pub const VERSION: str = "0.1.0"
     /// The home directory the terminal's program inherited.
     pub home: str = "",
 }
+/// One status a program in a terminal reported of itself.
+@derive(std.Json) pub struct ProgramRecord {
+    /// Empty for the root record.
+    pub id: str = "",
+    pub state: str = "",
+    pub progress: Option<u64> = .None,
+    pub msg: Option<str> = .None,
+    pub updated_at: str = "",
+}
+@derive(std.Json) priv struct ProgramStatusReply { records: Vec<ProgramRecord> = [] }
+@derive(std.Json) priv struct ProgramStatusChange { id: str = "", record: Option<ProgramRecord> = .None }
+@derive(std.Json) priv struct ProgramStatusRemoval { ids: Vec<str> = [] }
 // A block's event comes wrapped twice: the message, its session event, then the block's.
 @derive(std.Json, Copy) priv struct SessionBlock<T> { event: Payload<T> }
 @derive(std.Json) priv struct BlockName { block_id: str = "", name: str = "" }
@@ -215,6 +227,8 @@ pub enum News {
     Title(TitleReply),
     /// The foreground process or its folder.
     Processes { foreground: Option<Process>, ancestors: Vec<Process> },
+    /// One record of the terminal's status; none when it was removed.
+    Status { id: str, record: Option<ProgramRecord> },
 }
 pub struct BlockNews {
     pub block_id: str,
@@ -974,6 +988,19 @@ pub fn Control.title(mut c: Control, session_id: str, block_id: str) -> TitleRep
     c.call<TitleArgs, TitleReply>("com.superlogical.terminal.title", args)?
 }
 
+/// What the programs in a terminal block report of themselves; nothing from a Rex that
+/// refuses the question, such as one that has no such method.
+pub fn Control.program_status(mut c: Control, session_id: str, block_id: str) -> Vec<ProgramRecord>
+    needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let args = ProcessArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: NoArgs {} }
+    try {
+        c.call<ProcessArgs, ProgramStatusReply>("com.superlogical.terminal.program_status", args)?.records
+    } catch {
+        Error.Refused { .. } => [],
+        e => fail e,
+    }
+}
+
 /// Types `data` into the terminal. Waits for the answer, which keeps the keys in order.
 pub fn Control.write(mut c: Control, session_id: str, block_id: str, data: str) needs { std.sys.Net, std.sys.Random } fails { Error } {
     let args = WriteArgs { session_id: session_id.clone(), block_id: block_id.clone(), args: WriteText { data: data.clone() } }
@@ -1037,6 +1064,7 @@ priv fn keep_latest(mut news: Vec<BlockNews>, item: BlockNews) {
         let same_kind = match (news[at].news, item.news) {
             (.Title(_), .Title(_)) => true,
             (.Processes { .. }, .Processes { .. }) => true,
+            (.Status { id: old, .. }, .Status { id: new, .. }) => old == new,
             _ => false,
         }
         if same_kind && news[at].block_id == item.block_id {
@@ -1100,22 +1128,33 @@ priv enum IncomingEvent {
     PromptRequested { call_id: str },
     CallRequested { call_id: str },
     PerformRequested(PerformRequest),
-    Block { session_id: str, news: BlockNews },
+    Block { session_id: str, news: Vec<BlockNews> },
 }
 
-/// The news in a block's event, when it is one that can change a tab's name.
+/// The news in a block's event, when it is one that can change a tab.
 priv fn decode_news(session_id: str, msg: str) -> Option<IncomingEvent> fails { Error } {
     try {
         let head = decode<Payload<Payload<SessionBlock<BlockName>>>>(msg)?.payload.payload.event.payload
-        let news = if head.name == "title_changed" {
-            News.Title(decode_block<TitleReply>(msg)?)
+        let changes: Vec<News> = []
+        if head.name == "title_changed" {
+            changes.push(News.Title(decode_block<TitleReply>(msg)?))
         } else if head.name == "process_changed" {
             let now = decode_block<ProcessReply>(msg)?
-            News.Processes { foreground: now.foreground.clone(), ancestors: now.ancestors ?? [] }
+            changes.push(News.Processes { foreground: now.foreground.clone(), ancestors: now.ancestors ?? [] })
+        } else if head.name == "program_status_changed" {
+            let change = decode_block<ProgramStatusChange>(msg)?
+            changes.push(News.Status { id: change.id.clone(), record: change.record.clone() })
+        } else if head.name == "program_status_removed" {
+            for id in decode_block<ProgramStatusRemoval>(msg)?.ids {
+                changes.push(News.Status { id: id.clone(), record: .None })
+            }
         } else {
             return .None
         }
-        .Some(.Block { session_id: session_id.clone(), news: BlockNews { block_id: head.block_id.clone(), news } })
+
+        let news: Vec<BlockNews> = []
+        for change in changes { news.push(BlockNews { block_id: head.block_id.clone(), news: change.clone() }) }
+        .Some(.Block { session_id: session_id.clone(), news: move news })
     } catch {
         Error.Json(_) => .None,
         e => fail e,
@@ -1238,7 +1277,9 @@ fn Control.remember(mut c: Control, msg: str) -> () needs { std.sys.Net, std.sys
         .PromptRequested { call_id } => c.refuse(call_id, NO_PROMPTS)?,
         .CallRequested { call_id } => c.refuse(call_id, NO_CALLS)?,
         .PerformRequested(request) => c.performs.push(request),
-        .Block { session_id, news } => c.remember_news(session_id, news),
+        .Block { session_id, news } => {
+            for item in news { c.remember_news(session_id, item.clone()) }
+        }
     }
 }
 
@@ -2289,6 +2330,34 @@ test "a terminal's news is kept, the latest of each kind for each block" {
             .Processes { foreground, .. } => assert (foreground ?? Process {}).name == "vim",
             _ => assert false,
         }
+    }
+}
+
+test "each record of a terminal's status is kept as its own news, and a removed one as gone" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([
+            block_event("b1", "program_status_changed", "{\"id\":\"\",\"record\":{\"state\":\"working\",\"progress\":40,\"updated_at\":\"t1\"},\"reason\":\"report\"}"),
+            block_event("b1", "program_status_changed", "{\"id\":\"build\",\"record\":{\"id\":\"build\",\"state\":\"error\",\"updated_at\":\"t2\"},\"reason\":\"report\"}"),
+            block_event("b1", "program_status_changed", "{\"id\":\"\",\"record\":{\"state\":\"blocked\",\"msg\":\"may I?\",\"updated_at\":\"t3\"},\"reason\":\"report\"}"),
+            block_event("b1", "program_status_removed", "{\"ids\":[\"build\",\"gone\"],\"reason\":\"foreground\"}"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = ControlPoll.open(c)?
+        defer poll.close()
+        c.pull(mut poll)?
+
+        let got = ""
+        for item in c.take_news() {
+            let .Status { id, record } = item.news else { continue }
+            let state = match record {
+                .Some(r) => "${r.state} ${r.msg ?? ""}",
+                .None => "removed",
+            }
+            got.push("[$id:$state]")
+        }
+        assert got == "[:blocked may I?][build:removed][gone:removed]"
     }
 }
 
