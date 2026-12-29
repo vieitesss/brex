@@ -43,3 +43,11 @@ _Avoid_: status event, notification
 **Status mark**:
 The shape at a tab's end that shows the most urgent **Status record** of its **Window**.
 _Avoid_: badge, indicator, spinner
+
+**Header**:
+The strip along a **Block**'s top with its program, folder and buttons.
+_Avoid_: title bar, toolbar
+
+**Look**:
+How much room brex gives what it draws: Compact, the default, or Comfortable.
+_Avoid_: theme, which is only about colors

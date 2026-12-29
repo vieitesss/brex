@@ -1,6 +1,6 @@
 # Coding standards
 
-Rules a reviewer can check in a diff. `AGENTS.md` covers layout and naming.
+Rules a reviewer can check in a diff. `AGENTS.md` covers grouping lines, comments and naming numbers.
 
 ## Structure
 
