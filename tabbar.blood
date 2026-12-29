@@ -7,8 +7,8 @@ const HEIGHT: f32 = brex.look.sizes(brex.look.DEFAULT).bar_h
 /// The face the session's name is drawn in, which its width has to be measured with.
 pub const NAME_FACE: u8 = ui.FACE_BOLD
 
-/// Minimum width one tab keeps when the bar is too narrow to share evenly.
-priv const MIN_TAB_WIDTH: f32 = 72.0
+/// The face a tab's name is drawn and cut in.
+priv const TAB_FACE: u8 = ui.FACE_REGULAR
 
 /// Widest a tab gets, however few there are.
 priv const MAX_TAB_WIDTH: f32 = 220.0
@@ -151,13 +151,14 @@ pub fn layout_named(count: u64, window_w: f32, first: u64, name_text_w: f32, siz
     let cap = std.num.min(NAME_MAX_WIDTH, total * NAME_MAX_FRACTION)
     let wanted = std.num.min(natural, cap)
     let name_lead = sizes.bar_gap + sizes.frame * 2.0
-    let name_w = if wanted > 0.0 && tabs_total - wanted - name_lead >= MIN_TAB_WIDTH { wanted } else { 0.0 }
+    let name_w = if wanted > 0.0 && tabs_total - wanted - name_lead >= sizes.min_tab_w { wanted } else { 0.0 }
 
     let strip_x = std.num.min(name_w + sizes.frame + if name_w > 0.0 { sizes.bar_gap } else { 0.0 }, tabs_total)
     let visible_w = std.num.max(0.0, tabs_total - strip_x - sizes.frame)
-    let even_w = if count > 0u64 { visible_w / count.to_f32() } else { MIN_TAB_WIDTH }
-    let tab_w = std.num.min(std.num.max(MIN_TAB_WIDTH, even_w), MAX_TAB_WIDTH)
-    let fit = if visible_w >= MIN_TAB_WIDTH { (visible_w / MIN_TAB_WIDTH).to_u64() } else { 1u64 }
+    let min_w = sizes.min_tab_w
+    let even_w = if count > 0u64 { visible_w / count.to_f32() } else { min_w }
+    let tab_w = std.num.min(std.num.max(min_w, even_w), MAX_TAB_WIDTH)
+    let fit = if visible_w >= min_w { (visible_w / min_w).to_u64() } else { 1u64 }
     let capacity = if count == 0u64 { 0u64 } else { std.num.min(count, fit) }
     let max_first = count - capacity
     Metrics {
@@ -177,7 +178,7 @@ pub fn layout_named(count: u64, window_w: f32, first: u64, name_text_w: f32, siz
 
 /// Lays out the tabs that fit beside `+`, with no session name.
 priv fn layout(count: u64, window_w: f32, first: u64) -> Metrics {
-    layout_named(count, window_w, first, 0.0, brex.look.sizes(brex.look.DEFAULT))
+    layout_named(count, window_w, first, 0.0, SIZES)
 }
 
 /// Where the dragged tab's left edge is in the strip, for a pointer `x` points into the strip that
@@ -645,6 +646,7 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, color
     mut v: ui.View<Msg>) {
     let sizes = state.sizes
     let font = ui.Font.sized(font_size, ui.FACE_MONO)
+    let name_font = ui.Font.sized(font_size, TAB_FACE)
     let p = palette(sizes, fg, bg, colors)
     let m = State.metrics(state)
     let lifted = State.lifted(state)
@@ -659,7 +661,7 @@ pub fn draw<Msg>(state: State, font_size: f32, fg: ui.Color, bg: ui.Color, color
             draw_name(state, font_size, p, m, hovered is .Name, mut v)
         }
         v.spacer("brex_tab_lead", ui.Sizing.Fixed { pt: m.strip_x - m.name_w }, ui.Sizing.Fill)
-        draw_tabs(state, colors, p, font, lifted, hovered, mut v)
+        draw_tabs(state, colors, p, name_font, lifted, hovered, mut v)
         v.spacer("brex_tab_rest", ui.Sizing.Fill, ui.Sizing.Fill)
         if m.plus_w > 0.0 {
             draw_plus(m, font, p, hovered is .Plus, mut v)
@@ -866,7 +868,15 @@ priv fn fit_label<Msg>(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font
     out
 }
 
-priv const SIZES: brex.look.Sizes = brex.look.sizes(brex.look.DEFAULT)
+/// The narrowest tab the scrolling and dragging tests run with, so that a few tabs fill a
+/// small bar.
+priv const TEST_MIN_W: f32 = 72.0
+
+priv const SIZES: brex.look.Sizes = narrowed(brex.look.sizes(brex.look.DEFAULT))
+
+priv fn narrowed(sizes: brex.look.Sizes) -> brex.look.Sizes {
+    brex.look.Sizes { min_tab_w: TEST_MIN_W, ..sizes }
+}
 
 priv fn view_of(active: Option<u64>, labels: [str]) -> brex.rex.SessionView {
     let windows: Vec<brex.rex.Window> = []
@@ -915,6 +925,7 @@ priv fn sample_view(active: Option<u64>) -> brex.rex.SessionView {
 
 priv fn bar_for(view: brex.rex.SessionView, window_w: f32, name_text_w: f32) -> State {
     let bar = State.new()
+    bar.sizes = SIZES
     let _ = State.resize(mut bar, window_w)
     let name = if name_text_w > 0.0 { "dev" } else { "" }
     let _ = State.set_name(mut bar, name, name_text_w)
@@ -943,7 +954,7 @@ test "tab geometry shares the strip, keeps a minimum width, and hits the same ta
     let wide = layout(2u64, 300.0, 0u64)
     assert wide.visible_w == 300.0 - PLUS_WIDTH
     assert wide.tab_w == wide.visible_w / 2.0
-    assert wide.tab_w >= MIN_TAB_WIDTH
+    assert wide.tab_w >= TEST_MIN_W
     assert wide.capacity == 2u64 && wide.max_first == 0u64
     assert Target.tab(hit(wide, 1.0, 1.0)) == .Some(0u64)
     assert Target.tab(hit(wide, wide.tab_w + 1.0, 1.0)) == .Some(1u64)
@@ -966,7 +977,7 @@ test "hits the exact tab edges with the tab to the right owning a shared edge" {
 
 test "overflow shows part of the strip and wheel scrolls it" {
     let m = layout(6u64, 300.0, 0u64)
-    assert m.tab_w == MIN_TAB_WIDTH
+    assert m.tab_w == TEST_MIN_W
     assert m.capacity == 3u64 && m.max_first == 3u64
     assert Target.tab(hit(m, m.visible_w - 1.0, 1.0)) == .Some(3u64)
 }
@@ -1203,7 +1214,7 @@ test "clicks on a scrolled tab strip give the id of the tab drawn there" {
         assert State.wheel(mut bar, brex.input.Wheel.Steps(2i64))
         let m = layout_named(6u64, 300.0, 2u64, name_text_w, SIZES)
         assert m.first == 2u64
-        assert m.tab_w == MIN_TAB_WIDTH
+        assert m.tab_w == TEST_MIN_W
         assert m.tab_w * 4.0 > m.visible_w
 
         let xs: [f32; 4] = [
@@ -1319,14 +1330,14 @@ test "the name cell hugs short names, caps long ones, and hides when narrow" {
     let narrow = layout_named(2u64, 120.0, 0u64, 20.0, SIZES)
     assert narrow.name_w == 0.0
     assert narrow.visible_w == 120.0 - PLUS_WIDTH
-    assert narrow.tab_w == MIN_TAB_WIDTH
+    assert narrow.tab_w == TEST_MIN_W
     assert narrow.capacity == 1u64
 }
 
 test "scrolled tabs keep their geometry beside the name" {
     let m = layout_named(6u64, 300.0, 2u64, 7.0, SIZES)
     assert m.name_w == 47.0 && m.strip_x == 51.0
-    assert m.tab_w == MIN_TAB_WIDTH
+    assert m.tab_w == TEST_MIN_W
     assert m.capacity == 3u64 && m.max_first == 3u64
 
     let view = sample_view(.Some(0u64))
@@ -2112,6 +2123,39 @@ test "only the active tab has a border, in the accent, and a dragged one looks l
         let over = ui.Rect.new(204.0, 0.0, 91.0, 26.0)
         let .Some(lifted) = moving.border_around(over) else { assert false; return }
         assert same_ink(lifted, accent)
+    }
+}
+
+test "a crowded bar keeps room for some seven characters of each name, in both densities" {
+    provide { ui.WindowHost } {
+        for (density, min_w) in [(brex.look.Density.Compact, 110.0f32), (.Comfortable, 119.0)] {
+            let sizes = brex.look.sizes(density)
+            let bar = bar_for(view_of(.None, ["0", "1", "2", "3", "4", "5", "6", "7"]), 600.0, 0.0)
+            bar.sizes = sizes
+            assert State.metrics(bar).tab_w == min_w
+
+            // The slot, less the gap after it, the padding, the icon and the room for the mark.
+            let room = min_w - sizes.tab_gap - sizes.tab_pad * 2.0 - sizes.badge * 1.0
+                - sizes.badge_gap * 2.0 - sizes.status
+            assert room == 56.0
+            let _ = State.set_tab_names(mut bar, [running("w0", "notes release", "vim")])
+            let out = drawn(bar, 600.0, brex.theme.builtin())
+            assert out.texts.any { t => t.starts_with("notes ") && t.ends_with("…") }
+        }
+    }
+}
+
+test "a tab's name is drawn and cut in the UI face, whatever it holds" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(600.0, 100.0, "tabbar-face", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer win.close()
+        for name in ["iiiiiiii", "café ✓ 中文 🚀"] {
+            let bar = bar_for(view_of(.None, ["0"]), 600.0, 0.0)
+            let _ = State.set_tab_names(mut bar, [running("w0", name, "vim")])
+            let out = drawn(bar, 600.0, brex.theme.builtin())
+            assert out.texts.contains(name)
+            assert (out.labels[0u64].w - win.measure_text(name, LABEL_SIZE, ui.FACE_REGULAR, "")).abs() < 1.0
+        }
     }
 }
 
