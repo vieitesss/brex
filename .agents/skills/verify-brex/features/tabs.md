@@ -18,6 +18,7 @@ the directory of the current one.
 - `tab-status` marks a tab with what its programs report: working, waiting for you, done or failed.
 - `tab-look` draws the bar in both densities: compact tabs fill 26 points, comfortable ones are 24
   points tall inside a frame in a 32 point bar.
+- `tab-popup` lists a tab's blocks below it while the pointer rests on it.
 
 ## How names work
 
@@ -70,6 +71,18 @@ its program gives a message, the message shows in place of the name, unless the 
 Rex drops `working` and `blocked` reports when their program leaves the foreground, and keeps
 `done` and `error`. A Rex without `program_status` gives no marks.
 
+## How the popup works
+
+Resting the pointer on a tab for 400 ms opens a list below it, on the tab's left edge or as far
+left as it takes to stay in the window. It has a row for each block: tiled ones in the layout's
+order, then floating and minimized ones, marked so. A row has the block's icon, its title or else
+its program, its folder, and at the right the status word, the time since it changed or else the
+progress, and the mark. The focused block's row is lighter and its title bold. It moves to another
+tab at once, and closes when the pointer leaves the tabs, on a press, key or scroll, while a tab is
+dragged and under the menu, the question and the picker. After a press, key or scroll it stays
+closed until the pointer goes to another tab. It takes no key or pointer event. It fades in unless
+animations are off.
+
 ## How to get to it (user POV)
 
 - Press ctrl+shift+t, or click `+`, for a new tab.
@@ -96,6 +109,8 @@ Preconditions:
 - **Icons.** Run `$d key "exec -a claude sleep 60" -k Return` in one tab and `$d key "exec -a nvim sleep 60" -k Return` in another, then `$d shot icons`. The first has a red square with `*`, the second a blue one with `< >`, and a shell's is magenta with `>_`.
 - **Status.** A report is an escape the shell can print: `$d key "printf '\\033]7501;state=blocked:msg=aGVsbG8=\\a'" -k Return`. Fields are separated by `:`, `msg` is base64, and `id=NAME` gives a record of its own. `done` and `error` go at once on the tab you're typing in, so report them into a background tab with `$d rex send` as under *Name of a background tab*, or from the shown one after a delay: `sleep 2; printf ...`, then switch away. `$d rex api call com.superlogical.terminal.program_status '{"session_id":"SESSION","block_id":"BLOCK"}'` shows what Rex holds. `state=working` pulses, `state=working:progress=40` fills two fifths, and `printf '\033c'` clears every record.
 - **Themes.** Copy a `colors.toml` from `/usr/share/omarchy/themes/NAME/` to `/tmp/brex-verify-$UID/$RUN/home/.local/state/omarchy/current/theme/`, then `$d close` and `$d open -s alpha`. With no file, brex uses its own dark colors.
+- **Popup.** `$d pointer move 150 12; sleep 1; $d shot popup`. The first tab's blocks are listed under it. `$d pointer move 400 12; $d shot popup2` lists the second tab's, and `$d pointer move 400 300` closes it.
+- **Popup rows.** Give a tab a split, a floating block (blocks.md) and a minimized one: `$d rex api call -s alpha session.set_layer_state '{"window_id":"WINDOW","layer_id":"LAYER","state":"minimized"}'`, with both IDs from `session.view`. A new tab for an agent: `$d rex run -s alpha -- bash -c "printf '\\033]7501;state=working\\a'; exec -a claude sleep 900"`.
 - **Unknown tab.** Run `$d close`, then `$d open -s alpha -w 9`. It exits 1 and lists the tabs there are.
 - **Names.** In a new session, `$d title` starts with `zsh` and the folder. `$d key "vi notes" -k Return` makes it start with `vi`. For a title that goes away with its program, run `$d key "sh -c 'printf \"\033]0;fix the login\007\"; sleep 4'" -k Return`: the title starts with `fix the login`, and after four seconds with `zsh` again.
 - **Name of a background tab.** With two tabs, take the first block's ID from `$d view alpha`, show the second tab, and type into the first from Rex: `$d rex send -b BLOCK "sh -c 'printf \"\033]0;building\007\"; sleep 60'"`, then `$d rex send-key -b BLOCK enter`. `$d shot names` shows `building` on the first tab.

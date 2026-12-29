@@ -172,6 +172,67 @@ pub fn focus(view: brex.rex.SessionView) -> Option<Focus> {
     })
 }
 
+/// Where a tab keeps a block.
+@derive(Copy, Eq, std.Show)
+pub enum Placing { Tiled, Floating, Minimized }
+
+/// One block of a tab, shown or not.
+pub struct Listed {
+    pub block_id: str,
+    pub label: str,
+    pub terminal: bool,
+    pub focused: bool,
+    pub place: Placing,
+}
+
+/// Every block of a tab: the tiled ones in the layout's order, then the floating, then the
+/// minimized ones.
+pub fn listed(window: brex.rex.Window) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    let layers = window.layers ?? []
+    let focus = window.focused_block_id.clone()
+    for place in [Placing.Tiled, Placing.Floating, Placing.Minimized] {
+        for layer in layers {
+            if placing(layer) != place { continue }
+            list_layer(layer, place, focus, mut out)
+        }
+    }
+    out
+}
+
+priv fn placing(layer: brex.rex.Layer) -> Placing {
+    if layer.state == MINIMIZED { return .Minimized }
+    if layer.kind == TILED { .Tiled } else { .Floating }
+}
+
+/// Adds the layer's blocks, those in its split tree first and in its order.
+priv fn list_layer(layer: brex.rex.Layer, place: Placing, focus: Option<str>, mut out: Vec<Listed>) {
+    let ids: Vec<str> = []
+    if layer.layout is .Some(tree) { leaf_ids(tree, mut ids) }
+    for block in layer.blocks ?? [] {
+        if block.block_id is .Some(id) && !ids.contains(id) { ids.push(id.clone()) }
+    }
+
+    for id in ids {
+        let block = block_of(layer, id) ?? continue
+        out.push(Listed {
+            block_id: id.clone(),
+            label: block.label.clone(),
+            terminal: block.creator_name == TERMINAL,
+            focused: focus == .Some(id.clone()),
+            place,
+        })
+    }
+}
+
+priv fn leaf_ids(node: brex.rex.Layout, mut out: Vec<str>) {
+    if node.block_id is .Some(id) { out.push(id.clone()) }
+    if node.split is .Some(split) {
+        leaf_ids(split.before, mut out)
+        leaf_ids(split.after, mut out)
+    }
+}
+
 /// The window title: the active tab's name, the session, and the places of the tab and block.
 pub fn title(name: str, session: str, focused: Focus) -> str {
     "${name} — ${session} · tab ${focused.tab_index}/${focused.tab_count} · block ${focused.block_index}/${focused.block_count}"
@@ -1263,4 +1324,24 @@ test "a tiny area keeps every edge inside it and no rectangle negative" {
 
     assert shown.blocks.len() == 3u64
     assert_partition(shown, board)
+}
+
+test "a tab's blocks are listed in the layout's order, then the floating and the minimized ones" {
+    let split = brex.rex.Layout { rect: [], split: .Some(brex.rex.Split {
+        split_id: "s", direction: "horizontal", ratio: 0.5,
+        before: brex.rex.Layout { rect: [], block_id: .Some("b2") },
+        after: brex.rex.Layout { rect: [], block_id: .Some("b1") },
+    }) }
+    let window = brex.rex.Window { focused_block_id: .Some("b1"), layers: .Some([
+        brex.rex.Layer { kind: "floating", state: "minimized", blocks: .Some([brex.rex.Block { block_id: .Some("min"), creator_name: TERMINAL }]) },
+        brex.rex.Layer { kind: "floating", state: "normal", blocks: .Some([brex.rex.Block { block_id: .Some("float"), creator_name: TERMINAL }]) },
+        brex.rex.Layer { kind: "tiled", blocks: .Some([brex.rex.Block { block_id: .Some("b1"), creator_name: TERMINAL }, brex.rex.Block { block_id: .Some("b2"), creator_name: TERMINAL }]), layout: .Some(split) },
+    ]) }
+
+    let found = listed(window)
+    let order: Vec<str> = []
+    for entry in found { order.push(entry.block_id.clone()) }
+    assert order == ["b2", "b1", "float", "min"]
+    assert found[1u64].focused && !found[0u64].focused
+    assert found[0u64].place == .Tiled && found[2u64].place == .Floating && found[3u64].place == .Minimized
 }

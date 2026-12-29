@@ -1,0 +1,729 @@
+/// The list of a tab's blocks that opens below the tab the pointer rests on: each block's program,
+/// title, folder and what it is doing.
+///
+/// It takes no key and no pointer event.
+namespace brex.popup
+
+/// How long the pointer rests on a tab before the list opens, and how long it takes to fade in.
+priv const OPEN_NS: u64 = 400_000_000u64
+priv const FADE_NS: u64 = 100_000_000u64
+
+/// The panel's sizes, in points.
+priv const WIDTH: f32 = 390.0
+priv const PAD: f32 = 4.0
+priv const GAP_BELOW_BAR: f32 = 2.0
+priv const ROW_H: f32 = 42.0
+priv const MORE_H: f32 = 24.0
+priv const SIDE_PAD: f32 = 9.0
+priv const ICON_GAP: f32 = 8.0
+priv const TAG_PAD: f32 = 4.0
+priv const TAG_H: f32 = 14.0
+priv const FOLDER_SIZE: f32 = 11.0
+
+priv const MINUTE_S: i64 = 60i64
+priv const HOUR_S: i64 = 3_600i64
+priv const DAY_S: i64 = 86_400i64
+priv const NS_PER_S: i64 = 1_000_000_000i64
+
+/// Which tab the pointer rests on, and the list while it is open.
+pub struct Popup {
+    priv state: State = .Closed,
+    priv pictures: brex.pictures.Shown = brex.pictures.Shown.new(),
+}
+
+priv enum State {
+    Closed,
+    /// The pointer is on `tab` since `since`, and the list hasn't opened.
+    Waiting { tab: str, since: u64 },
+    /// Closed by a press, a key or a scroll: it stays so until the pointer goes to another tab.
+    Dismissed { tab: str },
+    Open { tab: str, list: List },
+}
+
+priv struct List {
+    rows: Vec<Row>,
+    /// The left edge of the tab, and the app window's size.
+    left: f32,
+    window: (f32, f32),
+    opacity: f32,
+    fading_since: Option<u64>,
+    /// When the next of the rows' times reads differently.
+    next_text: Option<u64>,
+}
+
+/// What the list says of one block.
+@derive(Eq)
+priv struct Row {
+    programs: Vec<str>,
+    title: str,
+    folder: Option<str>,
+    focused: bool,
+    /// Said after the title of a block that isn't tiled.
+    tag: Option<str> = .None,
+    status: Option<Status> = .None,
+}
+
+@derive(Eq)
+priv struct Status {
+    mark: brex.names.Mark,
+    text: str,
+}
+
+pub fn Popup.new() -> Popup { Popup {} }
+
+/// Follows the pointer and what the blocks of its tab say, at `now`, the wall clock being `wall`.
+/// `resting` is the tab the pointer is on and that tab's left edge. Returns whether what shows
+/// changed.
+pub fn Popup.follow(mut p: Popup, resting: Option<(str, f32)>, view: brex.rex.SessionView,
+    names: brex.names.Names, window: (f32, f32), fades: bool, now: u64, wall: std.time.Timestamp) -> bool {
+    let .Some((tab, left)) = resting else {
+        let was_open = p.state is .Open { .. }
+        p.state = .Closed
+        return was_open
+    }
+
+    let open = match std.mem.replace(mut p.state, .Closed) {
+        // An open list goes with the pointer from tab to tab.
+        .Open { list, .. } => list,
+        .Dismissed { tab: held } if held == tab => {
+            p.state = .Dismissed { tab: held }
+            return false
+        }
+        .Waiting { tab: held, since } if held == tab => {
+            if now < since + OPEN_NS {
+                p.state = .Waiting { tab: held, since }
+                return false
+            }
+            List {
+                rows: [],
+                left: 0.0,
+                window: (0.0, 0.0),
+                opacity: 0.0,
+                fading_since: if fades { .Some(now) } else { .None },
+                next_text: .None,
+            }
+        }
+        _ => {
+            p.state = .Waiting { tab: tab.clone(), since: now }
+            return false
+        }
+    }
+    let (rows, change_in) = rows_of(tab, view, names, wall)
+    let opacity = match open.fading_since {
+        .Some(from) => std.f32.min(1.0, (now - from).to_f32() / FADE_NS.to_f32()),
+        .None => 1.0,
+    }
+    let changed = rows != open.rows || left != open.left || window != open.window || opacity != open.opacity
+
+    let list = List {
+        rows: move rows,
+        left,
+        window,
+        opacity,
+        fading_since: if opacity < 1.0 { open.fading_since } else { .None },
+        next_text: match change_in {
+            .Some(ns) => .Some(now + ns),
+            .None => .None,
+        },
+    }
+    p.state = .Open { tab: tab.clone(), list: move list }
+    changed
+}
+
+/// Closes the list, for as long as the pointer stays on the tab it is on. Returns whether it was
+/// open.
+pub fn Popup.dismiss(mut p: Popup, resting: Option<(str, f32)>) -> bool {
+    let was_open = p.state is .Open { .. }
+    p.state = match resting {
+        .Some((tab, _)) => .Dismissed { tab: tab.clone() },
+        .None => .Closed,
+    }
+    was_open
+}
+
+/// How long the loop may wait before the list opens, fades on or reads differently.
+pub fn Popup.wait_ms(p: Popup, now: u64) -> Option<u64> {
+    let at = match p.state {
+        .Open { list, .. } => if list.fading_since is .Some(_) {
+            now + brex.splits.ANIMATION_FRAME_NS
+        } else {
+            list.next_text ?? return .None
+        },
+        .Waiting { since, .. } => since + OPEN_NS,
+        _ => return .None,
+    }
+    .Some(brex.tabbar.ms_until(at, now))
+}
+
+/// Whether the list shows working dots, which have to keep moving.
+pub fn Popup.dots_shown(p: Popup) -> bool {
+    let .Open { list: open, .. } = p.state else { return false }
+    for row in open.rows {
+        if row.status is .Some(status) && status.mark == (brex.names.Mark.Working { progress: .None }) { return true }
+    }
+    false
+}
+
+/// Loads the images of the listed programs from the icons folder, `side` points wide on a display
+/// of `scale` pixels a point.
+pub fn Popup.load_pictures(mut p: Popup, mut pictures: brex.pictures.Pictures, side: f32, scale: f32,
+    mut win: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    let programs: Vec<Vec<str>> = []
+    if p.state is .Open { list: open, .. } {
+        for row in open.rows { programs.push(row.programs.clone()) }
+    }
+    p.pictures = pictures.show(programs, side, scale, mut win)
+}
+
+/// The rows of a tab's blocks, and how long until one of their times reads differently.
+priv fn rows_of(tab: str, view: brex.rex.SessionView, names: brex.names.Names, wall: std.time.Timestamp)
+    -> (Vec<Row>, Option<u64>) {
+    let rows: Vec<Row> = []
+    let change_in: Option<u64> = .None
+    for window in view.windows ?? [] {
+        if window.window_id != tab { continue }
+        for block in brex.layout.listed(window) {
+            let (row, change) = row_of(block, brex.names.Names.about(names, block.block_id), wall)
+            rows.push(move row)
+            if change is .Some(ns) { change_in = .Some(std.num.min(ns, change_in ?? ns)) }
+        }
+    }
+    (rows, change_in)
+}
+
+priv fn row_of(block: brex.layout.Listed, about: Option<brex.names.About>, wall: std.time.Timestamp)
+    -> (Row, Option<u64>) {
+    let row = Row {
+        programs: [],
+        title: if block.terminal { "" } else { block.label.clone() },
+        folder: .None,
+        focused: block.focused,
+        tag: match block.place {
+            .Tiled => .None,
+            .Floating => .Some("floating"),
+            .Minimized => .Some("minimized"),
+        },
+    }
+    let known = about ?? return (row, .None)
+
+    row.programs = known.programs.clone()
+    if block.terminal {
+        row.title = match known.title {
+            .Some(title) => title.clone(),
+            .None => if known.programs.is_empty() { "" } else { known.programs[0u64].clone() },
+        }
+    }
+    row.folder = known.folder.clone()
+
+    let .Some((mark, updated_at)) = known.status else { return (row, .None) }
+    let (text, change) = status_text(mark, updated_at, wall)
+    row.status = .Some(Status { mark, text })
+    (row, change)
+}
+
+/// A status in words, with its progress or else the time since it changed, and how long until that
+/// time reads differently.
+priv fn status_text(mark: brex.names.Mark, updated_at: str, wall: std.time.Timestamp) -> (str, Option<u64>) {
+    let word = match mark {
+        .Working { .. } => "Working",
+        .Blocked => "Waiting",
+        .Done => "Done",
+        .Error => "Failed",
+    }
+    if mark is .Working { progress: .Some(done) } { return ("$word · $done%", .None) }
+
+    // A time brex can't read says nothing.
+    let parsed = try std.time.parse_rfc3339(updated_at)
+    let .Some(at) = parsed.ok() else { return (word.clone(), .None) }
+    // A server's clock may run ahead of this one.
+    let age_ns = std.num.max(0i64, std.time.between(at, wall).ns)
+    let secs = age_ns / NS_PER_S
+    let (age, next) = if secs < MINUTE_S {
+        ("<1m", MINUTE_S)
+    } else if secs < HOUR_S {
+        let minutes = secs / MINUTE_S
+        ("${minutes}m", (minutes + 1i64) * MINUTE_S)
+    } else if secs < DAY_S {
+        let hours = secs / HOUR_S
+        ("${hours}h", (hours + 1i64) * HOUR_S)
+    } else {
+        let days = secs / DAY_S
+        ("${days}d", (days + 1i64) * DAY_S)
+    }
+    ("$word · $age", .Some((next * NS_PER_S - age_ns).to_u64()))
+}
+
+/// How many of `count` rows fit in `room` points, and how many don't: those are told of on a line
+/// of their own, which takes its room from the rows.
+priv fn fit(count: u64, room: f32) -> (u64, u64) {
+    if count.to_f32() * ROW_H <= room { return (count, 0u64) }
+    let shown = (std.num.max(0.0, room - MORE_H) / ROW_H).to_u64()
+    (shown, count - shown)
+}
+
+/// The panel's left edge and width: on the tab's left edge, moved as far left as it takes to stay
+/// inside the window.
+priv fn across(tab_left: f32, window_w: f32) -> (f32, f32) {
+    let width = std.f32.min(WIDTH, window_w)
+    // On a whole point, so that an image in it stays sharp.
+    let left = std.f32.trunc(std.f32.max(0.0, std.f32.min(tab_left, window_w - width)))
+    (left, width)
+}
+
+/// What every row is drawn with.
+priv struct Look {
+    sizes: brex.look.Sizes,
+    colors: brex.theme.Colors,
+    palette: brex.picker.Palette,
+    inner_w: f32,
+    dots_at: u64,
+}
+
+/// Draws the open list over what is behind it, below the tab bar. `dots_at` is the time the tabs'
+/// working dots are drawn at.
+pub fn Popup.draw<Msg>(p: Popup, sizes: brex.look.Sizes, colors: brex.theme.Colors, dots_at: u64,
+    mut v: ui.View<Msg>) {
+    let .Open { list: open, .. } = p.state else { return }
+    let palette = brex.picker.palette(colors.clone())
+    let (left, width) = across(open.left, open.window.0)
+    let top = sizes.bar_h + GAP_BELOW_BAR
+    let edge = brex.look.BORDER + PAD
+    let (shown, more) = fit(open.rows.len(), open.window.1 - top - edge * 2.0)
+    let more_h = if more > 0u64 { MORE_H } else { 0.0 }
+    let height = shown.to_f32() * ROW_H + more_h + edge * 2.0
+
+    let backdrop = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        opacity: open.opacity,
+        group_opacity: true,
+        ..ui.Style.plain()
+    })
+    let panel = v.style(ui.Style {
+        bg: .Some(palette.panel),
+        border: .Some(palette.mark),
+        border_w: brex.look.BORDER,
+        clip_children: true,
+        ..ui.Style.plain()
+    })
+    let look = Look { sizes, colors: colors.clone(), palette, inner_w: width - edge * 2.0, dots_at }
+
+    v.col("brex_popup", ui.Box { style: backdrop, ..ui.Box.fill() }, { mut v =>
+        v.spacer("brex_popup_above", ui.Sizing.Fill, ui.Sizing.Fixed { pt: top })
+        v.row("brex_popup_line", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: height } }, { mut v =>
+            v.spacer("brex_popup_left", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fill)
+            v.col("brex_popup_panel", ui.Box {
+                style: panel,
+                w: ui.Sizing.Fixed { pt: width },
+                h: ui.Sizing.Fixed { pt: height },
+                pad: ui.Insets.all(edge),
+            }, { mut v =>
+                for at in 0u64..shown { draw_row(open.rows[at], p.pictures, look, mut v) }
+                if more > 0u64 { draw_more(more, look, mut v) }
+            })
+        })
+    })
+}
+
+/// Draws the line that says how many rows don't fit.
+priv fn draw_more<Msg>(more: u64, look: Look, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(FOLDER_SIZE, brex.tabbar.TAB_FACE)
+    let quiet = v.style(ui.Style.plain().with_color(look.palette.quiet).with_font(font))
+    let line = ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: MORE_H }, align: ui.Align.Center }
+
+    v.row("brex_popup_more", line, { mut v =>
+        v.spacer("brex_popup_more_pad", ui.Sizing.Fixed { pt: SIDE_PAD }, ui.Sizing.Fill)
+        v.text("brex_popup_more_text", "and $more more", quiet)
+    })
+}
+
+/// Draws one block: its icon, its title over its folder, and at the end its status and mark.
+priv fn draw_row<Msg>(row: Row, pictures: brex.pictures.Shown, look: Look, mut v: ui.View<Msg>) {
+    let p = look.palette
+    let fill = if row.focused { p.chosen } else { p.panel }
+    let title_font = ui.Font.sized(brex.tabbar.LABEL_SIZE,
+        if row.focused { brex.tabbar.NAME_FACE } else { brex.tabbar.TAB_FACE })
+    let small_font = ui.Font.sized(FOLDER_SIZE, brex.tabbar.TAB_FACE)
+    let words_font = ui.Font.sized(brex.tabbar.LABEL_SIZE, brex.tabbar.TAB_FACE)
+    let title_style = v.style(ui.Style.plain().with_color(p.fg).with_font(title_font))
+    let folder_style = v.style(ui.Style.plain().with_color(p.quiet).with_font(small_font))
+
+    let mark_room = if row.status is .Some(_) { ICON_GAP + look.sizes.status } else { 0.0 }
+    let status_w = match row.status {
+        .Some(status) => ICON_GAP + std.f32.ceil(v.measure_text(status.text, words_font)),
+        .None => 0.0,
+    }
+    let room = std.f32.max(0.0, look.inner_w - SIDE_PAD * 2.0 - look.sizes.badge - ICON_GAP - status_w - mark_room)
+    let tag_w = match row.tag {
+        .Some(tag) => std.f32.ceil(v.measure_text(tag, small_font)) + TAG_PAD * 2.0,
+        .None => 0.0,
+    }
+    let tag_room = if row.tag is .Some(_) { ICON_GAP + tag_w } else { 0.0 }
+    let title = brex.picker.fit_label(mut v, row.title, room - tag_room, title_font)
+    let folder = match row.folder {
+        .Some(folder) => brex.tabbar.fit_tail(mut v, folder, room, small_font) ?? "",
+        .None => "",
+    }
+
+    let style = v.style(ui.Style.plain().with_bg(fill))
+    let line = ui.Box { style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: ROW_H }, align: ui.Align.Center }
+    v.row("brex_popup_row", line, { mut v =>
+        // A row takes paint only before its children, so the mark goes first.
+        if row.status is .Some(status) {
+            let left = look.inner_w - SIDE_PAD - look.sizes.status
+            let top = (ROW_H - look.sizes.status) / 2.0
+            brex.icons.draw_status(status.mark, left, top, look.sizes.status, look.dots_at, p.mark, p.line,
+                look.colors.clone(), mut v)
+        }
+        v.spacer("brex_popup_pad", ui.Sizing.Fixed { pt: SIDE_PAD }, ui.Sizing.Fill)
+        brex.icons.draw(row.programs, pictures.of(row.programs), look.sizes.badge, p.fg, p.bg,
+            look.colors.clone(), mut v)
+        v.spacer("brex_popup_icon_gap", ui.Sizing.Fixed { pt: ICON_GAP }, ui.Sizing.Fill)
+
+        v.col("brex_popup_text", ui.Box { w: ui.Sizing.Fixed { pt: room }, justify: ui.Justify.Center }, { mut v =>
+            v.row("brex_popup_what", ui.Box { align: ui.Align.Center }, { mut v =>
+                v.text("brex_popup_title", title, title_style)
+                if row.tag is .Some(tag) { draw_tag(tag, tag_w, small_font, p, mut v) }
+            })
+            v.text("brex_popup_folder", folder, folder_style)
+        })
+
+        if row.status is .Some(status) {
+            v.spacer("brex_popup_fill", ui.Sizing.Fill, ui.Sizing.Fill)
+            let color = match status.mark {
+                .Working { .. } => p.fg,
+                _ => brex.icons.mark_color(status.mark, p.mark, look.colors.clone()),
+            }
+            let words = v.style(ui.Style.plain().with_color(color).with_font(words_font))
+            v.text("brex_popup_status", status.text, words)
+            // The mark is painted here.
+            v.spacer("brex_popup_mark", ui.Sizing.Fixed { pt: mark_room + SIDE_PAD }, ui.Sizing.Fill)
+        }
+    })
+}
+
+/// Draws the small boxed word after the title of a block that isn't tiled.
+priv fn draw_tag<Msg>(tag: str, width: f32, font: ui.Font, p: brex.picker.Palette, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { border: .Some(p.line), border_w: brex.look.BORDER, ..ui.Style.plain() })
+    let quiet = v.style(ui.Style.plain().with_color(p.quiet).with_font(font))
+    let box = ui.Box {
+        style: frame,
+        w: ui.Sizing.Fixed { pt: width },
+        h: ui.Sizing.Fixed { pt: TAG_H },
+        align: ui.Align.Center,
+        justify: ui.Justify.Center,
+    }
+
+    v.spacer("brex_popup_tag_gap", ui.Sizing.Fixed { pt: ICON_GAP }, ui.Sizing.Fixed { pt: TAG_H })
+    v.row("brex_popup_tag", box, { mut v => v.text("brex_popup_tag_word", tag, quiet) })
+}
+
+namespace brex.rex
+
+priv fn popup_layer(kind: str, state: str, ids: [str]) -> Layer {
+    let blocks: Vec<Block> = []
+    for id in ids { blocks.push(Block { block_id: .Some(id.clone()), creator_name: brex.layout.TERMINAL }) }
+    Layer { kind: kind.clone(), state: state.clone(), blocks: .Some(move blocks) }
+}
+
+/// Two tabs: `w1` on terminal `b1`, and `w2` with `b2` beside `b3`, the focused one, a floating
+/// block and a minimized one.
+priv fn two_tabs() -> brex.rex.SessionView {
+    let split = brex.rex.Layout { rect: [], split: .Some(brex.rex.Split {
+        split_id: "s", direction: "horizontal", ratio: 0.5,
+        before: brex.rex.Layout { rect: [], block_id: .Some("b2") },
+        after: brex.rex.Layout { rect: [], block_id: .Some("b3") },
+    }) }
+    let tiled = popup_layer("tiled", "normal", ["b3", "b2"])
+    tiled.layout = .Some(split)
+
+    brex.rex.SessionView { session_id: .Some("s"), active_window_id: .Some("w1"), windows: .Some([
+        brex.rex.Window { window_id: "w1", focused_block_id: .Some("b1"), layers: .Some([popup_layer("tiled", "normal", ["b1"])]) },
+        brex.rex.Window { window_id: "w2", focused_block_id: .Some("b3"), layers: .Some([
+            popup_layer("floating", "minimized", ["min"]), popup_layer("floating", "normal", ["float"]), move tiled,
+        ]) },
+    ]) }
+}
+
+priv const SECOND: u64 = 1_000_000_000u64
+priv const MS: u64 = 1_000_000u64
+
+priv fn wall_at(time: str) -> std.time.Timestamp {
+    std.time.parse_rfc3339(time) ?? std.time.Timestamp { ns: 0i64 }
+}
+
+/// The list over `two_tabs`, the pointer on `resting` at `now`.
+priv fn step(mut p: brex.popup.Popup, resting: Option<(str, f32)>, names: brex.names.Names, now: u64) -> bool {
+    brex.popup.Popup.follow(mut p, resting, two_tabs(), names, (800.0, 600.0), true, now, wall_at("2026-12-29T10:00:00Z"))
+}
+
+priv fn on(tab: str) -> Option<(str, f32)> { .Some((tab.clone(), 100.0)) }
+
+priv fn opacity(p: brex.popup.Popup) -> Option<f32> {
+    let .Open { list, .. } = p.state else { return .None }
+    .Some(list.opacity)
+}
+
+priv fn listed_tab(p: brex.popup.Popup) -> Option<str> {
+    let .Open { tab, .. } = p.state else { return .None }
+    .Some(tab.clone())
+}
+
+test "the list opens once the pointer has rested on a tab, fades in, and closes when it leaves" {
+    let names = brex.names.Names.new()
+    let p = brex.popup.Popup.new()
+    assert brex.popup.Popup.wait_ms(p, 0u64) == .None
+    assert !step(mut p, .None, names, 0u64)
+    assert brex.popup.Popup.wait_ms(p, 0u64) == .None
+
+    assert !step(mut p, on("w1"), names, SECOND)
+    assert brex.popup.Popup.wait_ms(p, SECOND) == .Some(400u64)
+    assert !step(mut p, on("w1"), names, SECOND + 399u64 * MS)
+    assert listed_tab(p) == .None
+    assert step(mut p, on("w1"), names, SECOND + 400u64 * MS)
+    assert listed_tab(p) == .Some("w1")
+
+    assert opacity(p) == .Some(0.0)
+    assert brex.popup.Popup.wait_ms(p, SECOND + 400u64 * MS) == .Some(16u64)
+    assert step(mut p, on("w1"), names, SECOND + 450u64 * MS)
+    assert opacity(p) == .Some(0.5)
+    assert step(mut p, on("w1"), names, SECOND + 520u64 * MS)
+    assert opacity(p) == .Some(1.0)
+    // Open and whole, with no time to count: nothing to wake for.
+    assert brex.popup.Popup.wait_ms(p, SECOND + 520u64 * MS) == .None
+    assert !step(mut p, on("w1"), names, 2u64 * SECOND)
+
+    // Another tab's list is there at once, whole.
+    assert step(mut p, on("w2"), names, 2u64 * SECOND)
+    assert listed_tab(p) == .Some("w2")
+    assert opacity(p) == .Some(1.0)
+
+    assert step(mut p, .None, names, 2u64 * SECOND)
+    assert listed_tab(p) == .None
+    assert brex.popup.Popup.wait_ms(p, 2u64 * SECOND) == .None
+}
+
+test "without animations the list doesn't fade" {
+    let p = brex.popup.Popup.new()
+    let names = brex.names.Names.new()
+    let _ = brex.popup.Popup.follow(mut p, on("w1"), two_tabs(), names, (800.0, 600.0), false, 0u64, wall_at(""))
+    let _ = brex.popup.Popup.follow(mut p, on("w1"), two_tabs(), names, (800.0, 600.0), false, brex.popup.OPEN_NS, wall_at(""))
+    assert opacity(p) == .Some(1.0)
+}
+
+test "a list that was dismissed stays closed until the pointer goes to another tab" {
+    let names = brex.names.Names.new()
+    let p = brex.popup.Popup.new()
+    let _ = step(mut p, on("w1"), names, 0u64)
+    assert !brex.popup.Popup.dismiss(mut p, on("w1"))
+    assert brex.popup.Popup.wait_ms(p, 0u64) == .None
+    assert !step(mut p, on("w1"), names, SECOND)
+    assert listed_tab(p) == .None
+
+    let _ = step(mut p, on("w2"), names, SECOND)
+    assert step(mut p, on("w2"), names, SECOND + brex.popup.OPEN_NS)
+    assert brex.popup.Popup.dismiss(mut p, on("w2"))
+    assert listed_tab(p) == .None
+
+    // Leaving the tabs and coming back is resting on it again.
+    let _ = step(mut p, .None, names, 2u64 * SECOND)
+    let _ = step(mut p, on("w2"), names, 2u64 * SECOND)
+    assert step(mut p, on("w2"), names, 2u64 * SECOND + brex.popup.OPEN_NS)
+}
+
+priv fn runs(block_id: str, program: str, cwd: str) -> str {
+    block_event(block_id, "process_changed", "{\"generation\":2,\"foreground\":{\"pid\":7,\"name\":\"${program}\",\"cwd\":\"${cwd}\"}}")
+}
+
+priv fn reports(block_id: str, state: str, updated_at: str, progress: Option<u64> = .None) -> str {
+    let more = match progress {
+        .Some(done) => ",\"progress\":$done",
+        .None => "",
+    }
+    block_event(block_id, "program_status_changed",
+        "{\"id\":\"\",\"record\":{\"state\":\"${state}\"${more},\"updated_at\":\"${updated_at}\"},\"reason\":\"report\"}")
+}
+
+/// What is known of `two_tabs`'s terminals after Rex has sent `events`.
+priv fn heard(events: Vec<str>) -> brex.names.Names
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random } fails { brex.rex.Error } {
+    let names = brex.names.Names.new()
+    brex.names.Names.follow(mut names, two_tabs())
+    let (c, server) = test_replies(events)?
+    defer std.sys.Net.close_quiet(move server)
+    defer c.close()
+    c.watch("s")
+    let poll = ControlPoll.open(c)?
+    defer poll.close()
+    c.pull(mut poll)?
+    brex.names.Names.read(mut names, mut c, "s", SECOND)?
+    names
+}
+
+priv fn said(row: brex.popup.Row) -> str {
+    match row.status {
+        .Some(status) => status.text.clone(),
+        .None => "",
+    }
+}
+
+test "the rows go in the layout's order, then floating and minimized, each with its words" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let names = heard([
+            runs("b2", "nvim", "/src/a"), title_event("b2", "notes - NVIM"), runs("b3", "claude", "/src/b"),
+            reports("b3", "working", "2026-12-29T09:56:00Z"), runs("float", "k9s", "/src"),
+            reports("float", "working", "2026-12-29T09:56:00Z", .Some(40u64)),
+            reports("min", "blocked", "2026-12-29T09:58:00+00:00"),
+        ])?
+        let p = brex.popup.Popup.new()
+        let _ = step(mut p, on("w2"), names, 0u64)
+        let _ = step(mut p, on("w2"), names, SECOND)
+        let .Open { list: open, .. } = p.state else { assert false }
+
+        let titles: Vec<str> = []
+        let words: Vec<str> = []
+        let tags: Vec<str> = []
+        for row in open.rows {
+            titles.push(row.title.clone())
+            words.push(said(row))
+            tags.push(row.tag.clone() ?? "")
+        }
+        assert titles == ["notes - NVIM", "claude", "k9s", ""]
+        assert words == ["", "Working · 4m", "Working · 40%", "Waiting · 2m"]
+        assert tags == ["", "", "floating", "minimized"]
+        assert open.rows[0u64].folder == .Some("/src/a") && open.rows[3u64].folder == .None
+        assert open.rows[1u64].focused && !open.rows[0u64].focused
+    }
+}
+
+/// What a status done at ten says at `now`.
+priv fn done_at(now: str) -> (str, Option<u64>) {
+    brex.popup.status_text(.Done, "2026-12-29T10:00:00Z", wall_at(now))
+}
+
+test "a status says the time since it changed, and asks to wake only when that reads differently" {
+    let at = "2026-12-29T10:00:00Z"
+    assert done_at(at) == ("Done · <1m", .Some(60u64 * SECOND))
+    assert done_at("2026-12-29T10:04:30.5Z") == ("Done · 4m", .Some(29_500u64 * MS))
+    assert done_at("2026-12-29T12:30:00Z") == ("Done · 2h", .Some(1800u64 * SECOND))
+    assert done_at("2027-01-01T10:00:00Z") == ("Done · 3d", .Some(86_400u64 * SECOND))
+    // A server's clock may run ahead.
+    assert done_at("2026-12-29T09:59:00Z") == ("Done · <1m", .Some(60u64 * SECOND))
+    assert brex.popup.status_text(.Error, "t1", wall_at(at)) == ("Failed", .None)
+}
+
+test "an open list follows what its blocks say, and the time counts on" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let names = heard([reports("b1", "working", "2026-12-29T09:59:30Z")])?
+        let p = brex.popup.Popup.new()
+        let _ = step(mut p, on("w1"), names, 0u64)
+        let _ = step(mut p, on("w1"), names, SECOND)
+        let _ = step(mut p, on("w1"), names, 2u64 * SECOND)
+        assert brex.popup.Popup.dots_shown(p)
+        assert brex.popup.Popup.wait_ms(p, 2u64 * SECOND) == .Some(30_000u64)
+
+        let renamed = heard([title_event("b1", "build"), reports("b1", "done", "2026-12-29T10:00:00Z")])?
+        assert step(mut p, on("w1"), renamed, 3u64 * SECOND)
+        assert !brex.popup.Popup.dots_shown(p)
+        assert !step(mut p, on("w1"), renamed, 3u64 * SECOND)
+    }
+}
+
+test "the most rows that brex.popup.fit show, and a line says how many more there are" {
+    assert brex.popup.fit(3u64, 3.0 * brex.popup.ROW_H) == (3u64, 0u64)
+    assert brex.popup.fit(4u64, 3.0 * brex.popup.ROW_H) == (2u64, 2u64)
+    assert brex.popup.fit(4u64, 3.0 * brex.popup.ROW_H + brex.popup.MORE_H) == (3u64, 1u64)
+    assert brex.popup.fit(4u64, 0.0) == (0u64, 4u64)
+}
+
+test "the panel starts at its tab's left edge, and moves left to stay inside the window" {
+    assert brex.popup.across(120.5, 1000.0) == (120.0, brex.popup.WIDTH)
+    assert brex.popup.across(900.0, 1000.0) == (1000.0 - brex.popup.WIDTH, brex.popup.WIDTH)
+    assert brex.popup.across(200.0, 300.0) == (0.0, 300.0)
+}
+
+@derive(Copy) priv struct TestApp {}
+
+@derive(Copy) priv enum TestMsg { Unused }
+
+/// The texts the open list draws in a window of `window` points, each with its rectangle in
+/// pixels.
+priv fn drawn_runs(p: brex.popup.Popup, window: (f32, f32)) -> Vec<(str, [f32; 4])> needs { ui.WindowHost } {
+    let win = ui.Window.open(window.0, window.1, "popup-drawn", .Dark, .Headless { scale: .Scale1x })
+    defer win.close()
+    let scene = ui.Scene.open<TestMsg>(64u64, window.0, window.1)
+    defer scene.close()
+    let _ = scene.step_host_text_with(TestApp {}, mut win, win.host_text(), {
+        |_app: TestApp, mut v: ui.View<TestMsg>| {
+            v.stack("screen", ui.Box.fill()) { mut v =>
+                brex.popup.Popup.draw(p, brex.look.sizes(.Compact), test_colors(), 0u64, mut v)
+            }
+        }
+    })
+
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let out: Vec<(str, [f32; 4])> = []
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    for run in fb.runs {
+        let from = run.byte_off.to_u64()
+        let text = std.text.from_utf8_lossy(bytes[from..from + run.byte_len.to_u64()])
+        out.push((move text, std.simd.f32x4.to_array(run.rect)))
+    }
+    out
+}
+
+priv fn drawn_texts(p: brex.popup.Popup, window: (f32, f32)) -> Vec<str> needs { ui.WindowHost } {
+    let out: Vec<str> = []
+    for (text, _) in drawn_runs(p, window) { out.push(text.clone()) }
+    out
+}
+
+test "long titles and folders are cut, and rows that don't fit are counted" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let long = "a title that goes on and on, much further than the panel could ever hold, and on"
+        let names = heard([
+            title_event("b2", long), runs("b2", "nvim", "/src/a/folder/that/is/nested/far/too/deep/to/show/whole/anywhere/at/all/end"),
+        ])?
+        let p = brex.popup.Popup.new()
+        let _ = step(mut p, on("w2"), names, 0u64)
+        let _ = step(mut p, on("w2"), names, SECOND)
+
+        let all = drawn_texts(p, (800.0, 600.0))
+        let cut_title = false
+        let cut_folder = false
+        for text in all {
+            if text.starts_with("a title") && text.ends_with("…") { cut_title = true }
+            if text.starts_with("…") && text.ends_with("/at/all/end") { cut_folder = true }
+        }
+        assert cut_title && cut_folder
+        assert all.contains("floating") && all.contains("minimized")
+
+        // Room for two rows and the line about the rest.
+        let tall = brex.look.sizes(.Compact).bar_h + brex.popup.GAP_BELOW_BAR + 2.0 * brex.popup.ROW_H + brex.popup.MORE_H + 2.0 * (brex.look.BORDER + brex.popup.PAD)
+        let _ = brex.popup.Popup.follow(mut p, on("w2"), two_tabs(), names, (800.0, tall), true, 2u64 * SECOND, wall_at(""))
+        let few = drawn_texts(p, (800.0, tall))
+        assert few.contains("and 2 more") && !few.contains("floating")
+    }
+}
+
+test "a row's status words end before its mark" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let names = heard([reports("b1", "blocked", "2026-12-29T09:56:00Z")])?
+        let p = brex.popup.Popup.new()
+        let _ = step(mut p, on("w1"), names, 0u64)
+        let _ = step(mut p, on("w1"), names, SECOND)
+
+        // The mark sits at the row's end, inside the panel that starts on the tab's left edge.
+        let sizes = brex.look.sizes(.Compact)
+        let mark_left = 100.0 + brex.popup.WIDTH - brex.look.BORDER - brex.popup.PAD - brex.popup.SIDE_PAD - sizes.status
+        let found = false
+        for (text, rect) in drawn_runs(p, (800.0, 600.0)) {
+            if !text.starts_with("Waiting") { continue }
+            found = true
+            assert rect[0u64] + rect[2u64] <= mark_left
+        }
+        assert found
+    }
+}

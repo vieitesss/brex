@@ -33,6 +33,7 @@ pub struct Contents {
     /// The tab laid out last, whose blocks may move from where they are.
     priv shown_tab: Option<str> = .None,
     priv pictures: brex.pictures.Pictures = brex.pictures.Pictures.new(),
+    priv popup: brex.popup.Popup = brex.popup.Popup.new(),
 }
 
 /// What the loop must do with an event `Contents.take` saw.
@@ -251,6 +252,12 @@ pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Even
     if event.raw.kind == ui.engine.EV_FOCUS {
         brex.splits.Splits.set_focus(mut c.splits, mut win, true, now)
     }
+    let dismisses = covered || match event.raw.kind {
+        ui.engine.EV_DOWN | ui.engine.EV_SCROLL | ui.engine.EV_KEY | ui.engine.EV_TEXT
+            | ui.engine.EV_COMMIT => true,
+        _ => false,
+    }
+    if dismisses { dismiss_popup(mut c) }
     if covered {
         end_drag(mut c)
         brex.splits.Splits.release_headers(mut c.splits)
@@ -275,7 +282,8 @@ pub fn Contents.take(mut c: Contents, mut win: ui.Window, event: brex.input.Even
 /// of its ends.
 pub fn Contents.tick(mut c: Contents, mut win: ui.Window, now: u64) needs { ui.WindowHost } {
     brex.splits.Splits.tick(mut c.splits, mut win, now)
-    if brex.tabbar.State.tick(mut c.tabs_bar, now) { c.tabs_dirty = true }
+    let dots = brex.popup.Popup.dots_shown(c.popup)
+    if brex.tabbar.State.tick(mut c.tabs_bar, now, dots) { c.tabs_dirty = true }
 }
 
 priv fn end_drag(mut c: Contents) {
@@ -336,10 +344,12 @@ pub fn Contents.wait_ms(c: Contents, picker_open: bool, wait: brex.terminal.Loop
         if brex.splits.Splits.has_unsent_keys(c.splits) { 0u64 } else { idle_ms }
     } else {
         let blocks = brex.splits.Splits.loop_wait(c.splits, wait, now)
-        let bar = brex.tabbar.State.wait_ms(c.tabs_bar, now) ?? blocks
+        let dots = brex.popup.Popup.dots_shown(c.popup)
+        let bar = brex.tabbar.State.wait_ms(c.tabs_bar, now, dots) ?? blocks
         let names = brex.names.Names.wait_ms(c.names, now) ?? blocks
         let header = brex.splits.Splits.header_wait_ms(c.splits, now) ?? blocks
-        std.num.min(std.num.min(blocks, header), std.num.min(bar, names))
+        let popup = brex.popup.Popup.wait_ms(c.popup, now) ?? blocks
+        std.num.min(std.num.min(blocks, header), std.num.min(popup, std.num.min(bar, names)))
     }
     std.num.min(other, brex.splits.Splits.animation_wait_ms(c.splits, now) ?? other)
 }
@@ -468,7 +478,9 @@ priv fn show<Msg: std.Clone + std.Storable>(mut c: Contents, colors: brex.theme.
     let screen = Screen { look: c.look, colors: colors.clone(), fg, bg }
     let kind = scene.step_host_with(screen, mut win, |screen: Screen, mut v: ui.View<Msg>| {
         v.stack("brex_window", ui.Box.fill()) { mut v =>
-            draw_screen(c.splits, c.tabs_bar, screen, mut v)
+            draw_screen(c.splits, c.tabs_bar, screen.clone(), mut v)
+            brex.popup.Popup.draw(c.popup, brex.look.sizes(screen.look.density), screen.colors.clone(),
+                brex.tabbar.State.dots_time(c.tabs_bar), mut v)
             cover(mut v)
         }
     })
@@ -487,6 +499,8 @@ pub fn Contents.load_pictures(mut c: Contents, mut win: ui.Window) needs { ui.Wi
     let scale = brex.terminal.display_scale(win)
     brex.tabbar.State.load_pictures(mut c.tabs_bar, mut c.pictures, scale, mut win)
     brex.splits.Splits.load_pictures(mut c.splits, mut c.pictures, scale, mut win)
+    let badge = brex.look.sizes(c.look.density).badge
+    brex.popup.Popup.load_pictures(mut c.popup, mut c.pictures, badge, scale, mut win)
 }
 
 /// Trades the images read from the icons folder for `kept`: they outlive one session's contents.
@@ -498,8 +512,24 @@ pub fn Contents.swap_pictures(mut c: Contents, mut kept: brex.pictures.Pictures)
 /// Draws the bar and the blocks with `cover` over them. They draw again once the cover goes.
 pub fn Contents.draw_under<Msg: std.Clone + std.Storable>(mut c: Contents, colors: brex.theme.Colors,
     mut win: ui.Window, mut scene: ui.Scene<Msg>, cover: |mut ui.View<Msg>| -> ()) needs { ui.WindowHost } {
+    dismiss_popup(mut c)
     show(mut c, colors, mut win, mut scene, cover)
     c.tabs_dirty = true
+}
+
+/// Opens, updates or closes the list of the blocks of the tab the pointer rests on, at `now`, the
+/// wall clock being `wall`.
+pub fn Contents.follow_popup(mut c: Contents, view: brex.rex.SessionView, window: (f32, f32), now: u64,
+    wall: std.time.Timestamp) {
+    let resting = brex.tabbar.State.resting_tab(c.tabs_bar)
+    if brex.popup.Popup.follow(mut c.popup, resting, view, c.names, window, c.look.animations, now, wall) {
+        c.tabs_dirty = true
+    }
+}
+
+priv fn dismiss_popup(mut c: Contents) {
+    let resting = brex.tabbar.State.resting_tab(c.tabs_bar)
+    if brex.popup.Popup.dismiss(mut c.popup, resting) { c.tabs_dirty = true }
 }
 
 /// Draws the bar and the blocks and clears their need to draw.
@@ -1798,5 +1828,200 @@ test "splits glide in the tab on screen unless animations are off, and not for a
         moved.active_window_id = .Some("w2")
         let _ = brex.contents.Contents.follow(mut contents, moved, mut win, (400.0, 160.0), now)
         assert test_wait(contents, now) != 16u64
+    }
+}
+
+/// Two tabs: `w1` on terminal `b1`, and `w2` on `b2` with a floating block over it.
+priv fn popup_view() -> SessionView {
+    let view = named_tabs_view("")
+    let layers: Vec<Layer> = []
+    for (kind, block_id) in [("tiled", "b2"), ("floating", "f")] {
+        layers.push(Layer { kind: kind.clone(), blocks: .Some([Block { block_id: .Some(block_id.clone()), creator_name: brex.layout.TERMINAL }]) })
+    }
+    let windows = view.windows ?? []
+    windows[1u64].layers = .Some(move layers)
+    view.windows = .Some(move windows)
+    view
+}
+
+priv const POPUP_WINDOW: (f32, f32) = (600.0, 400.0)
+
+/// Where each tab is, and a place in the blocks.
+priv const ON_W1: (f32, f32) = (100.0, 10.0)
+priv const ON_W2: (f32, f32) = (300.0, 10.0)
+priv const IN_BLOCKS: (f32, f32) = (300.0, 200.0)
+
+priv fn feed_popup(mut c: brex.contents.Contents, mut win: ui.Window, kind: u32, at: (f32, f32),
+    covered: bool = false) -> brex.contents.Heard needs { ui.WindowHost } {
+    let raw = ui.engine.HostEvent { kind, mods: 0u32, a: brex.input.fixed(at.0), b: brex.input.fixed(at.1), t_ns: 0u64 }
+    brex.contents.Contents.take(mut c, mut win, brex.input.decode(raw), covered, 0u64)
+}
+
+priv fn follow_popup(mut c: brex.contents.Contents, now: u64) {
+    brex.contents.Contents.follow_popup(mut c, popup_view(), POPUP_WINDOW, now, std.time.Timestamp { ns: 0i64 })
+}
+
+/// Rests the pointer on the second tab from `now` until its list is open and whole.
+priv fn rest_on_w2(mut c: brex.contents.Contents, mut win: ui.Window, now: u64) needs { ui.WindowHost } {
+    let _ = feed_popup(mut c, mut win, ui.engine.EV_MOVE, IN_BLOCKS)
+    follow_popup(mut c, now)
+    let _ = feed_popup(mut c, mut win, ui.engine.EV_MOVE, ON_W2)
+    follow_popup(mut c, now)
+    follow_popup(mut c, now + 1_000_000_000u64)
+    follow_popup(mut c, now + 2_000_000_000u64)
+}
+
+/// Whether a frame has the list in it: only the list calls a block floating.
+priv fn popup_drawn(mut c: brex.contents.Contents, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    let scene = ui.Scene.open<brex.window.Nothing>(512u64, POPUP_WINDOW.0, POPUP_WINDOW.1)
+    defer scene.close()
+    brex.contents.Contents.draw(mut c, test_colors(), mut win, mut scene)
+
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    for run in fb.runs {
+        let from = run.byte_off.to_u64()
+        if std.text.from_utf8_lossy(bytes[from..from + run.byte_len.to_u64()]) == "floating" { return true }
+    }
+    false
+}
+
+/// `popup_view` in a window, with Rex refusing to tell about its terminals, so that there is
+/// nothing left to wake for.
+priv fn follow_popup_view(mut c: brex.contents.Contents, mut win: ui.Window)
+    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let _ = brex.contents.Contents.follow(mut c, popup_view(), mut win, POPUP_WINDOW, 0u64)
+    brex.contents.Contents.resize(mut c, popup_view(), mut win, POPUP_WINDOW, false, 0u64)
+    let _ = popup_drawn(mut c, mut win)
+    let refusals: Vec<str> = []
+    for id in 1u64..4u64 { refusals.push(failed(id, "not_found", "no block")) }
+    let (rex, server) = test_replies(refusals)?
+    defer std.sys.Net.close_quiet(move server)
+    defer rex.close()
+    for _ in 0..3 { brex.contents.Contents.read_names(mut c, mut rex, "s", popup_view(), 0u64)? }
+}
+
+priv fn popup_wait(c: brex.contents.Contents, now: u64) -> u64 {
+    let calm = brex.terminal.LoopWait { drained: true, changed: false }
+    brex.contents.Contents.wait_ms(c, false, calm, now, 5_000u64)
+}
+
+test "resting on a tab lists its blocks, and a press, key, scroll or cover closes the list" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(POPUP_WINDOW.0, POPUP_WINDOW.1, "popup-closes", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        follow_popup_view(mut contents, mut win)?
+        assert !popup_drawn(mut contents, mut win)
+        let idle = popup_wait(contents, 0u64)
+        assert idle > 400u64
+
+        let _ = feed_popup(mut contents, mut win, ui.engine.EV_MOVE, ON_W2)
+        follow_popup(mut contents, 0u64)
+        assert popup_wait(contents, 0u64) == 400u64
+
+        let second = 1_000_000_000u64
+        let turn = 0u64
+        for kind in [ui.engine.EV_DOWN, ui.engine.EV_KEY, ui.engine.EV_TEXT, ui.engine.EV_SCROLL] {
+            turn += 10u64
+            rest_on_w2(mut contents, mut win, turn * second)
+            assert popup_drawn(mut contents, mut win)
+
+            let heard = feed_popup(mut contents, mut win, kind, ON_W2)
+            // A key goes on to the shortcuts and the terminal as before.
+            if kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT { assert heard is .Pass }
+            follow_popup(mut contents, (turn + 2u64) * second)
+            assert !popup_drawn(mut contents, mut win)
+            // Resting on the same tab doesn't bring it back, and nothing wakes for it.
+            follow_popup(mut contents, (turn + 3u64) * second)
+            assert !popup_drawn(mut contents, mut win) && popup_wait(contents, (turn + 3u64) * second) == idle
+        }
+
+        // A menu, question or picker over the blocks.
+        rest_on_w2(mut contents, mut win, 100u64 * second)
+        assert popup_drawn(mut contents, mut win)
+        let _ = feed_popup(mut contents, mut win, ui.engine.EV_KEY, ON_W2, true)
+        assert !popup_drawn(mut contents, mut win)
+
+        // One that opens with no event, as another client can have it.
+        rest_on_w2(mut contents, mut win, 110u64 * second)
+        let scene = ui.Scene.open<brex.window.Nothing>(512u64, POPUP_WINDOW.0, POPUP_WINDOW.1)
+        defer scene.close()
+        brex.contents.Contents.draw_under(mut contents, test_colors(), mut win, mut scene, { |mut v: ui.View<brex.window.Nothing>|
+            v.spacer("cover", ui.Sizing.Fill, ui.Sizing.Fill)
+        })
+        follow_popup(mut contents, 120u64 * second)
+        assert !popup_drawn(mut contents, mut win)
+
+        // Leaving the tabs, and leaving the window, which reports a point outside it.
+        for away in [IN_BLOCKS, (0.0 - 1.0, 0.0 - 1.0)] {
+            rest_on_w2(mut contents, mut win, 130u64 * second)
+            assert popup_drawn(mut contents, mut win)
+            let _ = feed_popup(mut contents, mut win, ui.engine.EV_MOVE, away)
+            follow_popup(mut contents, 140u64 * second)
+            assert !popup_drawn(mut contents, mut win) && popup_wait(contents, 140u64 * second) == idle
+        }
+
+        // A tab dragged over another one, whose list doesn't open. The first tab is the one dragged:
+        // `popup_drawn` knows only the second one's list.
+        let _ = feed_popup(mut contents, mut win, ui.engine.EV_MOVE, ON_W1)
+        let _ = feed_popup(mut contents, mut win, ui.engine.EV_DOWN, ON_W1)
+        let _ = feed_popup(mut contents, mut win, ui.engine.EV_MOVE, ON_W2)
+        follow_popup(mut contents, 160u64 * second)
+        follow_popup(mut contents, 170u64 * second)
+        assert !popup_drawn(mut contents, mut win)
+    }
+}
+
+test "the pointer below the bar reaches the blocks as it did with no list" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(POPUP_WINDOW.0, POPUP_WINDOW.1, "popup-pointer", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        follow_popup_view(mut contents, mut win)?
+        rest_on_w2(mut contents, mut win, 0u64)
+        assert popup_drawn(mut contents, mut win)
+
+        // Where the list is, a press is the block's: no tab, and nothing of the list's.
+        assert feed_popup(mut contents, mut win, ui.engine.EV_DOWN, (ON_W2.0, 60.0)) is .Done
+        assert !popup_drawn(mut contents, mut win)
+    }
+}
+
+test "the list's working dots move, though the tab shows another mark, and stop with it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(POPUP_WINDOW.0, POPUP_WINDOW.1, "popup-dots", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        follow_popup_view(mut contents, mut win)?
+        let idle = popup_wait(contents, 0u64)
+        assert idle > 33u64
+        send_event(server, status_changed("b2", "blocked", "t"))
+        send_event(server, status_changed("f", "working", "t"))
+        c.pull(mut poll)?
+        contents.read_names(mut c, "s", popup_view(), 1_000_000_000u64)?
+        assert popup_wait(contents, 1_000_000_000u64) == idle
+
+        rest_on_w2(mut contents, mut win, 2_000_000_000u64)
+        let _ = popup_drawn(mut contents, mut win)
+        let open = 4_000_000_000u64
+        assert popup_wait(contents, open) <= 33u64
+        brex.contents.Contents.tick(mut contents, mut win, open + 40_000_000u64)
+        assert brex.contents.Contents.needs_draw(contents)
+
+        let _ = feed_popup(mut contents, mut win, ui.engine.EV_MOVE, IN_BLOCKS)
+        follow_popup(mut contents, open + 80_000_000u64)
+        assert popup_wait(contents, open + 80_000_000u64) == idle
     }
 }
