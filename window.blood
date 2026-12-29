@@ -135,9 +135,9 @@ priv fn run_session_next(session: str, session_label: str, path: str, mut win: u
             if from is .Named {
                 fail brex.rex.Error.Refused { code, message }
             }
-            enter_full_picker(mut shell.picker, mut win, mut rex, .Some(session.clone()), brex.session_picker.LeftSession.Detach, shell.input.size().1)?
-            shell.picker.refuse("open", code, message, shell.input.size().1)
-            shell.picker.resize(mut scene, shell.input.size())
+            let refusal = Refusal { action: "open", code: code.clone(), message: message.clone() }
+            show_full_picker(mut shell.picker, mut win, mut rex, mut scene, shell.input.size(), .AsLeft,
+                .Some(session.clone()), brex.session_picker.LeftSession.Detach, .Some(move refusal))?
             return AfterSession { next: WindowNext.Picker, ended: false }
         }
         e => fail e,
@@ -247,12 +247,12 @@ priv fn leave_session(mut win: ui.Window, mut rex: brex.rex.Control,
 
     if stay_picker {
         let held = std.mem.replace(mut overlay, .None)
-        match held {
-            .Some(kept) => picker.adopt(move kept)
-            .None => picker.reset(size.1)
+        let start: PickerStart = match move held {
+            .Some(kept) => .Kept(move kept),
+            .None => .Reset,
         }
-        picker.resize(mut scene, size)
-        enter_full_picker(mut picker, mut win, mut rex, .Some(session_id.clone()), brex.session_picker.LeftSession.Detach, size.1)?
+        show_full_picker(mut picker, mut win, mut rex, mut scene, size, move start,
+            .Some(session_id.clone()), brex.session_picker.LeftSession.Detach, .None)?
         return WindowNext.Picker
     }
 
@@ -270,10 +270,9 @@ priv fn leave_session(mut win: ui.Window, mut rex: brex.rex.Control,
             after_end: true,
         },
         AfterEnd.Refused { action, code, message } => {
-            picker.reset(size.1)
-            enter_full_picker(mut picker, mut win, mut rex, .Some(session_id.clone()), brex.session_picker.LeftSession.Detach, size.1)?
-            picker.refuse(action, code, message, size.1)
-            picker.resize(mut scene, size)
+            let refusal = Refusal { action, code, message }
+            show_full_picker(mut picker, mut win, mut rex, mut scene, size, .Reset,
+                .Some(session_id.clone()), brex.session_picker.LeftSession.Detach, .Some(move refusal))?
             WindowNext.Picker
         }
     }
@@ -344,12 +343,38 @@ priv fn open_after_end(mut rex: brex.rex.Control, move sessions: Vec<brex.rex.Se
     }
 }
 
-/// Enters the app-window picker, giving the window its title, and takes the session it left.
-priv fn enter_full_picker(mut picker: brex.session_picker.OpenPicker, mut win: ui.Window,
-    mut rex: brex.rex.Control, session_id: Option<str>, left: brex.session_picker.LeftSession, height: f32)
-    needs { ui.WindowHost, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    picker.enter(mut rex, session_id, left, height)?
+/// Which picker the app window shows: the one kept from over the session, the app window's own
+/// with its search cleared, or the app window's own as it was left.
+priv enum PickerStart {
+    Kept(brex.session_picker.OpenPicker),
+    Reset,
+    AsLeft,
+}
+
+/// Why Rex refused what would have been shown instead of the picker.
+priv struct Refusal {
+    action: str,
+    code: str,
+    message: str,
+}
+
+/// Shows the app-window picker: takes the session it left, gives the window its title, and shows
+/// any refusal.
+priv fn show_full_picker(mut picker: brex.session_picker.OpenPicker, mut win: ui.Window,
+    mut rex: brex.rex.Control, mut scene: ui.Scene<Nothing>, size: (f32, f32), move start: PickerStart,
+    session_id: Option<str>, left: brex.session_picker.LeftSession, refusal: Option<Refusal>)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    match move start {
+        .Kept(kept) => picker.adopt(move kept, size.1)
+        .Reset => picker.reset(size.1)
+        .AsLeft => {}
+    }
+
+    picker.enter(mut rex, session_id, left, size.1)?
     let _ = win.set_title("brex")
+
+    if refusal is .Some(r) { picker.refuse(r.action, r.code, r.message, size.1) }
+    picker.resize(mut scene, size)
 }
 
 fn plain_picker_escape(event: ui.engine.HostEvent) -> bool {
@@ -392,20 +417,11 @@ priv fn overlay_event(mut live: brex.live.Live, mut win: ui.Window, input: Input
             for forwarded in events {
                 let platform = brex.keys.event_to_platform(forwarded)
                 let decoded = brex.input.decode(platform)
-                match picker.feed(decoded, input.size()) {
-                    .None | .Redraw => {}
-                    .Close => { outcome = brex.session_picker.Outcome.Close; break }
-                    .Closed => { outcome = brex.session_picker.Outcome.Closed; break }
-                    .Choose(row) => {
-                        flush_before_switch(mut live, mut rex, true, now)?
-                        match picker.choose(mut rex, row, input.size().1)? {
-                            .Opened { session_id, label, view } => {
-                                outcome = brex.session_picker.Outcome.Opened { session_id, label, view }
-                                break
-                            }
-                            .None | .Refused | .Close | .Closed => {}
-                        }
-                    }
+                let action = picker.feed(decoded, input.size())
+                flush_before_switch(mut live, mut rex, action is .Choose(_), now)?
+                match picker.act(mut rex, move action, input.size().1)? {
+                    .None | .Refused => {}
+                    done => { outcome = move done; break }
                 }
             }
             outcome
@@ -479,33 +495,6 @@ priv fn run_queued(mut live: brex.live.Live, mut win: ui.Window, mut input: Inpu
     .Continue
 }
 
-priv struct PickerScreen {
-    state: brex.picker.State,
-    window: (f32, f32),
-    fg: ui.Color,
-    bg: ui.Color,
-}
-
-fn draw_picker_screen(screen: PickerScreen, mut v: ui.View<Nothing>) {
-    brex.picker.draw(screen.state, screen.window.0, screen.window.1, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
-}
-
-priv fn draw_picker(mut win: ui.Window, mut scene: ui.Scene<Nothing>, state: brex.picker.State,
-    colors: brex.theme.Colors, window: (f32, f32)) needs { ui.WindowHost } {
-    let (fg, bg) = brex.theme.fg_bg(colors.terminal)
-    scene.invalidate()
-    let kind = scene.step_host_with(PickerScreen { state: state.clone(), window, fg, bg }, mut win, draw_picker_screen)
-    let _ = win.present(mut scene, kind, scene.wants_frame())
-}
-
-priv fn draw_picker_if_dirty(mut picker: brex.session_picker.OpenPicker, mut win: ui.Window,
-    mut scene: ui.Scene<Nothing>, colors: brex.theme.Colors, window: (f32, f32)) needs { ui.WindowHost } {
-    if picker.needs_draw() {
-        draw_picker(mut win, mut scene, brex.session_picker.OpenPicker.state(picker), colors, window)
-        picker.drawn()
-    }
-}
-
 priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex.rex.ControlPoll,
     mut picker: brex.session_picker.OpenPicker, mut input: Input, mut scene: ui.Scene<Nothing>, mut watches: brex.live.Watches,
     colors: brex.theme.Colors) -> WindowNext
@@ -513,7 +502,6 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
     fails { brex.rex.Error } {
     watches.control(win, rex)
     win.set_visible(true)
-    picker.mark_dirty()
     loop {
         let _ = picker.follow_list(mut rex, input.size().1)?
         if poll.ready()? {
@@ -521,7 +509,7 @@ priv fn run_picker(mut win: ui.Window, mut rex: brex.rex.Control, mut poll: brex
             watches.rearm()
             let _ = picker.follow_list(mut rex, input.size().1)?
         }
-        draw_picker_if_dirty(mut picker, mut win, mut scene, colors, input.size())
+        picker.draw(mut win, mut scene, colors, input.size())
 
         input.poll(win, MAX_WAIT_MS)
         let quit = false
@@ -728,7 +716,7 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
         let held = std.mem.replace(mut live.overlay, .None)
         let .Some(picker) = held else { return .None }
         let colors = live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.theme(splits))
-        draw_picker_if_dirty(mut picker, mut win, mut scene, colors, window)
+        picker.draw(mut win, mut scene, colors, window)
         live.overlay = .Some(move picker)
         changed = false
         drawn_at = now
@@ -3110,26 +3098,32 @@ test "the picker arms a fresh Rex wake every time it starts" {
     }
 }
 
-test "the full picker draws before its first event" {
+test "the full picker draws a picker drawn before, before its first event" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let win = ui.Window.open(320.0, 240.0, "picker first draw", .Dark, .Headless { scale: .Scale1x })
         assert win.is_open()
         defer win.close()
 
-        let (c, server) = test_replies([])?
+        let (c, server) = test_replies([ok(1, "{\"sessions\":[]}")])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         let poll = brex.rex.ControlPoll.open(c)?
         defer poll.close()
 
         let screen = brex.session_picker.OpenPicker.new()
-        assert !screen.needs_draw()
         let input = brex.window.Input.new((320.0, 240.0))
         let scene = ui.Scene.open<brex.window.Nothing>(512, 320.0, 240.0)
         defer scene.close()
         scene.prefer(.Instant)
         let watches = brex.live.Watches.new()
         defer watches.clear()
+
+        let earlier = ui.Scene.open<brex.window.Nothing>(512, 320.0, 240.0)
+        defer earlier.close()
+        screen.resize(mut earlier, (320.0, 240.0))
+        screen.draw(mut win, mut earlier, brex.theme.builtin(), (320.0, 240.0))
+        brex.window.show_full_picker(mut screen, mut win, mut c, mut scene, (320.0, 240.0), .AsLeft,
+            .None, brex.session_picker.LeftSession.Keep, .None)?
 
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
         let _ = brex.window.run_picker(mut win, mut c, mut poll, mut screen, mut input, mut scene, mut watches, brex.theme.builtin())?
@@ -4927,7 +4921,7 @@ test "a refused create shows the picker with the message" {
             ok(2, "{\"sessions\":[]}"),
             ok(3, "{}"),
             failed(4, "conflict", "too many"),
-            ok(5, "{\"sessions\":[]}"),
+            ok(5, "{\"sessions\":[{\"session_id\":\"t\",\"label\":\"work\"},{\"session_id\":\"u\",\"label\":\"notes\"}]}"),
         ])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
@@ -4936,7 +4930,7 @@ test "a refused create shows the picker with the message" {
         let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
         defer scene.close()
 
-        let screen = brex.session_picker.OpenPicker.new()
+        let screen = typed_picker("o", "")
         let overlay: Option<brex.session_picker.OpenPicker> = .None
         let next = brex.window.next_from_outcome(mut win, mut c, mut screen, mut scene, "s", [], .None,
             mut overlay, (300.0, 160.0), brex.window.SessionOutcome.Emptied)?
@@ -4944,6 +4938,10 @@ test "a refused create shows the picker with the message" {
         let shown = brex.session_picker.OpenPicker.state(screen)
         assert shown.text == ""
         assert shown.message == "conflict: too many"
+        match brex.picker.State.selected(shown) {
+            .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "t",
+            _ => assert false,
+        }
         expect_sent(server, "session.list_blocks", "{\"session_id\":\"s\"}")
         expect_sent(server, "session.list", "{}")
         expect_sent(server, "session.destroy", "{\"session_id\":\"s\"}")
@@ -5053,6 +5051,22 @@ test "a lost session with none left opens a new unnamed session, while Closed qu
             _ => assert false,
         }
     }
+}
+
+/// A picker with `text` typed, the second match highlighted and `message` shown, over Rex's
+/// sessions `s`, `t` and `u`.
+priv fn typed_picker(text: str, message: str) -> brex.session_picker.OpenPicker {
+    let state = brex.picker.State.new()
+    let sessions: Vec<brex.rex.Session> = [
+        brex.rex.Session { session_id: "s", label: "dev" },
+        brex.rex.Session { session_id: "t", label: "work" },
+        brex.rex.Session { session_id: "u", label: "notes" },
+    ]
+    let _ = brex.picker.State.set_sessions(mut state, move sessions)
+    let _ = brex.picker.State.set_text(mut state, text)
+    let _ = brex.picker.State.move_by(mut state, 1)
+    let _ = brex.picker.State.set_message(mut state, message)
+    brex.session_picker.OpenPicker.from_state(.None, move state)
 }
 
 test "a resize seen by a session is the size of the picker that comes after it" {
@@ -5508,7 +5522,7 @@ test "a list-change event with the picker closed sends no extra work and does no
 }
 
 test "an open picker over a terminal follows session-list changes and keeps its text and highlight" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
         let created = "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"x\",\"label\":\"ex\"}}}}"
         let (c, server) = test_replies([created])?
         defer std.sys.Net.close_quiet(move server)
@@ -5540,7 +5554,13 @@ test "an open picker over a terminal follows session-list changes and keeps its 
         let _ = brex.picker.State.move_by(mut pick, 1)
         let overlay = brex.session_picker.OpenPicker.from_state(.None, move pick)
         let live = brex.live.Live.new(move state)
-        live.overlay = .Some(overlay)
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let earlier = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer earlier.close()
+        overlay.resize(mut earlier, (300.0, 160.0))
+        overlay.draw(mut win, mut earlier, brex.theme.builtin(), (300.0, 160.0))
+        live.overlay = .Some(move overlay)
         defer live.contents.close()
 
         assert !brex.window.session_work_pending(mut live, mut c, 160.0)?
@@ -5548,7 +5568,6 @@ test "an open picker over a terminal follows session-list changes and keeps its 
         match live.overlay {
             .Some(screen) => {
                 let picked = brex.session_picker.OpenPicker.state(screen)
-                assert screen.needs_draw()
                 assert picked.text == "o"
                 let visible = brex.picker.rows(picked)
                 assert visible.len() == 4u64
@@ -5564,6 +5583,14 @@ test "an open picker over a terminal follows session-list changes and keeps its 
             .None => assert false,
         }
         assert c.next_id == 2u64
+
+        let held = std.mem.replace(mut live.overlay, .None)
+        let .Some(followed) = held else { assert false; return }
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        defer scene.close()
+        followed.draw(mut win, mut scene, brex.theme.builtin(), (300.0, 160.0))
+        let text = ui.Id.root().child("brex_picker").child("brex_picker_input").child("brex_picker_text")
+        assert scene.rect_of(text) is .Some
     }
 }
 
@@ -6116,6 +6143,7 @@ test "a session ending under the open picker keeps its text and highlight" {
         let _ = brex.picker.State.set_sessions(mut state, move initial)
         let _ = brex.picker.State.set_text(mut state, "o")
         let _ = brex.picker.State.move_by(mut state, 1)
+        let _ = brex.picker.State.set_message(mut state, "not_found: gone")
         match brex.picker.State.selected(state) {
             .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "u",
             _ => assert false,
@@ -6129,6 +6157,7 @@ test "a session ending under the open picker keeps its text and highlight" {
         assert next is .Picker
         let adopted = brex.session_picker.OpenPicker.state(screen)
         assert adopted.text == "o"
+        assert adopted.message == "not_found: gone"
         match brex.picker.State.selected(adopted) {
             .Some(brex.picker.Row.Session { session_id, .. }) => assert session_id == "u",
             _ => assert false,

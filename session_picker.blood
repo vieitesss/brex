@@ -1,6 +1,6 @@
 /// The session picker at work: one open picker shared by the app window and the overlay.
 ///
-/// It owns the picker screen, whether it needs drawing, following Rex's session list,
+/// It owns the picker screen, drawing it when it needs to, following Rex's session list,
 /// choosing or creating a session, and showing a refusal. The hosts keep what only they
 /// have: the terminal, the tab bar, shortcuts, and their own scenes.
 namespace brex.session_picker
@@ -46,17 +46,39 @@ pub fn OpenPicker.from_state(left: Option<str>, move state: brex.picker.State) -
 
 pub fn OpenPicker.state(p: OpenPicker) -> brex.picker.State { return p.screen.state.clone() }
 
-pub fn OpenPicker.needs_draw(p: OpenPicker) -> bool { p.dirty }
+priv fn OpenPicker.needs_draw(p: OpenPicker) -> bool { p.dirty }
 
-pub fn OpenPicker.drawn(mut p: OpenPicker) { p.dirty = false }
+priv struct PickerScreen {
+    state: brex.picker.State,
+    window: (f32, f32),
+    fg: ui.Color,
+    bg: ui.Color,
+}
 
-pub fn OpenPicker.mark_dirty(mut p: OpenPicker) { p.dirty = true }
+priv fn draw_picker_screen<Msg>(screen: PickerScreen, mut v: ui.View<Msg>) {
+    brex.picker.draw(screen.state, screen.window.0, screen.window.1, brex.terminal.FONT_SIZE, screen.fg, screen.bg, mut v)
+}
 
-/// Replaces this picker's state with another open picker's, as when a session ends underneath;
-/// the app-window picker is over no session.
-pub fn OpenPicker.adopt(mut p: OpenPicker, move from: OpenPicker) {
+/// Draws the picker over the whole window, if anything changed since it was last drawn.
+pub fn OpenPicker.draw<Msg: std.Clone + std.Storable>(mut p: OpenPicker, mut win: ui.Window,
+    mut scene: ui.Scene<Msg>, colors: brex.theme.Colors, window: (f32, f32)) needs { ui.WindowHost } {
+    if !p.needs_draw() { return }
+
+    let (fg, bg) = brex.theme.fg_bg(colors.terminal)
+    let screen = PickerScreen { state: p.state(), window, fg, bg }
+    scene.invalidate()
+    let kind = scene.step_host_with(screen, mut win, draw_picker_screen)
+    let _ = win.present(mut scene, kind, scene.wants_frame())
+
+    p.dirty = false
+}
+
+/// Replaces this picker's state with another open picker's, as when a session ends underneath,
+/// bringing the highlight back into view; the app-window picker is over no session.
+pub fn OpenPicker.adopt(mut p: OpenPicker, move from: OpenPicker, height: f32) {
     p.screen = move from.screen
     p.from = .None
+    let _ = brex.picker.State.reveal(mut p.screen.state, height)
     p.dirty = true
 }
 
@@ -213,16 +235,24 @@ pub fn OpenPicker.feed(mut p: OpenPicker, event: brex.input.Event, size: (f32, f
 pub fn OpenPicker.handle(mut p: OpenPicker, mut rex: brex.rex.Control, event: brex.input.Event,
     size: (f32, f32)) -> Outcome
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    return match p.feed(event, size) {
+    let action = p.feed(event, size)
+    p.act(mut rex, move action, size.1)?
+}
+
+/// Performs what a feed asked for, for a host that has work to do between the two.
+pub fn OpenPicker.act(mut p: OpenPicker, mut rex: brex.rex.Control, move action: brex.picker.PickAction,
+    height: f32) -> Outcome
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
+    return match move action {
         .None | .Redraw => Outcome.None,
         .Close => Outcome.Close,
         .Closed => Outcome.Closed,
-        .Choose(row) => p.choose(mut rex, row, size.1)?,
+        .Choose(row) => p.choose(mut rex, row, height)?,
     }
 }
 
 /// Opens the row a feed chose, or refuses it and keeps the picker open.
-pub fn OpenPicker.choose(mut p: OpenPicker, mut rex: brex.rex.Control, row: brex.picker.Row,
+priv fn OpenPicker.choose(mut p: OpenPicker, mut rex: brex.rex.Control, row: brex.picker.Row,
     height: f32) -> Outcome
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let from: Option<str> = match p.from {
@@ -416,7 +446,7 @@ test "an open picker reloads a renamed session and keeps its text and highlight"
         let _ = brex.picker.State.set_text(mut state, "o")
         let _ = brex.picker.State.move_by(mut state, 1)
         let picker = brex.session_picker.OpenPicker.from_state(.None, move state)
-        picker.drawn()
+        picker.dirty = false
 
         assert picker.follow_list(mut c, 160.0)?
         assert picker.needs_draw()
@@ -527,7 +557,7 @@ test "a picker that adopts another screen forgets the session it was over" {
 
         let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), .Some("s"), "")
         let kept = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("t"), .Some("s"), "")
-        picker.adopt(move kept)
+        picker.adopt(move kept, 160.0)
         let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
         match outcome {
             .Opened { session_id, .. } => assert session_id == "t",
@@ -545,7 +575,7 @@ test "a picker that adopts another screen forgets the session it was over" {
 
         let picker = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("s"), .Some("s"), "")
         let kept = sp_picker(sp_sessions([["s", "dev"], ["t", "work"]]), .Some("s"), .Some("s"), "")
-        picker.adopt(move kept)
+        picker.adopt(move kept, 160.0)
         let outcome = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (300.0, 160.0))?
         match outcome {
             .Opened { session_id, label, .. } => {
@@ -636,6 +666,27 @@ test "Escape closes the picker and a closed app window ends it" {
     }
 }
 
+test "a picker draws when something changed, and only then" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<u64>(300.0, 160.0)
+        defer scene.close()
+        let text = ui.Id.root().child("brex_picker").child("brex_picker_input").child("brex_picker_text")
+
+        let screen = brex.session_picker.OpenPicker.new()
+        assert !screen.needs_draw()
+        screen.draw(mut win, mut scene, brex.theme.builtin(), (300.0, 160.0))
+        assert scene.rect_of(text) is .None
+
+        screen.resize(mut scene, (300.0, 160.0))
+        assert screen.needs_draw()
+        screen.draw(mut win, mut scene, brex.theme.builtin(), (300.0, 160.0))
+        assert scene.rect_of(text) is .Some
+        assert !screen.needs_draw()
+    }
+}
+
 test "an open picker tracks resizing, redrawing, resetting, and adopting another screen" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let (c, server) = test_replies([])?
@@ -651,32 +702,32 @@ test "an open picker tracks resizing, redrawing, resetting, and adopting another
         picker.resize(mut scene, (420.0, 112.0))
         assert picker.state().first == 3u64
         assert picker.needs_draw()
-        picker.drawn()
+        picker.dirty = false
         assert !picker.needs_draw()
 
         let close_current = picker.handle(mut c, sp_key(ui.engine.HOST_KEY_ENTER), (420.0, 112.0))?
         assert close_current is .Close
         picker.reset(112.0)
         assert picker.needs_draw()
-        picker.drawn()
+        picker.dirty = false
 
         let typed = picker.handle(mut c, brex.input.decode(text_host('a')), (420.0, 112.0))?
         assert typed is .None
         assert picker.state().text == "a"
         assert picker.needs_draw()
-        picker.drawn()
+        picker.dirty = false
 
         let with_message = sp_with_message(sp_sessions([["s1", "one"], ["s2", "two"], ["s3", "three"], ["s4", "four"]]), "a", "oops")
-        picker.adopt(move with_message)
+        picker.adopt(move with_message, 112.0)
         picker.reset(112.0)
         let reset = picker.state()
         assert reset.text == ""
         assert reset.message == ""
         assert picker.needs_draw()
-        picker.drawn()
+        picker.dirty = false
 
         let other = sp_picker(sp_sessions([["x", "extra"]]), .Some("x"), .Some("x"), "ex")
-        picker.adopt(move other)
+        picker.adopt(move other, 112.0)
         assert picker.needs_draw()
         assert picker.state().text == "ex"
         assert c.next_id == 1u64
