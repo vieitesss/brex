@@ -23,7 +23,7 @@ pub fn runs(pid: u64, name: str) -> Option<Runs> needs { std.sys.Fs } {
     let owner = uid_of("$pid") ?? return .None
     if owner != user { return .None }
 
-    let comm = proc_text("$pid", "comm") ?? return .None
+    let comm = std.sys.Fs.read("/proc/$pid/comm") ?? return .None
     let cmdline = proc_text("$pid", "cmdline") ?? return .None
     // Each argument ends in a NUL.
     let args: Vec<str> = []
@@ -43,10 +43,16 @@ pub fn runs(pid: u64, name: str) -> Option<Runs> needs { std.sys.Fs } {
     .Some(found)
 }
 
-/// Whether `comm`, as /proc gives it, is this file's name, which Linux cuts short.
-priv fn named_after(comm: str, file: str) -> bool {
-    let named = comm.trim()
-    !named.is_empty() && named.len() == std.num.min(COMM_MAX, file.len()) && file.starts_with(named)
+/// Whether `comm`, as /proc gives it, is this file's name. Linux cuts it at a byte, even inside
+/// a character, and ends it with a newline, so it is compared as bytes: a space is part of a name.
+priv fn named_after(comm: [u8], file: str) -> bool {
+    let len = std.num.min(COMM_MAX, file.len())
+    if len == 0 || comm.len() != len + 1 || comm[len] != '\n' { return false }
+
+    for ix in 0..len {
+        if comm[ix] != file.byte(ix) { return false }
+    }
+    true
 }
 
 priv fn proc_text(process: str, file: str) -> Option<str> needs { std.sys.Fs } {
@@ -127,5 +133,25 @@ test "a script operand or -c is something a shell runs, and its options are not"
     ]
     for case in 0..cases.len() {
         assert from_args(cases[case].0) == cases[case].1
+    }
+}
+
+test "a script is recognised whatever its file is called" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.make_dir_all("/proc/10")?
+        std.sys.write_text("/proc/self/status", "Uid:\t1000\n")?
+        std.sys.write_text("/proc/10/status", "Uid:\t1000\n")?
+
+        // Cut inside a character, starting with a space and ending in one.
+        for file in ["a测试测试测试脚本.sh", " leading.sh", "trailing.sh "] {
+            let comm: Vec<u8> = []
+            for ix in 0..std.num.min(COMM_MAX, file.len()) { comm.push(file.byte(ix)) }
+            comm.push('\n')
+            std.sys.Fs.write("/proc/10/comm", comm)?
+            std.sys.write_text("/proc/10/cmdline", "/bin/sh\0./$file\0")?
+
+            assert runs(10u64, "sh") == .Some(.Script("./$file"))
+        }
     }
 }
