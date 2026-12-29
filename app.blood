@@ -49,7 +49,7 @@ pub fn run(places: Places, theme: brex.theme.Current, settings: brex.settings.Cu
     fails { NoWindow, NotFound } {
     let win = open_window(theme.chosen(settings.settings.colors).kind)?
     defer win.close()
-    let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.monospace())
+    let faces = load_faces(mut win, settings.settings.font)
 
     let scene = ui.Scene.open<Nothing>(512, OPEN_W, OPEN_H)
     defer scene.close()
@@ -93,14 +93,29 @@ priv fn window_theme(kind: ui.terminal.ThemeKind) -> ui.tokens.Theme {
     }
 }
 
+/// The terminal's faces in the family the settings name, saying on stderr when the system lacks
+/// it and the monospace one is used instead.
+priv fn load_faces(mut win: ui.Window, family: Option<str>) -> brex.terminal.StyleFaces
+    needs { ui.WindowHost, std.sys.Process, std.sys.Stdio } {
+    let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.find(family))
+    if family is .Some(name) && faces.is_system() {
+        std.sys.Stdio.eprintln("brex: no font named \"$name\"; using the system's monospace")
+    }
+    faces
+}
+
 /// Looks again at the theme and the settings, turns the app window light or dark with the colors,
-/// and gives `input` the text size. Returns whether anything changed.
+/// loads the faces of a new font, and gives `input` the text size. Returns whether anything changed.
 priv fn follow_appearance(mut win: ui.Window, mut appearance: Appearance, mut input: Input) -> bool
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     let before = appearance.colors()
+    let family = appearance.settings.settings.font.clone()
     let _ = appearance.theme.look(now)
     let resettled = appearance.settings.look(now)
+    if appearance.settings.settings.font != family {
+        appearance.faces = load_faces(mut win, appearance.settings.settings.font)
+    }
     input.follow_font_size(appearance.settings.settings.font_size)
 
     let colors = appearance.colors()
@@ -112,7 +127,7 @@ priv fn follow_appearance(mut win: ui.Window, mut appearance: Appearance, mut in
 /// Runs the window over one connection to Rex. Returns what broke the connection, or none when
 /// the user closed the window.
 priv fn connected(places: Places, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut shell: Shell, mut opening: Wanted) -> Option<str>
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { NotFound } {
     try {
         let rex = brex.rex.Control.open(places.socket)?
@@ -133,7 +148,7 @@ priv fn connected(places: Places, mut win: ui.Window, mut scene: ui.Scene<Nothin
 /// Owns the shortcuts, poll and watches of one connection, and shows one thing after another.
 priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Control, mut scene: ui.Scene<Nothing>,
     mut shell: Shell, mut opening: Wanted)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Unix }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix }
     fails { brex.rex.Error, NotFound } {
     let shortcuts = brex.actions.Shortcuts.load(mut rex)?
     let poll = brex.rex.ControlPoll.open(rex)?
@@ -256,7 +271,7 @@ pub fn view_for_window(mut rex: brex.rex.Control, session: str, window: Option<s
 
 /// Shows `problem` until the user answers. Returns whether to try again.
 priv fn wait_to_retry(problem: str, mut win: ui.Window, mut scene: ui.Scene<Nothing>, mut shell: Shell) -> bool
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let _ = win.set_title(APP_ID)
     win.set_visible(true)
     shell.visible = true
@@ -357,7 +372,7 @@ test "the picker shows when there is no last session, or it is gone" {
 }
 
 test "the next session is remembered and keeps the window size, while keys typed meanwhile do not reach the old one" {
-    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess } {
         let view1 = "{\"revision\":1,\"session_id\":\"s1\",\"label\":\"one\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"w1\",\"label\":\"\",\"layers\":[{\"layer_id\":\"l1\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
         let view2 = "{\"revision\":1,\"session_id\":\"s2\",\"label\":\"two\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"w2\",\"label\":\"\",\"layers\":[{\"layer_id\":\"l2\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
         let view3 = "{\"revision\":1,\"session_id\":\"s3\",\"label\":\"quiet-meadow\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"w3\",\"label\":\"\",\"layers\":[{\"layer_id\":\"l3\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
@@ -422,7 +437,7 @@ test "the next session is remembered and keeps the window size, while keys typed
 }
 
 test "three ended sessions move through visits in order even when Rex still lists the earlier ones" {
-    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess } {
         let view_a = "{\"revision\":1,\"session_id\":\"a\",\"label\":\"one\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wa\",\"label\":\"\",\"layers\":[{\"layer_id\":\"la\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
         let view_b = "{\"revision\":1,\"session_id\":\"b\",\"label\":\"two\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wb\",\"label\":\"\",\"layers\":[{\"layer_id\":\"lb\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
         let view_c = "{\"revision\":1,\"session_id\":\"c\",\"label\":\"three\",\"active_window_id\":null,\"windows\":[{\"window_id\":\"wc\",\"label\":\"\",\"layers\":[{\"layer_id\":\"lc\",\"kind\":\"tiled\",\"state\":\"normal\",\"blocks\":[]}]}]}"
@@ -489,7 +504,7 @@ test "three ended sessions move through visits in order even when Rex still list
 }
 
 test "the picker shown at the start keeps its text, highlight and refusal" {
-    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess } {
         let (c, server) = test_replies([
             ok(1, "{\"bindings\":[],\"actions\":[],\"config\":{\"hash\":\"h\"}}"),
             ok(2, TWO_SESSIONS),
@@ -526,7 +541,7 @@ test "the picker shown at the start keeps its text, highlight and refusal" {
 }
 
 test "a refused session shows the picker with its text and highlight, and the refusal" {
-    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess } {
         let view = "{\"revision\":1,\"session_id\":\"s1\",\"label\":\"dev\"}"
         let (c, server) = test_replies([
             ok(1, "{\"bindings\":[],\"actions\":[],\"config\":{\"hash\":\"h\"}}"),
@@ -606,8 +621,32 @@ test "a named session that doesn't exist is an error" {
     }
 }
 
+test "a new font in the settings loads its faces, and one the system lacks is said once" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let win = ui.Window.open(320.0, 240.0, "fonts", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        std.sys.Fs.make_dir_all("/config")?
+        let input = brex.window.Input.new((320.0, 240.0))
+        let appearance = test_appearance(test_faces(mut win))
+        appearance.settings = brex.settings.Current.load(.Some("/config/settings.toml"))
+
+        std.sys.write_text("/config/settings.toml", "font = \"No Such Family 45\"")?
+        assert brex.window.follow_appearance(mut win, mut appearance, mut input)
+        assert appearance.faces.is_system()
+        assert std.sys.Stdio.Capture.stderr_text()? == "brex: no font named \"No Such Family 45\"; using the system's monospace\n"
+
+        // The same font with another key changed isn't loaded again.
+        // Loaded anew, so that the next look reads the file at once.
+        appearance.settings = brex.settings.Current.load(.Some("/config/settings.toml"))
+        std.sys.write_text("/config/settings.toml", "font = \"No Such Family 45\"\nfont_size = 15")?
+        assert brex.window.follow_appearance(mut win, mut appearance, mut input)
+        assert input.font_size() == 15.0
+        assert std.sys.Stdio.Capture.stderr_text()?.split("\n").len() == 2u64
+    }
+}
+
 test "a theme change while waiting for Rex repaints the problem screen" {
-    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.MemFs } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess } {
         let win = ui.Window.open(320.0, 240.0, "problem theme", .Dark, .Headless { scale: .Scale1x })
         defer win.close()
         let scene = ui.Scene.open<brex.window.Nothing>(512, 320.0, 240.0)

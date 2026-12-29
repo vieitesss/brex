@@ -1,12 +1,9 @@
-/// Fontconfig lookups for the files of the terminal's monospace family.
+/// Fontconfig lookups for the files of the terminal's font family.
 namespace brex.fonts
 
 priv const FORMAT: str = "%{family}\t%{file}\n"
 priv const LOOKUP_TIMEOUT_NS: u64 = 100_000_000
-priv const PLAIN_PATTERN: str = "monospace"
-priv const BOLD_PATTERN: str = "monospace:weight=bold"
-priv const ITALIC_PATTERN: str = "monospace:slant=italic"
-priv const BOLD_ITALIC_PATTERN: str = "monospace:weight=bold:slant=italic"
+priv const MONOSPACE: str = "monospace"
 
 /// One font file fontconfig matched, with the family it named.
 @derive(Eq)
@@ -15,30 +12,62 @@ priv struct Match {
     file: str,
 }
 
-/// Files for the text styles of the plain monospace family; none when fc-match can't name one.
+/// The plain family when one was chosen, and the files of the styles; a style fontconfig can't
+/// name has none.
 pub struct Styles {
+    /// The chosen family; none for the system's monospace.
+    pub plain: Option<str> = .None,
     pub bold: Option<str>,
     pub italic: Option<str>,
     pub bold_italic: Option<str>,
 }
 
-/// Finds the files of the plain monospace family and its bold, italic and bold-italic faces.
-pub fn monospace() -> Styles needs { std.sys.Process } {
-    monospace_with("fc-match")
-}
-
-priv fn monospace_with(program: str) -> Styles needs { std.sys.Process } {
-    match styles_from(program) {
-        .Some(styles) => styles,
-        .None => no_styles(),
+/// Finds the bold, italic and bold-italic faces of `family`, or of the system's monospace. A family
+/// the system lacks gives the monospace ones, with no `plain`.
+pub fn find(family: Option<str>) -> Styles needs { std.sys.Process } {
+    match family {
+        .Some(name) => family_with("fc-match", name),
+        .None => monospace_with("fc-match"),
     }
 }
 
-priv fn styles_from(program: str) -> Option<Styles> needs { std.sys.Process } {
-    let plain = find_with(program, PLAIN_PATTERN)?
-    let bold = find_with(program, BOLD_PATTERN)?
-    let italic = find_with(program, ITALIC_PATTERN)?
-    let bold_italic = find_with(program, BOLD_ITALIC_PATTERN)?
+priv fn family_with(program: str, family: str) -> Styles needs { std.sys.Process } {
+    let pattern = escaped(family)
+    // Without fontconfig's answer the family is the window's to find.
+    let plain = find_with(program, pattern) ?? return Styles { plain: .Some(family.clone()), ..no_styles() }
+    if !names(plain, family) { return monospace_with(program) }
+
+    match styles_from(program, pattern, plain) {
+        .Some(styles) => Styles { plain: .Some(family.clone()), ..styles },
+        .None => Styles { plain: .Some(family.clone()), ..no_styles() },
+    }
+}
+
+/// Whether `family` is one of the names of the font fontconfig answered with.
+priv fn names(found: Match, family: str) -> bool {
+    let wanted = family.lower()
+    for name in found.family.split(",") {
+        if name.lower() == wanted { return true }
+    }
+    false
+}
+
+/// `family` as a fontconfig pattern, where these characters have a meaning of their own.
+priv fn escaped(family: str) -> str {
+    let out = family.replace("\\", "\\\\")
+    for mark in ["-", ":", ","] { out = out.replace(mark, "\\$mark") }
+    out
+}
+
+priv fn monospace_with(program: str) -> Styles needs { std.sys.Process } {
+    let plain = find_with(program, MONOSPACE) ?? return no_styles()
+    styles_from(program, MONOSPACE, plain) ?? no_styles()
+}
+
+priv fn styles_from(program: str, pattern: str, plain: Match) -> Option<Styles> needs { std.sys.Process } {
+    let bold = find_with(program, "$pattern:weight=bold")?
+    let italic = find_with(program, "$pattern:slant=italic")?
+    let bold_italic = find_with(program, "$pattern:weight=bold:slant=italic")?
     .Some(styles_for(plain, bold, italic, bold_italic))
 }
 
@@ -194,6 +223,43 @@ test "font lookup reads the style files fc-match prints" {
         assert styles.bold == .Some("/fonts/bold.ttf")
         assert styles.italic == .Some("/fonts/italic.ttf")
         assert styles.bold_italic == .Some("/fonts/bold-italic.ttf")
+    }
+}
+
+/// Answers as fontconfig does for the one family it has, `My Mono-2`, and substitutes for others.
+priv const FAMILY_SCRIPT: str = r#"#!/bin/sh
+case "$3" in
+'My Mono\-2') printf 'Mi Mono,my mono-2\t/fonts/my.ttf\n' ;;
+'My Mono\-2:weight=bold') printf 'Mi Mono,my mono-2\t/fonts/my-bold.ttf\n' ;;
+'My Mono\-2'*) printf 'Mi Mono,my mono-2\t/fonts/my.ttf\n' ;;
+monospace:weight=bold) printf 'Test Mono\t/fonts/bold.ttf\n' ;;
+*) printf 'Test Mono\t/fonts/regular.ttf\n' ;;
+esac
+"#
+
+test "a chosen family gives its own styles, and one the system lacks gives the monospace ones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-family")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-match")?
+        test_fake_program(program, FAMILY_SCRIPT)?
+
+        let chosen = family_with(program, "My Mono-2")
+        assert chosen.plain == .Some("My Mono-2")
+        assert chosen.bold == .Some("/fonts/my-bold.ttf")
+        assert chosen.italic is .None
+
+        let missing = family_with(program, "Absent")
+        assert missing.plain is .None
+        assert missing.bold == .Some("/fonts/bold.ttf")
+    }
+}
+
+test "a chosen family is kept when fc-match can't answer, without styles" {
+    provide { std.sys.SystemProcess } {
+        let styles = family_with("brex-test-no-such-fc-match", "My Mono")
+        assert styles.plain == .Some("My Mono")
+        assert styles.bold is .None
     }
 }
 
