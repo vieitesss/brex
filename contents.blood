@@ -660,6 +660,65 @@ test "new colors reach every block, the lines and the bar, though Rex refuses on
     }
 }
 
+/// Colors whose foreground, accent and red slot are all `ink`.
+priv fn inked(ink: ui.terminal.Srgb) -> brex.theme.Colors {
+    let colors = brex.theme.builtin()
+    colors.terminal.fg = ink
+    colors.terminal.ansi[1u64] = ink
+    colors.accent = .Some(ui.Color.srgb(ink.r, ink.g, ink.b, 1.0))
+    colors
+}
+
+test "new colors redraw an open tab bar's icons, active border and names" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{}"), ok(2, "{}"), ok(3, "{}"), ok(4, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.open(400.0, 160.0, "contents-tab-recolor", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let contents = contents_with_tabs(mut win, ["w0", "w1"])?
+        defer contents.close()
+        // An agent's icon takes the red slot.
+        let bar = brex.tabbar.State.new()
+        test_swap_bar(mut contents, mut bar)
+        let _ = brex.tabbar.State.set_tab_names(mut bar, [brex.names.Named {
+            window_id: "w0", name: brex.names.TabName.Text("notes"), programs: ["claude"],
+        }])
+        test_swap_bar(mut contents, mut bar)
+        let strip = ui.Id.root().child("brex_screen").child("brex_tabbar").child("brex_tab_viewport")
+            .child("brex_tab_strip")
+        let tab = strip.index(0u64).child("brex_tab")
+
+        for ink in [ui.terminal.Srgb { r: 210u8, g: 15u8, b: 57u8 }, ui.terminal.Srgb { r: 64u8, g: 160u8, b: 43u8 }] {
+            contents.with_splits(|mut s: brex.splits.Splits| {
+                try brex.splits.Splits.recolor(mut s, mut c, inked(ink))
+            })?
+            assert brex.contents.Contents.needs_draw(contents)
+            brex.contents.Contents.draw(mut contents, inked(ink), mut win, mut scene)
+
+            let fb = ui.engine.FrameBuffers.new()
+            fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+            ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+            let want = ui.Color.srgb(ink.r, ink.g, ink.b, 1.0)
+            let .Some(r) = scene.rect_of(tab) else { assert false; return }
+            let .Some(icon) = scene.rect_of(tab.child("brex_icon")) else { assert false; return }
+            assert fb.quads.any { q =>
+                let at: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+                (at[0u64] - icon.x).abs() < 0.01 && (at[1u64] - icon.y).abs() < 0.01
+                    && test_splits_premul_matches(q.fill, want)
+            }
+            assert test_splits_border_at(fb, r.x, r.y, r.w, r.h, want) is .Some(_)
+            let bytes = scene.slab.v.decl.bytes.view_of()
+            assert fb.runs.any { run =>
+                std.text.from_utf8_lossy(bytes[run.byte_off.to_u64()..run.byte_off.to_u64() + run.byte_len.to_u64()]) == "notes"
+                    && run.rgba[0u64] == ink.r && run.rgba[1u64] == ink.g && run.rgba[2u64] == ink.b
+            }
+        }
+    }
+}
+
 test "blur and focus reach the blocks whether or not something covers them" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "contents-focus", .Dark, .Headless { scale: .Scale1x })
