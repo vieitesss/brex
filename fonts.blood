@@ -7,6 +7,15 @@ priv const MONOSPACE: str = "monospace"
 /// The path is last: it is the only field that can hold the separator.
 priv const LIST_FORMAT: str = "%{weight}|%{slant}|%{width}|%{index}|%{outline}|%{file}\n"
 priv const LIST_FIELDS: u64 = 6
+/// Every face of every family: its name, how its characters are spaced, and the face.
+priv const FAMILIES_FORMAT: str = "%{family[0]}\t%{spacing}|%{weight}|%{slant}|%{width}|%{index}|%{outline}|%{file}\n"
+/// Fontconfig's number for the narrowest spacing that fits a terminal: dual width, and then mono
+/// and cell spacing above it.
+priv const TERMINAL_SPACING: u64 = 90
+/// How long the list of families may take, the first run building fontconfig's cache included.
+priv const LISTING_TIMEOUT_NS: u64 = 10_000_000_000
+/// How many reads of the list one look takes at most.
+priv const READS_PER_POLL: u64 = 64
 
 // Fontconfig's numbers for a face's weight, slant and width.
 priv const REGULAR_WEIGHT: f64 = 80.0
@@ -51,6 +60,100 @@ pub fn find(family: Option<str>) -> Styles needs { std.sys.Process } {
         .Some(name) => family_with("fc-list", "fc-match", name),
         .None => monospace_with("fc-match"),
     }
+}
+
+/// `fc-list` naming the installed families, read a bit at a time so that nothing waits for it.
+pub linear struct Listing {
+    priv child: std.sys.IoChild,
+    priv output: std.bytes.Bytes,
+    priv deadline: u64,
+}
+
+/// How far a `Listing` has got.
+pub enum Progress {
+    Reading,
+    /// The families the window can load, by name.
+    Read(Vec<str>),
+    Failed,
+}
+
+/// Starts listing with `program`; none when it can't be run.
+pub fn Listing.start(program: str, now: u64) -> Option<Listing> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, FAMILIES_FORMAT)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true,
+    }
+
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(Listing { child, output: std.bytes.Bytes.new(), deadline: now + LISTING_TIMEOUT_NS })
+}
+
+/// Takes what has been printed by now, without waiting for more.
+pub fn Listing.poll(mut l: Listing, now: u64) -> Progress {
+    let ended = false
+    for _ in 0..READS_PER_POLL {
+        // With no time to wait, a list that has nothing to give yet is an error.
+        let read = try {
+            std.sys.IoChild.read_stdout_within(mut l.child, mut l.output, 0u64)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if read == 0u64 {
+            ended = true
+            break
+        }
+    }
+
+    if ended {
+        let exit = try {
+            std.sys.IoChild.try_wait(mut l.child)?
+        } catch {
+            std.sys.IoError { .. } => return .Failed,
+        }
+        if exit is .Some(status) {
+            if !(status is .Code { code: 0 }) { return .Failed }
+            return .Read(families(std.text.from_utf8_lossy(l.output.view_of())))
+        }
+    }
+    if now >= l.deadline { .Failed } else { .Reading }
+}
+
+/// Ends the listing, stopping it if it still runs.
+pub fn Listing.close(move l: Listing) needs { std.sys.Process } {
+    let Listing { child, .. } = move l
+    std.sys.IoChild.abort(move child)
+}
+
+/// The names in `output` of the families a terminal can use: monospace, with a face the window
+/// can load from its file.
+priv fn families(output: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in output.lines() {
+        let tab = line.find("\t") ?? continue
+        let family = line[0u64..tab].clone()
+        let rest = line[tab + 1u64..line.len()].clone()
+
+        let bar = rest.find("|") ?? continue
+        let spacing = try {
+            std.num.parse_u64(rest[0u64..bar])?
+        } catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        if spacing < TERMINAL_SPACING { continue }
+
+        let face = parse_face(rest[bar + 1u64..rest.len()].clone()) ?? continue
+        // A collection's later faces can't be loaded from the file.
+        if face.index == 0u64 && !family.is_empty() && !found.contains(family) { found.push(family) }
+    }
+    found.sort_by_key(|name: str| name.lower())
+    found
 }
 
 /// The files of `family`, listed rather than matched: a user's config can put its own monospace
@@ -415,5 +518,71 @@ test "font lookup falls back to the plain face when fc-match hangs" {
         assert styles.italic is .None
         assert styles.bold_italic is .None
         assert elapsed_ns < HANG_BUDGET_NS
+    }
+}
+
+/// Prints faces of several families, slowly: only some are monospace ones the window can load.
+priv const LISTING_SCRIPT: str = r#"#!/bin/sh
+printf 'zeta Mono\t100|80|0|100|0|True|/fonts/z.ttf\n'
+sleep 0.2
+printf 'Alpha Mono\t100|80|0|100|0|True|/fonts/a.ttf\n'
+printf 'Alpha Mono\t100|200|0|100|0|True|/fonts/a-bold.ttf\n'
+printf 'Dual\t90|80|0|100|0|True|/fonts/dual.ttf\n'
+printf 'Proportional\t|80|0|100|0|True|/fonts/p.ttf\n'
+printf 'Bitmap\t110|80|0|100|0|False|/fonts/b.otb\n'
+printf 'Collected\t100|80|0|100|2|True|/fonts/c.ttc\n'
+printf 'Ranges\t100|[0 210]|0|100|0|True|/fonts/v.ttf\n'
+"#
+
+/// Polls until `listing` is done reading, for a few seconds at most.
+priv fn read_all(mut listing: Listing) -> Progress needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    loop {
+        let progress = listing.poll(std.sys.Clock.now())
+        if !(progress is .Reading) || std.sys.Clock.now() > until { return progress }
+    }
+}
+
+test "the monospace families the window can load are read without waiting for fc-list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-list")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-list")?
+        test_fake_program(program, LISTING_SCRIPT)?
+
+        let .Some(listing) = Listing.start(program, std.sys.Clock.now()) else { assert false; return }
+        let started: u64 = std.sys.Clock.now()
+        assert listing.poll(started) is .Reading
+        assert std.sys.Clock.now() - started < 100_000_000u64
+
+        let .Read(families) = read_all(mut listing) else { assert false; listing.close(); return }
+        assert families == ["Alpha Mono", "Dual", "zeta Mono"]
+        listing.close()
+    }
+}
+
+test "a list that fails, or takes too long, is given up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let .Some(failing) = Listing.start("false", std.sys.Clock.now()) else { assert false; return }
+        assert read_all(mut failing) is .Failed
+        failing.close()
+
+        let td = std.r#test.TempDir.with_prefix("brex-fonts-slow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let program = td.join("fc-list")?
+        test_fake_program(program, HANGING_SCRIPT)?
+
+        let .Some(hung) = Listing.start(program, 0u64) else { assert false; return }
+        assert hung.poll(LISTING_TIMEOUT_NS - 1u64) is .Reading
+        assert hung.poll(LISTING_TIMEOUT_NS) is .Failed
+        hung.close()
+
+        match Listing.start("brex-test-no-such-fc-list", 0u64) {
+            .Some(started) => {
+                started.close()
+                assert false
+            }
+            .None => {}
+        }
     }
 }

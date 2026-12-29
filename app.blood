@@ -26,6 +26,7 @@ priv struct Shell {
     picker: brex.session_picker.OpenPicker,
     input: Input,
     appearance: Appearance,
+    menu: brex.menu.Menu, // kept between sessions, so that it stays open
     visible: bool = false,
 }
 
@@ -34,6 +35,21 @@ priv struct Appearance {
     theme: brex.theme.Current,
     settings: brex.settings.Current,
     faces: brex.terminal.StyleFaces,
+    listing: Option<brex.fonts.Listing> = .None, // the fonts being read for the settings menu
+}
+
+/// Stops what is still being read.
+fn Appearance.close(move a: Appearance) needs { std.sys.Process } {
+    let Appearance { listing, .. } = move a
+    match move listing {
+        .Some(reading) => reading.close(),
+        .None => {}
+    }
+}
+
+priv fn Shell.close(move shell: Shell) needs { std.sys.Process } {
+    let Shell { appearance, .. } = move shell
+    appearance.close()
 }
 
 fn Appearance.colors(a: Appearance) -> brex.theme.Colors {
@@ -62,7 +78,9 @@ pub fn run(places: Places, theme: brex.theme.Current, settings: brex.settings.Cu
         picker: brex.session_picker.OpenPicker.new(),
         input,
         appearance: Appearance { theme: theme.clone(), settings: settings.clone(), faces },
+        menu: brex.menu.Menu.new(),
     }
+    defer shell.close()
     let opening = clone_wanted(wanted)
     loop {
         let problem = connected(places, mut win, mut scene, mut shell, mut opening)? ?? return
@@ -104,13 +122,17 @@ priv fn load_faces(mut win: ui.Window, family: Option<str>) -> brex.terminal.Sty
     faces
 }
 
-/// Looks again at the theme and the settings, turns the app window light or dark with the colors,
-/// loads the faces of a new font, and gives `input` the text size. Returns whether anything changed.
-priv fn follow_appearance(mut win: ui.Window, mut appearance: Appearance, mut input: Input) -> bool
+/// Saves what the settings menu changed, looks again at the theme and the settings, turns the app
+/// window light or dark with the colors, loads the faces of a new font, and gives `input` the text
+/// size. Returns whether anything changed.
+priv fn follow_appearance(mut win: ui.Window, mut appearance: Appearance, mut input: Input,
+    mut menu: brex.menu.Menu) -> bool
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     let before = appearance.colors()
     let family = appearance.settings.settings.font.clone()
+    // Saved first, so that everything below reads what the file now sets.
+    let saved = menu.save(mut appearance.settings)
     let _ = appearance.theme.look(now)
     let resettled = appearance.settings.look(now)
     if appearance.settings.settings.font != family {
@@ -121,7 +143,41 @@ priv fn follow_appearance(mut win: ui.Window, mut appearance: Appearance, mut in
     let colors = appearance.colors()
     let recolored = colors != before
     if recolored { let _ = win.set_theme(window_theme(colors.kind)) }
-    recolored || resettled
+    follow_fonts(mut appearance, mut menu, now)
+    menu.follow(appearance.settings)
+    recolored || resettled || saved
+}
+
+/// Reads the families for the settings menu while its font list waits for them.
+priv fn follow_fonts(mut appearance: Appearance, mut menu: brex.menu.Menu, now: u64) needs { std.sys.Process } {
+    let reading = std.mem.replace(mut appearance.listing, .None)
+    let next = match move reading {
+        .Some(listing) => next_listing(move listing, mut menu, now),
+        .None => {
+            if !menu.wants_fonts() { return }
+            let started = brex.fonts.Listing.start("fc-list", now)
+            if started is .None { menu.set_fonts(.None) }
+            started
+        }
+    }
+    match std.mem.replace(mut appearance.listing, move next) {
+        .Some(old) => old.close(),
+        .None => {}
+    }
+}
+
+/// Takes what `listing` has read, and returns it while there is more to come.
+priv fn next_listing(move listing: brex.fonts.Listing, mut menu: brex.menu.Menu, now: u64)
+    -> Option<brex.fonts.Listing> needs { std.sys.Process } {
+    if menu.wants_fonts() {
+        match listing.poll(now) {
+            .Reading => return .Some(move listing),
+            .Read(families) => menu.set_fonts(.Some(families)),
+            .Failed => menu.set_fonts(.None),
+        }
+    }
+    listing.close()
+    .None
 }
 
 /// Runs the window over one connection to Rex. Returns what broke the connection, or none when
@@ -171,7 +227,8 @@ priv fn window_loop(places: Places, mut win: ui.Window, mut rex: brex.rex.Contro
         match move next {
             .Quit => return,
             .Picker => {
-                next = run_picker(mut win, mut rex, mut poll, mut shell.picker, mut shell.input, mut scene, mut watches, mut shell.appearance)?
+                next = run_picker(mut win, mut rex, mut poll, mut shell.picker, mut shell.input, mut scene, mut watches, mut shell.appearance,
+                    mut shortcuts, mut shell.menu)?
             }
             .Session { session_id, session_label, view, window_seen, from, pending, created_at, after_end } => {
                 visits = record_visit(visits, session_id)
@@ -279,7 +336,7 @@ priv fn wait_to_retry(problem: str, mut win: ui.Window, mut scene: ui.Scene<Noth
 
     let dirty = true
     loop {
-        if follow_appearance(mut win, mut shell.appearance, mut shell.input) { dirty = true }
+        if follow_appearance(mut win, mut shell.appearance, mut shell.input, mut shell.menu) { dirty = true }
         if dirty { draw_problem(problem, mut win, mut scene, shell.appearance.colors(), shell.input.size()) }
         dirty = false
 
@@ -403,7 +460,8 @@ test "the next session is remembered and keeps the window size, while keys typed
         let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
         defer scene.close()
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
-        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), appearance: test_appearance(faces), visible: true }
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), appearance: test_appearance(faces), menu: brex.menu.Menu.new(), visible: true }
+        defer shell.close()
         let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
         brex.last.save(SAVED, "old")?
 
@@ -473,7 +531,8 @@ test "three ended sessions move through visits in order even when Rex still list
         let scene = ui.Scene.open<brex.window.Nothing>(512, 300.0, 160.0)
         defer scene.close()
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
-        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), appearance: test_appearance(faces), visible: true }
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((300.0, 160.0)), appearance: test_appearance(faces), menu: brex.menu.Menu.new(), visible: true }
+        defer shell.close()
         let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
         let opening = brex.window.Wanted.Named { session: "one", window: .None }
@@ -519,7 +578,8 @@ test "the picker shown at the start keeps its text, highlight and refusal" {
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
 
         let typed = typed_picker(sp_sessions([["s1", "dev"], ["s2", "notes"]]), "e", "conflict: earlier")
-        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), appearance: test_appearance(faces) }
+        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), appearance: test_appearance(faces), menu: brex.menu.Menu.new() }
+        defer shell.close()
         let places = brex.window.Places { socket: "/rex.sock", last_file: .None }
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
         let opening = brex.window.Wanted.Last
@@ -561,7 +621,8 @@ test "a refused session shows the picker with its text and highlight, and the re
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
 
         let typed = typed_picker(sp_sessions([["s1", "dev"], ["s2", "notes"]]), "e", "")
-        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), appearance: test_appearance(faces), visible: true }
+        let shell = brex.window.Shell { picker: typed, input: brex.window.Input.new((300.0, 160.0)), appearance: test_appearance(faces), menu: brex.menu.Menu.new(), visible: true }
+        defer shell.close()
         let places = brex.window.Places { socket: "/rex.sock", last_file: .Some(SAVED) }
         brex.last.save(SAVED, "s1")?
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
@@ -628,10 +689,12 @@ test "a new font in the settings loads its faces, and one the system lacks is sa
         std.sys.Fs.make_dir_all("/config")?
         let input = brex.window.Input.new((320.0, 240.0))
         let appearance = test_appearance(test_faces(mut win))
+        defer brex.window.Appearance.close(move appearance)
         appearance.settings = brex.settings.Current.load(.Some("/config/settings.toml"))
 
         std.sys.write_text("/config/settings.toml", "font = \"No Such Family 45\"")?
-        assert brex.window.follow_appearance(mut win, mut appearance, mut input)
+        let menu = brex.menu.Menu.new()
+        assert brex.window.follow_appearance(mut win, mut appearance, mut input, mut menu)
         assert appearance.faces.is_system()
         assert std.sys.Stdio.Capture.stderr_text()? == "brex: no font named \"No Such Family 45\"; using the system's monospace\n"
 
@@ -639,9 +702,70 @@ test "a new font in the settings loads its faces, and one the system lacks is sa
         // Loaded anew, so that the next look reads the file at once.
         appearance.settings = brex.settings.Current.load(.Some("/config/settings.toml"))
         std.sys.write_text("/config/settings.toml", "font = \"No Such Family 45\"\nfont_size = 15")?
-        assert brex.window.follow_appearance(mut win, mut appearance, mut input)
+        assert brex.window.follow_appearance(mut win, mut appearance, mut input, mut menu)
         assert input.font_size() == 15.0
         assert std.sys.Stdio.Capture.stderr_text()?.split("\n").len() == 2u64
+    }
+}
+
+test "a change someone makes in the file shows in the open menu, and a failed save is said in it" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let appearance = test_appearance(test_faces(mut win))
+        defer brex.window.Appearance.close(move appearance)
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.write_text("/config/settings.toml", "dim_splits = false\n")?
+        appearance.settings = brex.settings.Current.load(.Some("/config/settings.toml"))
+        let input = brex.window.Input.new((300.0, 400.0))
+        let menu = brex.menu.Menu.new()
+        menu.open((300.0, 400.0))
+        let _ = brex.window.follow_appearance(mut win, mut appearance, mut input, mut menu)
+        assert menu.stale(test_colors())
+        menu.drawn(test_colors())
+
+        // The file is looked at once a second.
+        std.sys.write_text("/config/settings.toml", "dim_splits = true\n")?
+        let until = std.sys.Clock.now() + 5_000_000_000u64
+        while !menu.stale(test_colors()) && std.sys.Clock.now() < until {
+            let _ = brex.window.follow_appearance(mut win, mut appearance, mut input, mut menu)
+        }
+        assert menu.stale(test_colors())
+
+        // A file that isn't text can't be written.
+        std.sys.Fs.write("/config/settings.toml", [255u8])?
+        assert !menu.feed(brex.input.decode(named_key(ui.engine.HOST_KEY_DOWN)))
+        assert !menu.feed(brex.input.decode(named_key(ui.engine.HOST_KEY_RIGHT)))
+        let _ = brex.window.follow_appearance(mut win, mut appearance, mut input, mut menu)
+        assert appearance.settings.settings.font_size == brex.terminal.FONT_SIZE
+    }
+}
+
+test "the font list is read while it is open, without stopping the window" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.SystemProcess } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let appearance = test_appearance(test_faces(mut win))
+        defer brex.window.Appearance.close(move appearance)
+        let input = brex.window.Input.new((300.0, 400.0))
+        let menu = brex.menu.Menu.new()
+        menu.open((300.0, 400.0))
+        assert !menu.feed(brex.input.decode(named_key(ui.engine.HOST_KEY_ENTER)))
+
+        let until = std.sys.Clock.now() + 30_000_000_000u64
+        while menu.wants_fonts() && std.sys.Clock.now() < until {
+            let _ = brex.window.follow_appearance(mut win, mut appearance, mut input, mut menu)
+        }
+        assert !menu.wants_fonts()
+        assert appearance.listing is .None
+
+        // Closed before the list is in, the reading is stopped.
+        menu.open((300.0, 400.0))
+        assert !menu.feed(brex.input.decode(named_key(ui.engine.HOST_KEY_ENTER)))
+        let _ = brex.window.follow_appearance(mut win, mut appearance, mut input, mut menu)
+        menu.close()
+        let _ = brex.window.follow_appearance(mut win, mut appearance, mut input, mut menu)
+        assert appearance.listing is .None
     }
 }
 
@@ -653,8 +777,9 @@ test "a theme change while waiting for Rex repaints the problem screen" {
         defer scene.close()
         let faces = brex.terminal.StyleFaces.install(mut win, brex.fonts.Styles { bold: .None, italic: .None, bold_italic: .None })
         let appearance = test_appearance(faces)
-        appearance.theme = theme_turned_light("/home/u")?
-        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((320.0, 240.0)), appearance }
+        let shell = brex.window.Shell { picker: brex.session_picker.OpenPicker.new(), input: brex.window.Input.new((320.0, 240.0)), appearance, menu: brex.menu.Menu.new() }
+        defer shell.close()
+        shell.appearance.theme = theme_turned_light("/home/u")?
 
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
         assert !brex.window.wait_to_retry("gone", mut win, mut scene, mut shell)
