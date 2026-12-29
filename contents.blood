@@ -877,9 +877,10 @@ test "tabs are asked about once the bar is drawn, one at a time, then named from
         defer scene.close()
         let first = told("", "nvim")
         let second = told("", "top")
-        let (c, server) = test_replies([ok(1, second[0]), ok(2, second[1]), ok(3, first[0]), ok(4, first[1])])?
+        let (c, server) = test_replies([ok(1, first[0]), ok(2, first[1]), ok(3, second[0]), ok(4, second[1])])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
+        c.watch("s")
         let poll = brex.rex.ControlPoll.open(c)?
         defer poll.close()
         let contents = brex.contents.Contents.new()
@@ -918,6 +919,7 @@ test "names change at most every tenth of a second, and the last title shows" {
         let (c, server) = test_replies([])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
+        c.watch("s")
         let poll = brex.rex.ControlPoll.open(c)?
         defer poll.close()
         let contents = brex.contents.Contents.new()
@@ -965,5 +967,105 @@ test "a terminal Rex refuses to tell about keeps its number and is not asked abo
         contents.read_names(mut c, "s", view, 0u64)?
         assert c.next_id == 3u64
         assert contents.active_name(view) == .Some("1")
+    }
+}
+
+test "an answer goes over the news that was waiting when brex asked" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-name-older-news", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let answer = told("answered", "nvim")
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = named_tabs_view("")
+        let calm = brex.terminal.LoopWait { drained: true, changed: false }
+        assert named(mut contents, "", mut win) == "1"
+
+        // News taken just now makes the next one wait.
+        send_event(server, title_event("b2", "other"))
+        c.pull(mut poll)?
+        contents.read_names(mut c, "s", view, 1_000_000_000u64)?
+        send_event(server, title_event("b1", "stale"))
+        c.pull(mut poll)?
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        send_event(server, ok(1, answer[0]))
+        send_event(server, ok(2, answer[1]))
+        let other = told("", "top")
+        send_event(server, ok(3, other[0]))
+        send_event(server, ok(4, other[1]))
+        contents.read_names(mut c, "s", view, 1_040_000_000u64)?
+        contents.read_names(mut c, "s", view, 1_100_000_000u64)?
+        assert contents.active_name(view) == .Some("answered")
+        // No news is left to wake for.
+        assert brex.contents.Contents.wait_ms(contents, false, calm, 1_200_000_000u64, 1_000u64) != 0u64
+    }
+}
+
+test "news that arrives while brex waits for an answer goes over it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-name-newer-news", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let answer = told("answered", "nvim")
+        let (c, server) = test_replies([ok(1, answer[0]), title_event("b1", "newer"), ok(2, answer[1])])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = named_tabs_view("")
+        assert named(mut contents, "", mut win) == "1"
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+
+        contents.read_names(mut c, "s", view, 1_000_000_000u64)?
+        assert contents.active_name(view) == .Some("newer")
+    }
+}
+
+test "the active tab is asked about first, then the others from the first to the last" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-name-order", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let windows: Vec<Window> = []
+        for n in ["1", "2", "3"] {
+            windows.push(Window {
+                window_id: "w$n",
+                focused_block_id: .Some("b$n"),
+                layers: .Some([Layer { kind: "tiled", blocks: .Some([Block { block_id: .Some("b$n"), creator_name: brex.layout.TERMINAL }]) }]),
+            })
+        }
+        let view = SessionView { revision: 1u64, session_id: .Some("s"), active_window_id: .Some("w2"), windows: .Some(move windows) }
+        let replies: Vec<str> = []
+        let id = 0u64
+        for title in ["asked first", "asked second", "asked third"] {
+            let answer = told(title, "nvim")
+            replies.push(ok(id + 1u64, answer[0]))
+            replies.push(ok(id + 2u64, answer[1]))
+            id += 2u64
+        }
+        let (c, server) = test_replies(replies)?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (400.0, 160.0), 0u64)
+        brex.contents.Contents.draw(mut contents, mut win, mut scene)
+        for _ in 0..3u64 { contents.read_names(mut c, "s", view, 0u64)? }
+
+        for (window_id, title) in [("w2", "asked first"), ("w1", "asked second"), ("w3", "asked third")] {
+            view.active_window_id = .Some(window_id.clone())
+            assert contents.active_name(view) == .Some(title.clone())
+        }
     }
 }
