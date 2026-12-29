@@ -120,11 +120,13 @@ priv enum Folder {
 /// folder is read once.
 priv struct Lookups {
     priv folders: Map<str, Folder>,
+    /// The path up to each space in a listed name, the space included.
+    priv spaced: Map<str, bool>,
     /// How many times the disk was asked.
     priv reads: u64,
 }
 
-priv fn Lookups.new() -> Lookups { Lookups { folders: Map.new(), reads: 0u64 } }
+priv fn Lookups.new() -> Lookups { Lookups { folders: Map.new(), spaced: Map.new(), reads: 0u64 } }
 
 /// Whether `path`, absolute and normalized, is a folder; none when nothing is there.
 priv fn Lookups.is_folder(mut l: Lookups, path: str) -> Option<bool> needs { std.sys.Fs } {
@@ -178,7 +180,7 @@ priv fn Lookups.open(mut l: Lookups, dir: str) needs { std.sys.Fs } {
     }
 
     l.reads += 1u64
-    let listed = list(dir)
+    let listed = list(dir, mut l.spaced)
     let gone = listed is .Missing || listed is .File
     l.folders.insert(dir.clone(), move listed)
     if gone && !known && dir != "/" { l.open(above) }
@@ -191,7 +193,7 @@ priv fn Lookups.knows_above(l: Lookups, dir: str) -> bool {
     l.folders.contains(at)
 }
 
-priv fn list(dir: str) -> Folder needs { std.sys.Fs } {
+priv fn list(dir: str, mut spaced: Map<str, bool>) -> Folder needs { std.sys.Fs } {
     try {
         let entries: Map<str, Kind> = Map.new()
         for entry in std.sys.Fs.list(dir)? {
@@ -201,6 +203,12 @@ priv fn list(dir: str) -> Folder needs { std.sys.Fs } {
                 _ => .File,
             }
             entries.insert(entry.name.clone(), kind)
+
+            for i in 0u64..entry.name.len() {
+                if entry.name.byte(i) == ' ' {
+                    spaced.insert(std.path.join(dir, entry.name[0u64..(i + 1u64)].clone()), true)
+                }
+            }
         }
         Folder.Listed(move entries)
     } catch {
@@ -226,6 +234,28 @@ priv struct Target {
     folder: bool,
 }
 
+/// `text` as an absolute path with no `.` or `..` parts; none when it starts
+/// from a folder that isn't known.
+priv fn resolve(text: str, folder: Option<str>, home: str) -> Option<str> {
+    if text.starts_with("/") { return .Some(std.path.normalize(text)) }
+    if text.starts_with("~/") { return .Some(std.path.normalize(std.path.join(home, text[2u64..text.len()].clone()))) }
+    .Some(std.path.normalize(std.path.join(folder ?? return .None, text)))
+}
+
+/// Whether a name on disk may start as `text` does, which ends with a space.
+priv fn Lookups.starts_a_name(mut l: Lookups, text: str, folder: Option<str>, home: str) -> bool
+    needs { std.sys.Fs } {
+    let full = resolve(text, folder, home) ?? return false
+    let (above, _) = split_last(full)
+    l.open(above)
+
+    match l.folders.get_view(above) {
+        // Its names can't be seen.
+        .Some(.Unreadable) => true,
+        _ => l.spaced.contains(full),
+    }
+}
+
 priv fn Lookups.existing(mut l: Lookups, text: str, folder: Option<str>, home: str) -> Option<Target>
     needs { std.sys.Fs } {
     let bare = text.len()
@@ -235,14 +265,7 @@ priv fn Lookups.existing(mut l: Lookups, text: str, folder: Option<str>, home: s
         _ => {}
     }
 
-    let full = if text.starts_with("/") {
-        std.path.normalize(text)
-    } else if text.starts_with("~/") {
-        std.path.normalize(std.path.join(home, text[2u64..text.len()].clone()))
-    } else {
-        std.path.normalize(std.path.join(folder ?? return .None, text))
-    }
-
+    let full = resolve(text, folder, home) ?? return .None
     let is_folder = l.is_folder(full) ?? return .None
     // A trailing slash names a folder.
     if !is_folder && (text.ends_with("/") || text.ends_with("/.")) { return .None }
@@ -287,7 +310,7 @@ priv struct Joined {
 }
 
 /// Joins wrapped rows as they are, and rows the program broke without the
-/// spaces around the break.
+/// spaces around the break. `Lookups.readings` also reads a space there.
 priv fn join(lines: [Line]) -> Joined {
     let text = ""
     let glyphs: Vec<Glyph> = []
@@ -406,6 +429,22 @@ priv struct Reading {
     target: Target,
 }
 
+/// The text from glyph `from` to glyph `to`, with a space at each of the
+/// `breaks` whose bit is set in `spaces`.
+priv fn Joined.spelled(j: Joined, from: u64, to: u64, breaks: [u64], spaces: u64) -> str {
+    let text = ""
+    let at = j.offset(from)
+    for n in 0u64..breaks.len() {
+        if spaces & (1u64 << n) == 0u64 { continue }
+        let next = j.offset(breaks[n])
+        text.push(j.text[at..next])
+        text.push(" ")
+        at = next
+    }
+    text.push(j.text[at..j.offset(to)])
+    text
+}
+
 /// Every reading of the text that names something, overlapping ones included.
 priv fn Lookups.readings(mut l: Lookups, j: Joined, folder: Option<str>, home: str) -> Vec<Reading>
     needs { std.sys.Fs } {
@@ -415,6 +454,10 @@ priv fn Lookups.readings(mut l: Lookups, j: Joined, folder: Option<str>, home: s
 
         let words = 1u64
         let tried = 0u64
+        // Where the program broke a row inside the reading, and each way of
+        // reading those breaks: a bit is set where one is a space.
+        let breaks: Vec<u64> = []
+        let spellings: Vec<u64> = [0u64]
         let to = from + 1u64
         while to <= j.glyphs.len() && tried < MAX_ENDS {
             let last = j.glyphs[to - 1u64]
@@ -425,13 +468,25 @@ priv fn Lookups.readings(mut l: Lookups, j: Joined, folder: Option<str>, home: s
                 if last.row > before.row + 1u64 || last.row >= j.glyphs[from].row + MAX_ROWS { break }
                 if before.class is .Space && !(last.class is .Space) { words += 1u64 }
                 if words > MAX_WORDS { break }
+                if last.broken {
+                    breaks.push(to - 1u64)
+                    // A space is tried only where a name has one, which also
+                    // keeps the ways few.
+                    for i in 0u64..spellings.len() {
+                        let spaced = spellings[i] | (1u64 << (breaks.len() - 1u64))
+                        let start = j.spelled(from, to - 1u64, breaks, spaced)
+                        if l.starts_a_name(start, folder, home) { spellings.push(spaced) }
+                    }
+                }
             }
 
             if j.ends(to) {
                 tried += 1u64
-                let text = j.text[j.glyphs[from].at..j.offset(to)].clone()
-                if l.read(text, folder, home) is .Some(target) {
-                    readings.push(Reading { from, to, bytes: text.len(), target })
+                for spaces in spellings {
+                    let text = j.spelled(from, to, breaks, spaces)
+                    if l.read(text, folder, home) is .Some(target) {
+                        readings.push(Reading { from, to, bytes: text.len(), target })
+                    }
                 }
             }
             to += 1u64
@@ -683,6 +738,19 @@ test "paths with spaces are found when they exist" {
     }
 }
 
+test "a program may break a path at one of its spaces" {
+    provide { std.sys.MemFs } {
+        test_disk(["My Documents/a file.txt", "a b", "ab"])?
+        // Broken inside a word, then at a space.
+        let rows = ["see My Doc", "  uments/a", "  file.txt"]
+
+        assert test_found(rows) == ["/p/My Documents/a file.txt"]
+        assert test_cells(rows) == ["0:4-10 1:2-10 2:2-10"]
+        // Both ways of reading the break exist.
+        assert test_found(["a", "b"]) == ["/p/a b"]
+    }
+}
+
 test "the longest reading wins, and paths don't overlap" {
     provide { std.sys.MemFs } {
         test_disk(["src/", "src/main.rs", "one two", "two three four"])?
@@ -787,6 +855,8 @@ test "a folder that can be entered but not listed doesn't hide what is below it"
         let root = dir.path()
         std.sys.Fs.make_dir_all("$root/shut/u")?
         std.sys.write_text("$root/shut/u/a", "")?
+        std.sys.Fs.make_dir_all("$root/shut/My Dir")?
+        std.sys.write_text("$root/shut/My Dir/a", "")?
         test_mode("111", "$root/shut")?
         // So that the folder can be removed again.
         defer { let _ = try test_mode("755", "$root/shut") }
@@ -797,6 +867,8 @@ test "a folder that can be entered but not listed doesn't hide what is below it"
         let found = find(test_lines(rows), .None, "/home/u", mut lookups)
 
         assert found.map(|f: Found| { f.path.clone() }) == ["$root/shut/u/a"]
+        let broken = find(test_lines(["$root/shut/My", "Dir/a"]), .None, "/home/u", mut lookups)
+        assert broken.map(|f: Found| { f.path.clone() }) == ["$root/shut/My Dir/a"]
     }
 }
 
