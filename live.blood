@@ -237,6 +237,7 @@ pub fn Live.read_output(mut live: Live, mut win: ui.Window, mut rex: brex.rex.Co
     fails { brex.rex.Error } {
     let output = live.contents.read_output(mut rex, mut win, brex.window.FRAME_NS)?
     if output.drained { live.watches.rearm() }
+    live.contents.read_names(mut rex, live.state.session, live.state.view, std.sys.Clock.now())?
     update_title(mut live.state, mut win, mut live.contents)
 
     if !output.ended.is_empty() {
@@ -372,15 +373,10 @@ priv fn shows_terminal(view: brex.rex.SessionView, block: str) -> bool {
 /// Updates the session name and OS title.
 priv fn update_title(mut state: SessionState, mut win: ui.Window, mut contents: brex.contents.Contents)
     needs { ui.WindowHost } {
-    let program_title: Option<str> = match contents.with_splits(|mut splits: brex.splits.Splits| {
-        brex.splits.Splits.program_title(splits)
-    }) {
-        .Some(title) => .Some(title.clone()),
-        .None => .None,
-    }
     update_name(state, mut win, mut contents)
 
-    let text = match title_text(state.label, state.view, program_title) {
+    let tab_name = contents.active_name(state.view) ?? return
+    let text = match title_text(state.label, state.view, tab_name) {
         .Some(text) => text,
         .None => return,
     }
@@ -404,9 +400,9 @@ priv fn session_name(session_label: str, view: brex.rex.SessionView) -> str {
 }
 
 /// The title for the window, if the view has a focused block.
-priv fn title_text(session_label: str, view: brex.rex.SessionView, program_title: Option<str>) -> Option<str> {
+priv fn title_text(session_label: str, view: brex.rex.SessionView, tab_name: str) -> Option<str> {
     let focused = brex.layout.focus(view) ?? return .None
-    .Some(brex.layout.title(program_title, session_name(session_label, view), focused))
+    .Some(brex.layout.title(tab_name, session_name(session_label, view), focused))
 }
 
 /// Changes the view as a reread would, without following it.
@@ -709,11 +705,9 @@ test "sending what was typed cancels a scrollbar drag in a block whose load was 
     }
 }
 
-test "the title uses the program title, else the tab label, and the session label when unnamed" {
+test "the title names the tab and its places, and the session label when the view has none" {
     let view = view_of(1, "b1", brex.layout.TERMINAL, ["b1"])
-    assert brex.live.title_text("fallback", view, .None) is .Some(text) && text == "work — dev · tab 1/1 · block 1/1"
-
-    let program: Option<str> = .Some("vim")
+    let program = "vim"
     assert brex.live.title_text("fallback", view, program) is .Some(text) && text == "vim — dev · tab 1/1 · block 1/1"
 
     let changed = view_of(2, "b1", brex.layout.TERMINAL, ["b1", "b2"])
@@ -731,7 +725,7 @@ test "the title uses the program title, else the tab label, and the session labe
             layers: .Some([Layer { blocks: .Some([Block { block_id: .Some("b1"), creator_name: brex.layout.TERMINAL }]) }]),
         }]),
     }
-    assert brex.live.title_text("fallback", unnamed, .None) is .Some(text) && text == "work — fallback · tab 1/1 · block 1/1"
+    assert brex.live.title_text("fallback", unnamed, "work") is .Some(text) && text == "work — fallback · tab 1/1 · block 1/1"
 }
 
 test "the session name follows the title, the program, and a switched session" {
@@ -759,13 +753,25 @@ test "the session name follows the title, the program, and a switched session" {
         assert brex.contents.Contents.needs_draw(live.contents)
 
         test_clear_redraws(mut live, mut win, "b1")
-        let _ = live.contents.with_splits(|mut splits: brex.splits.Splits| test_splits_with_terminal(mut splits, "b1", |mut t: brex.terminal.Terminal| test_set_program_title(mut t, "vim")))
+        let (rex, rex_peer) = test_replies([ok(1, "{\"title\":\"vim\"}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move rex_peer)
+        defer rex.close()
+        // The user's label, `work`, would name the tab before its title does.
+        let unlabelled = view_of(1u64, "b1", brex.layout.TERMINAL, ["b1"])
+        let windows = unlabelled.windows ?? []
+        windows[0u64].label = ""
+        unlabelled.windows = .Some(move windows)
+        brex.live.test_set_view(mut live, move unlabelled)
+        let _ = brex.contents.Contents.follow(mut live.contents, live.state.view, mut win, (300.0, 160.0), 0u64)
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+        brex.contents.Contents.draw(mut live.contents, mut win, mut scene)
+        live.contents.read_names(mut rex, "s", live.state.view, 1u64)?
         brex.live.test_update_title(mut live, mut win)
         assert live.state.shown == "vim — dev · tab 1/1 · block 1/1"
         let program_drawn = bar_drawn(live.contents.tabs_bar)
         assert program_drawn.texts.contains("dev")
         assert program_drawn.first_tab_x == brex.tabbar.layout_named(0u64, 300.0, 0u64, dev_w, brex.tabbar.HEIGHT).name_w
-        assert !brex.contents.Contents.needs_draw(live.contents)
 
         let switched = SessionView {
             revision: 2u64,
@@ -1079,13 +1085,13 @@ priv fn attempt_on(replies: Vec<str>) -> str
     }
 }
 
-/// What Rex answers when the block has no title and the ticket to open it is refused with `code`.
+/// What Rex answers when the ticket to open a block is refused with `code`.
 priv fn refused_ticket(code: str) -> Vec<str> {
-    [ok(1, "{\"title\":\"\"}"), failed(2, code, "no")]
+    [failed(1, code, "no")]
 }
 
 priv fn answer_view(move replies: Vec<str>, view: SessionView) -> Vec<str> {
-    replies.push(ok(3, std.json.encode(view)))
+    replies.push(ok(2, std.json.encode(view)))
     replies
 }
 
@@ -1111,7 +1117,7 @@ test "a block whose session is gone says the session is gone" {
 
         // The session ended between the refusal and the reread.
         let replies = refused_ticket("not_found")
-        replies.push(failed(3, "session_not_found", "gone"))
+        replies.push(failed(2, "session_not_found", "gone"))
         assert attempt_on(replies)? == "gone"
     }
 }
@@ -1121,11 +1127,11 @@ test "any other error opening a block fails with it" {
         assert attempt_on(refused_ticket("internal"))? == "refused: internal"
 
         // A ticket reply that says nothing is an error that is no refusal.
-        assert attempt_on([ok(1, "{\"title\":\"\"}"), ok(2, "{}")])? == "failed"
+        assert attempt_on([ok(1, "{}")])? == "failed"
 
         // The reread after a refusal fails too.
         let replies = refused_ticket("not_found")
-        replies.push(failed(3, "internal", "no"))
+        replies.push(failed(2, "internal", "no"))
         assert attempt_on(replies)? == "refused: internal"
     }
 }

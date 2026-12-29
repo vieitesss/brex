@@ -26,7 +26,7 @@ Each `RUN=NAME` is a separate instance, so independent checks can run in paralle
     $d open -s alpha    # opens the window
 
 Ready means `up` exits 0 and `open` prints a title such as
-`Window 17ffe115 — alpha · tab 1/1 · block 1/1`. There are no sessions until you create one.
+`zsh /tmp/brex-verify-1000/default/work — alpha · tab 1/1 · block 1/1`, which starts with the tab's name. There are no sessions until you create one.
 One window per instance: `$d close` before the next `open`.
 
 `up` prints the font `monospace` resolved to and records it in the evidence's `revision.txt`.
