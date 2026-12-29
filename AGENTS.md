@@ -16,6 +16,10 @@ big file's map is long, so narrow it: `blood map --names --kind fn FILE`
 lists only function names. Read a range of lines only for what these don't
 show.
 
+Tests build sessions, layouts and Rex's replies with the helpers in
+`rex.blood` (`test_session`, `test_view`, `test_layers_view`, `test_split`,
+`test_reply`), and colors with `test_colors` in `theme.blood`.
+
 Before reporting a change, check its diff against `CODING_STANDARDS.md`.
 
 Write code that reads easily. Group the lines that do one thing, and put a blank
