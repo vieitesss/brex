@@ -118,7 +118,7 @@ pub fn Contents.follow(mut c: Contents, view: brex.rex.SessionView, mut win: ui.
     (shown_count, missing)
 }
 
-/// Takes what Rex says about the terminals, and names the tabs from it.
+/// Takes what Rex says about the terminals, and names and marks the tabs from it.
 pub fn Contents.read_names(mut c: Contents, mut rex: brex.rex.Control, session: str, view: brex.rex.SessionView,
     now: u64) needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     brex.names.Names.read(mut c.names, mut rex, session, now)?
@@ -126,6 +126,9 @@ pub fn Contents.read_names(mut c: Contents, mut rex: brex.rex.Control, session: 
 }
 
 priv fn name_tabs(mut c: Contents, view: brex.rex.SessionView) {
+    // The active tab of a focused window is looked at.
+    if brex.splits.Splits.app_focused(c.splits) { brex.names.Names.look(mut c.names, view) }
+
     if brex.tabbar.State.set_tab_names(mut c.tabs_bar, brex.names.Names.tabs(c.names, view)) {
         c.tabs_dirty = true
     }
@@ -385,6 +388,13 @@ pub fn Contents.draw<Msg: std.Clone + std.Storable>(mut c: Contents, colors: bre
     c.tabs_dirty = false
 }
 
+/// Each tab's mark, in the order the view has them.
+priv fn test_marks(c: Contents, view: brex.rex.SessionView) -> Vec<Option<brex.names.Mark>> {
+    let out: Vec<Option<brex.names.Mark>> = []
+    for tab in brex.names.Names.tabs(c.names, view) { out.push(tab.status) }
+    out
+}
+
 /// Swaps the bar inside `c` with `bar`, so a test can set one up or read it back.
 priv fn test_swap_bar(mut c: Contents, mut bar: brex.tabbar.State) {
     let held = std.mem.replace(mut c.tabs_bar, bar.clone())
@@ -414,6 +424,10 @@ priv fn test_swap_bar(mut c: brex.contents.Contents, mut bar: brex.tabbar.State)
 
 priv fn test_forget_names(mut c: brex.contents.Contents) {
     brex.contents.test_forget_names(mut c)
+}
+
+priv fn test_marks(c: brex.contents.Contents, view: SessionView) -> Vec<Option<brex.names.Mark>> {
+    brex.contents.test_marks(c, view)
 }
 
 priv fn test_set_bar_height(mut c: brex.contents.Contents, height: f32) {
@@ -684,7 +698,7 @@ test "new colors redraw an open tab bar's icons, active border and names" {
         let bar = brex.tabbar.State.new()
         test_swap_bar(mut contents, mut bar)
         let _ = brex.tabbar.State.set_tab_names(mut bar, [brex.names.Named {
-            window_id: "w0", name: brex.names.TabName.Text("notes"), programs: ["claude"],
+            window_id: "w0", name: brex.names.TabName.Text("notes"), programs: ["claude"], status: .None,
         }])
         test_swap_bar(mut contents, mut bar)
         let strip = ui.Id.root().child("brex_screen").child("brex_tabbar").child("brex_tab_viewport")
@@ -1047,10 +1061,12 @@ priv fn named(mut contents: brex.contents.Contents, label: str, mut win: ui.Wind
     brex.contents.Contents.active_name(contents, view) ?? ""
 }
 
-priv fn told(title: str, program: str) -> [str; 2] {
+/// What Rex answers when asked about a terminal: its title, its processes and its status.
+priv fn told(title: str, program: str) -> [str; 3] {
     [
         "{\"title\":\"${title}\"}",
         "{\"foreground\":{\"pid\":7,\"name\":\"${program}\",\"cwd\":\"/home/u/app\"},\"home\":\"/home/u\"}",
+        "{\"records\":[]}",
     ]
 }
 
@@ -1066,7 +1082,7 @@ test "tabs are asked about once the bar is drawn, one at a time, then named from
         defer scene.close()
         let first = told("", "nvim")
         let second = told("", "top")
-        let (c, server) = test_replies([ok(1, first[0]), ok(2, first[1]), ok(3, second[0]), ok(4, second[1])])?
+        let (c, server) = test_replies([ok(1, first[0]), ok(2, first[1]), ok(3, first[2]), ok(4, second[0]), ok(5, second[1]), ok(6, second[2])])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         c.watch("s")
@@ -1084,16 +1100,16 @@ test "tabs are asked about once the bar is drawn, one at a time, then named from
         brex.contents.Contents.draw(mut contents, brex.theme.builtin(), mut win, mut scene)
         assert brex.contents.Contents.wait_ms(contents, false, calm, 0u64, 1_000u64) == 0u64
         contents.read_names(mut c, "s", view, 0u64)?
-        assert c.next_id == 3u64 && brex.contents.Contents.needs_draw(contents)
+        assert c.next_id == 4u64 && brex.contents.Contents.needs_draw(contents)
         contents.read_names(mut c, "s", view, 0u64)?
-        assert c.next_id == 5u64
+        assert c.next_id == 7u64
         assert named(mut contents, "", mut win) == "nvim ~/app"
 
         assert brex.contents.Contents.wait_ms(contents, false, calm, 0u64, 1_000u64) == 1_000u64
         send_event(server, title_event("b2", "building"))
         c.pull(mut poll)?
         contents.read_names(mut c, "s", view, 1_000_000_000u64)?
-        assert c.next_id == 5u64
+        assert c.next_id == 7u64
         let other_shown = named_tabs_view("")
         other_shown.active_window_id = .Some("w2")
         assert contents.active_name(other_shown) == .Some("building")
@@ -1187,9 +1203,11 @@ test "an answer goes over the news that was waiting when brex asked" {
         brex.contents.Contents.draw(mut contents, brex.theme.builtin(), mut win, mut scene)
         send_event(server, ok(1, answer[0]))
         send_event(server, ok(2, answer[1]))
+        send_event(server, ok(3, answer[2]))
         let other = told("", "top")
-        send_event(server, ok(3, other[0]))
-        send_event(server, ok(4, other[1]))
+        send_event(server, ok(4, other[0]))
+        send_event(server, ok(5, other[1]))
+        send_event(server, ok(6, other[2]))
         contents.read_names(mut c, "s", view, 1_040_000_000u64)?
         contents.read_names(mut c, "s", view, 1_100_000_000u64)?
         assert contents.active_name(view) == .Some("answered")
@@ -1205,7 +1223,7 @@ test "news that arrives while brex waits for an answer goes over it" {
         let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
         defer scene.close()
         let answer = told("answered", "nvim")
-        let (c, server) = test_replies([ok(1, answer[0]), title_event("b1", "newer"), ok(2, answer[1])])?
+        let (c, server) = test_replies([ok(1, answer[0]), title_event("b1", "newer"), ok(2, answer[1]), ok(3, answer[2])])?
         defer std.sys.Net.close_quiet(move server)
         defer c.close()
         c.watch("s")
@@ -1217,6 +1235,179 @@ test "news that arrives while brex waits for an answer goes over it" {
 
         contents.read_names(mut c, "s", view, 1_000_000_000u64)?
         assert contents.active_name(view) == .Some("newer")
+    }
+}
+
+priv fn status_changed(block_id: str, state: str, updated_at: str) -> str {
+    block_event(block_id, "program_status_changed",
+        "{\"id\":\"\",\"record\":{\"state\":\"${state}\",\"updated_at\":\"${updated_at}\"},\"reason\":\"report\"}")
+}
+
+/// What Rex answers about a terminal whose one program reports `state`, numbered from `id`.
+priv fn answers_reporting(id: u64, state: str) -> [str; 3] {
+    let answer = told("", "top")
+    let records = if state.is_empty() { "" } else { "{\"state\":\"${state}\",\"updated_at\":\"asked\"}" }
+    [ok(id, answer[0]), ok(id + 1u64, answer[1]), ok(id + 2u64, "{\"records\":[${records}]}")]
+}
+
+test "a report marks a background tab, and one that is over goes when its tab is looked at" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-status", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = named_tabs_view("")
+        let _ = named(mut contents, "", mut win)
+
+        send_event(server, status_changed("b2", "done", "1"))
+        c.pull(mut poll)?
+        contents.read_names(mut c, "s", view, 1_000_000_000u64)?
+        assert test_marks(contents, view) == [.None, .Some(.Done)]
+        assert brex.contents.Contents.needs_draw(contents)
+
+        view.active_window_id = .Some("w2")
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (400.0, 160.0), 0u64)
+        assert test_marks(contents, view) == [.None, .None]
+    }
+}
+
+test "a window without the focus looks at nothing until it has it again" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-status-focus", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = named_tabs_view("")
+        let _ = named(mut contents, "", mut win)
+        let blur = brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let _ = brex.contents.Contents.take(mut contents, mut win, blur, false, 0u64)
+
+        send_event(server, status_changed("b1", "error", "1"))
+        c.pull(mut poll)?
+        contents.read_names(mut c, "s", view, 1_000_000_000u64)?
+        assert test_marks(contents, view) == [.Some(.Error), .None]
+
+        let focus = brex.input.decode(ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let _ = brex.contents.Contents.take(mut contents, mut win, focus, false, 0u64)
+        contents.read_names(mut c, "s", view, 2_000_000_000u64)?
+        assert test_marks(contents, view) == [.None, .None]
+    }
+}
+
+test "a terminal that ends while blocked takes its mark with it" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-status-ended", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let poll = brex.rex.ControlPoll.open(c)?
+        defer poll.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = named_tabs_view("")
+        let _ = named(mut contents, "", mut win)
+
+        send_event(server, status_changed("b2", "blocked", "1"))
+        c.pull(mut poll)?
+        contents.read_names(mut c, "s", view, 1_000_000_000u64)?
+        assert test_marks(contents, view) == [.None, .Some(.Blocked)]
+
+        send_event(server, block_event("b2", "program_status_removed", "{\"ids\":[\"\"],\"reason\":\"child_exited\"}"))
+        c.pull(mut poll)?
+        contents.read_names(mut c, "s", view, 2_000_000_000u64)?
+        assert test_marks(contents, view) == [.None, .None]
+    }
+}
+
+test "a switch of session asks again, and what was looked at doesn't come back" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-status-switch", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let replies: Vec<str> = []
+        // The first visit, then the one after coming back.
+        for id in [1u64, 7u64] {
+            for reply in answers_reporting(id, "done") { replies.push(reply.clone()) }
+            for reply in answers_reporting(id + 3u64, "blocked") { replies.push(reply.clone()) }
+        }
+        let (c, server) = test_replies(replies)?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = named_tabs_view("")
+        let _ = named(mut contents, "", mut win)
+        brex.contents.Contents.draw(mut contents, brex.theme.builtin(), mut win, mut scene)
+        for _ in 0..2u64 { contents.read_names(mut c, "s", view, 0u64)? }
+        assert test_marks(contents, view) == [.None, .Some(.Blocked)]
+
+        let other = view_of(2u64, "x", brex.layout.TERMINAL, ["x"])
+        let _ = brex.contents.Contents.follow(mut contents, other, mut win, (400.0, 160.0), 0u64)
+        let _ = brex.contents.Contents.follow(mut contents, view, mut win, (400.0, 160.0), 0u64)
+        for _ in 0..2u64 { contents.read_names(mut c, "s", view, 0u64)? }
+        assert c.next_id == 13u64
+        assert test_marks(contents, view) == [.None, .Some(.Blocked)]
+    }
+}
+
+test "a Rex that can't say what programs report gives names and no marks" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-status-old-rex", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let answer = told("fix", "nvim")
+        let (c, server) = test_replies([ok(1, answer[0]), ok(2, answer[1]), failed(3, "not_found", "no method"),
+            ok(4, answer[0]), ok(5, answer[1]), failed(6, "not_found", "no method")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = named_tabs_view("")
+        let _ = named(mut contents, "", mut win)
+        brex.contents.Contents.draw(mut contents, brex.theme.builtin(), mut win, mut scene)
+
+        for _ in 0..3u64 { contents.read_names(mut c, "s", view, 0u64)? }
+        assert c.next_id == 7u64
+        assert contents.active_name(view) == .Some("fix")
+        assert test_marks(contents, view) == [.None, .None]
+    }
+}
+
+test "a report that arrives while brex waits for the status goes over the answer" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "tab-status-crossing", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        let answer = answers_reporting(1u64, "working")
+        let (c, server) = test_replies([answer[0].clone(), answer[1].clone(), status_changed("b1", "blocked", "newer"), answer[2].clone()])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        c.watch("s")
+        let contents = brex.contents.Contents.new()
+        defer contents.close()
+        let view = named_tabs_view("")
+        let _ = named(mut contents, "", mut win)
+        brex.contents.Contents.draw(mut contents, brex.theme.builtin(), mut win, mut scene)
+
+        contents.read_names(mut c, "s", view, 1_000_000_000u64)?
+        assert test_marks(contents, view) == [.Some(.Blocked), .None]
     }
 }
 
@@ -1241,7 +1432,8 @@ test "the active tab is asked about first, then the others from the first to the
             let answer = told(title, "nvim")
             replies.push(ok(id + 1u64, answer[0]))
             replies.push(ok(id + 2u64, answer[1]))
-            id += 2u64
+            replies.push(ok(id + 3u64, answer[2]))
+            id += 3u64
         }
         let (c, server) = test_replies(replies)?
         defer std.sys.Net.close_quiet(move server)
