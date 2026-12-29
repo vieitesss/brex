@@ -118,8 +118,6 @@ pub struct State {
     tabs_named: Vec<brex.names.Named> = [],
     /// The time the working dots are drawn at.
     dots_at: u64 = 0u64,
-    /// Whether working dots show outside the strip too, so that they move with those on it.
-    dots_elsewhere: bool = false,
 }
 
 pub fn State.new() -> State { State {} }
@@ -256,9 +254,6 @@ pub fn State.resting_tab(s: State) -> Option<(str, f32)> {
     .Some((s.tabs[index].window_id.clone(), left))
 }
 
-/// Keeps the dots' clock going while dots show outside the strip.
-pub fn State.keep_dots(mut s: State, needed: bool) { s.dots_elsewhere = needed }
-
 /// The time the working dots are drawn at.
 pub fn State.dots_time(s: State) -> u64 { s.dots_at }
 
@@ -343,15 +338,16 @@ pub fn State.end_drag(mut s: State) -> bool {
 }
 
 /// Lets time pass: scrolls the strip under a tab held near one of its ends, and moves the working
-/// dots. Returns whether the bar needs drawing.
-pub fn State.tick(mut s: State, now: u64) -> bool {
-    let moved = State.move_dots(mut s, now)
+/// dots, also while `dots_elsewhere` shows some outside the strip. Returns whether the bar needs
+/// drawing.
+pub fn State.tick(mut s: State, now: u64, dots_elsewhere: bool = false) -> bool {
+    let moved = State.move_dots(mut s, now, dots_elsewhere)
     let scrolled = State.scroll_held(mut s, now)
     moved || scrolled
 }
 
-priv fn State.move_dots(mut s: State, now: u64) -> bool {
-    if now < s.dots_at + DOT_FRAME_NS || !State.dots_shown(s) { return false }
+priv fn State.move_dots(mut s: State, now: u64, elsewhere: bool) -> bool {
+    if now < s.dots_at + DOT_FRAME_NS || !(elsewhere || State.dots_shown(s)) { return false }
     s.dots_at = now
     true
 }
@@ -379,9 +375,9 @@ priv fn State.scroll_held(mut s: State, now: u64) -> bool {
 }
 
 /// How long the loop may wait before the strip has to scroll again or the working dots have to
-/// move, when either is going on.
-pub fn State.wait_ms(s: State, now: u64) -> Option<u64> {
-    let dots = State.dots_wait_ms(s, now)
+/// move, when either is going on. `dots_elsewhere` says whether dots show outside the strip.
+pub fn State.wait_ms(s: State, now: u64, dots_elsewhere: bool = false) -> Option<u64> {
+    let dots = State.dots_wait_ms(s, now, dots_elsewhere)
     let scroll = State.scroll_wait_ms(s, now)
     let waited = scroll ?? return dots
     .Some(std.num.min(waited, dots ?? waited))
@@ -393,8 +389,8 @@ priv fn State.scroll_wait_ms(s: State, now: u64) -> Option<u64> {
     .Some(ms_until(at, now))
 }
 
-priv fn State.dots_wait_ms(s: State, now: u64) -> Option<u64> {
-    if !State.dots_shown(s) { return .None }
+priv fn State.dots_wait_ms(s: State, now: u64, elsewhere: bool) -> Option<u64> {
+    if !(elsewhere || State.dots_shown(s)) { return .None }
     .Some(ms_until(s.dots_at + DOT_FRAME_NS, now))
 }
 
@@ -404,9 +400,8 @@ pub fn ms_until(at: u64, now: u64) -> u64 {
     (at - now + NS_PER_MS - 1u64) / NS_PER_MS
 }
 
-/// Whether working dots are on the visible part of the strip, or drawn elsewhere.
+/// Whether working dots are on the visible part of the strip.
 priv fn State.dots_shown(s: State) -> bool {
-    if s.dots_elsewhere { return true }
     let m = State.metrics(s)
     let mark_at = m.tab_w - s.sizes.tab_gap - s.sizes.tab_pad - s.sizes.status
     for place in m.first..s.tabs.len() {
@@ -768,7 +763,7 @@ priv fn draw_name<Msg>(state: State, font_size: f32, p: Palette, m: Metrics, hov
         brex.icons.draw_session(sizes.badge, p.quiet_fg, p.raised, mut v)
         v.spacer("brex_tab_name_gap", ui.Sizing.Fixed { pt: sizes.name_gap }, ui.Sizing.Fill)
         let inner = std.num.max(0.0, cell_w - sizes.name_lead - sizes.badge - sizes.name_gap - sizes.name_trail)
-        let label = fit_label(mut v, state.name, inner, font)
+        let label = brex.picker.fit_label(mut v, state.name, inner, font)
         v.text("brex_tab_name_label", label, text)
     })
 
@@ -903,25 +898,26 @@ priv fn draw_plus<Msg>(m: Metrics, font: ui.Font, p: Palette, hovered: bool, mut
 pub fn fit_name<Msg>(mut v: ui.View<Msg>, name: brex.names.TabName, width: f32, font: ui.Font,
     folder_font: ui.Font) -> (str, Option<str>) {
     match name {
-        .Text(text) => (fit_label(mut v, text, width, font), .None),
+        .Text(text) => (brex.picker.fit_label(mut v, text, width, font), .None),
         .Program { program, folder } => {
-            let folder = folder ?? return (fit_label(mut v, program, width, font), .None)
+            let folder = folder ?? return (brex.picker.fit_label(mut v, program, width, font), .None)
             let room = width - v.measure_text(program, font)
-            let tail = fit_tail(mut v, "${brex.names.FOLDER_GAP}$folder", room, folder_font)
-            if tail is .None { return (fit_label(mut v, program, width, font), .None) }
-            (program.clone(), tail)
+            let gap = brex.names.FOLDER_GAP
+            let tail = fit_tail(mut v, folder, room - v.measure_text(gap, folder_font), folder_font)
+                ?? return (brex.picker.fit_label(mut v, program, width, font), .None)
+            (program.clone(), .Some("$gap$tail"))
         }
     }
 }
 
-/// `text` if it fits in `width` points, else the gap, an ellipsis and the longest end of the
-/// folder that fits, or nothing when none of it does.
+/// `text` if it fits in `width` points, else an ellipsis and the longest end of it that fits, or
+/// nothing when none of it does.
 pub fn fit_tail<Msg>(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) -> Option<str> {
     if v.measure_text(text, font) <= width { return .Some(text.clone()) }
 
-    let dots = "${brex.names.FOLDER_GAP}…"
+    let dots = "…"
     let room = width - v.measure_text(dots, font)
-    let at = brex.names.FOLDER_GAP.len()
+    let at = 0u64
     while at < text.len() {
         at += std.text.decode_char(text, at).len
         if at < text.len() && v.measure_text(text[at..text.len()], font) <= room {
@@ -930,32 +926,6 @@ pub fn fit_tail<Msg>(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) 
         }
     }
     .None
-}
-
-/// The longest prefix of `text` that fits in `width` points, with an ellipsis when it is cut.
-pub fn fit_label<Msg>(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) -> str {
-    if width <= 0.0 || text.len() == 0u64 { return "" }
-    if v.measure_text(text, font) <= width { return text.clone() }
-
-    let dots = "…"
-    let dots_w = v.measure_text(dots, font)
-    if dots_w > width { return "" }
-
-    let at = 0u64
-    let fit = 0u64
-    let len = text.len()
-    while at < len {
-        let decoded = std.text.decode_char(text, at)
-        let next = at + decoded.len
-        if v.measure_text(text[0..next], font) + dots_w > width { break }
-        fit = next
-        at = next
-    }
-
-    let out: str = std.text.with_capacity(fit + dots.len())
-    out.push(text[0..fit])
-    out.push(dots)
-    out
 }
 
 /// The narrowest tab the scrolling and dragging tests run with, so that a few tabs fill a

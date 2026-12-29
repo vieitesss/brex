@@ -7,7 +7,6 @@ namespace brex.popup
 /// How long the pointer rests on a tab before the list opens, and how long it takes to fade in.
 priv const OPEN_NS: u64 = 400_000_000u64
 priv const FADE_NS: u64 = 100_000_000u64
-priv const FRAME_MS: u64 = 16u64
 
 /// The panel's sizes, in points.
 priv const WIDTH: f32 = 390.0
@@ -28,16 +27,20 @@ priv const NS_PER_S: i64 = 1_000_000_000i64
 
 /// Which tab the pointer rests on, and the list while it is open.
 pub struct Popup {
-    priv tab: Option<str> = .None,
-    /// Since when the pointer is on it.
-    priv since: u64 = 0u64,
-    /// Closed by a press, a key or a scroll: it stays so until the pointer goes to another tab.
-    priv dismissed: bool = false,
-    priv open: Option<Open> = .None,
+    priv state: State = .Closed,
     priv pictures: brex.pictures.Shown = brex.pictures.Shown.new(),
 }
 
-priv struct Open {
+priv enum State {
+    Closed,
+    /// The pointer is on `tab` since `since`, and the list hasn't opened.
+    Waiting { tab: str, since: u64 },
+    /// Closed by a press, a key or a scroll: it stays so until the pointer goes to another tab.
+    Dismissed { tab: str },
+    Open { tab: str, list: List },
+}
+
+priv struct List {
     rows: Vec<Row>,
     /// The left edge of the tab, and the app window's size.
     left: f32,
@@ -53,7 +56,7 @@ priv struct Open {
 priv struct Row {
     programs: Vec<str>,
     title: str,
-    folder: str,
+    folder: Option<str>,
     focused: bool,
     /// Said after the title of a block that isn't tiled.
     tag: Option<str> = .None,
@@ -74,27 +77,36 @@ pub fn Popup.new() -> Popup { Popup {} }
 pub fn Popup.follow(mut p: Popup, resting: Option<(str, f32)>, view: brex.rex.SessionView,
     names: brex.names.Names, window: (f32, f32), fades: bool, now: u64, wall: std.time.Timestamp) -> bool {
     let .Some((tab, left)) = resting else {
-        let was_open = p.open is .Some
-        p.tab = .None
-        p.open = .None
+        let was_open = p.state is .Open { .. }
+        p.state = .Closed
         return was_open
     }
 
-    if p.tab != .Some(tab.clone()) {
-        p.tab = .Some(tab.clone())
-        p.since = now
-        p.dismissed = false
-    }
-    if p.dismissed || p.open is .None && now < p.since + OPEN_NS { return false }
-
-    let found = std.mem.replace(mut p.open, .None)
-    let open = found ?? Open {
-        rows: [],
-        left: 0.0,
-        window: (0.0, 0.0),
-        opacity: 0.0,
-        fading_since: if fades { .Some(now) } else { .None },
-        next_text: .None,
+    let open = match std.mem.replace(mut p.state, .Closed) {
+        // An open list goes with the pointer from tab to tab.
+        .Open { list, .. } => list,
+        .Dismissed { tab: held } if held == tab => {
+            p.state = .Dismissed { tab: held }
+            return false
+        }
+        .Waiting { tab: held, since } if held == tab => {
+            if now < since + OPEN_NS {
+                p.state = .Waiting { tab: held, since }
+                return false
+            }
+            List {
+                rows: [],
+                left: 0.0,
+                window: (0.0, 0.0),
+                opacity: 0.0,
+                fading_since: if fades { .Some(now) } else { .None },
+                next_text: .None,
+            }
+        }
+        _ => {
+            p.state = .Waiting { tab: tab.clone(), since: now }
+            return false
+        }
     }
     let (rows, change_in) = rows_of(tab, view, names, wall)
     let opacity = match open.fading_since {
@@ -103,7 +115,7 @@ pub fn Popup.follow(mut p: Popup, resting: Option<(str, f32)>, view: brex.rex.Se
     }
     let changed = rows != open.rows || left != open.left || window != open.window || opacity != open.opacity
 
-    p.open = .Some(Open {
+    let list = List {
         rows: move rows,
         left,
         window,
@@ -113,37 +125,39 @@ pub fn Popup.follow(mut p: Popup, resting: Option<(str, f32)>, view: brex.rex.Se
             .Some(ns) => .Some(now + ns),
             .None => .None,
         },
-    })
+    }
+    p.state = .Open { tab: tab.clone(), list: move list }
     changed
 }
 
 /// Closes the list, for as long as the pointer stays on the tab it is on. Returns whether it was
 /// open.
 pub fn Popup.dismiss(mut p: Popup, resting: Option<(str, f32)>) -> bool {
-    p.tab = match resting {
-        .Some((tab, _)) => .Some(tab.clone()),
-        .None => .None,
+    let was_open = p.state is .Open { .. }
+    p.state = match resting {
+        .Some((tab, _)) => .Dismissed { tab: tab.clone() },
+        .None => .Closed,
     }
-    p.dismissed = true
-    let was_open = p.open is .Some
-    p.open = .None
     was_open
 }
 
 /// How long the loop may wait before the list opens, fades on or reads differently.
 pub fn Popup.wait_ms(p: Popup, now: u64) -> Option<u64> {
-    if p.open is .Some(open) {
-        if open.fading_since is .Some(_) { return .Some(FRAME_MS) }
-        let at = open.next_text ?? return .None
-        return .Some(brex.tabbar.ms_until(at, now))
+    let at = match p.state {
+        .Open { list, .. } => if list.fading_since is .Some(_) {
+            now + brex.splits.ANIMATION_FRAME_NS
+        } else {
+            list.next_text ?? return .None
+        },
+        .Waiting { since, .. } => since + OPEN_NS,
+        _ => return .None,
     }
-    if p.tab is .None || p.dismissed { return .None }
-    .Some(brex.tabbar.ms_until(p.since + OPEN_NS, now))
+    .Some(brex.tabbar.ms_until(at, now))
 }
 
 /// Whether the list shows working dots, which have to keep moving.
 pub fn Popup.dots_shown(p: Popup) -> bool {
-    let .Some(open) = p.open else { return false }
+    let .Open { list: open, .. } = p.state else { return false }
     for row in open.rows {
         if row.status is .Some(status) && status.mark == (brex.names.Mark.Working { progress: .None }) { return true }
     }
@@ -155,7 +169,7 @@ pub fn Popup.dots_shown(p: Popup) -> bool {
 pub fn Popup.load_pictures(mut p: Popup, mut pictures: brex.pictures.Pictures, side: f32, scale: f32,
     mut win: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
     let programs: Vec<Vec<str>> = []
-    if p.open is .Some(open) {
+    if p.state is .Open { list: open, .. } {
         for row in open.rows { programs.push(row.programs.clone()) }
     }
     p.pictures = pictures.show(programs, side, scale, mut win)
@@ -182,7 +196,7 @@ priv fn row_of(block: brex.layout.Listed, about: Option<brex.names.About>, wall:
     let row = Row {
         programs: [],
         title: if block.terminal { "" } else { block.label.clone() },
-        folder: "",
+        folder: .None,
         focused: block.focused,
         tag: match block.place {
             .Tiled => .None,
@@ -199,7 +213,7 @@ priv fn row_of(block: brex.layout.Listed, about: Option<brex.names.About>, wall:
             .None => if known.programs.is_empty() { "" } else { known.programs[0u64].clone() },
         }
     }
-    row.folder = known.folder.clone() ?? ""
+    row.folder = known.folder.clone()
 
     let .Some((mark, updated_at)) = known.status else { return (row, .None) }
     let (text, change) = status_text(mark, updated_at, wall)
@@ -269,7 +283,7 @@ priv struct Look {
 /// working dots are drawn at.
 pub fn Popup.draw<Msg>(p: Popup, sizes: brex.look.Sizes, colors: brex.theme.Colors, dots_at: u64,
     mut v: ui.View<Msg>) {
-    let .Some(open) = p.open else { return }
+    let .Open { list: open, .. } = p.state else { return }
     let palette = brex.picker.palette(colors.clone())
     let (left, width) = across(open.left, open.window.0)
     let top = sizes.bar_h + GAP_BELOW_BAR
@@ -345,8 +359,11 @@ priv fn draw_row<Msg>(row: Row, pictures: brex.pictures.Shown, look: Look, mut v
         .None => 0.0,
     }
     let tag_room = if row.tag is .Some(_) { ICON_GAP + tag_w } else { 0.0 }
-    let title = brex.tabbar.fit_label(mut v, row.title, room - tag_room, title_font)
-    let folder = cut_folder(mut v, row.folder, room, small_font)
+    let title = brex.picker.fit_label(mut v, row.title, room - tag_room, title_font)
+    let folder = match row.folder {
+        .Some(folder) => brex.tabbar.fit_tail(mut v, folder, room, small_font) ?? "",
+        .None => "",
+    }
 
     let style = v.style(ui.Style.plain().with_bg(fill))
     let line = ui.Box { style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: ROW_H }, align: ui.Align.Center }
@@ -401,17 +418,6 @@ priv fn draw_tag<Msg>(tag: str, width: f32, font: ui.Font, p: brex.picker.Palett
     v.row("brex_popup_tag", box, { mut v => v.text("brex_popup_tag_word", tag, quiet) })
 }
 
-/// A folder cut as the tabs cut it, from its start.
-priv fn cut_folder<Msg>(mut v: ui.View<Msg>, folder: str, width: f32, font: ui.Font) -> str {
-    if folder.is_empty() { return "" }
-    let gap = brex.names.FOLDER_GAP
-    let after_gap = "$gap$folder"
-    let room = width + v.measure_text(gap, font)
-    let kept = brex.tabbar.fit_tail(mut v, after_gap, room, font) ?? return ""
-    let shown = kept[gap.len()..kept.len()]
-    "$shown"
-}
-
 namespace brex.rex
 
 priv fn popup_layer(kind: str, state: str, ids: [str]) -> Layer {
@@ -454,13 +460,13 @@ priv fn step(mut p: brex.popup.Popup, resting: Option<(str, f32)>, names: brex.n
 priv fn on(tab: str) -> Option<(str, f32)> { .Some((tab.clone(), 100.0)) }
 
 priv fn opacity(p: brex.popup.Popup) -> Option<f32> {
-    let .Some(open) = p.open else { return .None }
-    .Some(open.opacity)
+    let .Open { list, .. } = p.state else { return .None }
+    .Some(list.opacity)
 }
 
 priv fn listed_tab(p: brex.popup.Popup) -> Option<str> {
-    if p.open is .None { return .None }
-    p.tab.clone()
+    let .Open { tab, .. } = p.state else { return .None }
+    .Some(tab.clone())
 }
 
 test "the list opens once the pointer has rested on a tab, fades in, and closes when it leaves" {
@@ -572,7 +578,7 @@ test "the rows go in the layout's order, then floating and minimized, each with 
         let p = brex.popup.Popup.new()
         let _ = step(mut p, on("w2"), names, 0u64)
         let _ = step(mut p, on("w2"), names, SECOND)
-        let .Some(open) = p.open else { assert false }
+        let .Open { list: open, .. } = p.state else { assert false }
 
         let titles: Vec<str> = []
         let words: Vec<str> = []
@@ -585,7 +591,7 @@ test "the rows go in the layout's order, then floating and minimized, each with 
         assert titles == ["notes - NVIM", "claude", "k9s", ""]
         assert words == ["", "Working · 4m", "Working · 40%", "Waiting · 2m"]
         assert tags == ["", "", "floating", "minimized"]
-        assert open.rows[0u64].folder == "/src/a" && open.rows[3u64].folder == ""
+        assert open.rows[0u64].folder == .Some("/src/a") && open.rows[3u64].folder == .None
         assert open.rows[1u64].focused && !open.rows[0u64].focused
     }
 }
