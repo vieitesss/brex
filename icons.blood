@@ -1,0 +1,211 @@
+/// The small icon of each tab and of the session: the kinds of program, and how each is drawn.
+///
+/// The only module that knows which program is of which kind.
+namespace brex.icons
+
+/// What a program is, as far as its icon goes.
+@derive(Copy, Eq, std.Show)
+pub enum Kind { Agent, Editor, Server, Git, Remote, Shell, Other }
+
+/// The slots of the terminal's 16 colors the kinds take.
+priv const RED: u64 = 1u64
+priv const GREEN: u64 = 2u64
+priv const YELLOW: u64 = 3u64
+priv const BLUE: u64 = 4u64
+priv const MAGENTA: u64 = 5u64
+priv const CYAN: u64 = 6u64
+priv const GRAY: u64 = 8u64
+
+/// The side of the square the shaped icons are drawn on, in points. Odd, so that a line can
+/// run through its middle.
+priv const SHAPE: f32 = 9.0
+priv const GLYPH_SIZE: f32 = 10.0
+/// The asterisk sits small and high in its line, so it is drawn larger.
+priv const STAR_SIZE: f32 = 14.0
+
+/// Weights of red, green and blue in how bright a color looks.
+priv const LUMA_R: f32 = 0.2126
+priv const LUMA_G: f32 = 0.7152
+priv const LUMA_B: f32 = 0.0722
+/// Keeps the contrast of two blacks finite, as in WCAG.
+priv const LUMA_FLOOR: f32 = 0.05
+
+/// What a program of this name is.
+priv fn kind_of(program: str) -> Kind {
+    // `python3.12` is Python.
+    let end = program.len()
+    while end > 0u64 && (program.byte(end - 1u64) == '.' || is_digit(program.byte(end - 1u64))) { end -= 1u64 }
+
+    match program[0u64..end] {
+        "claude" | "pi" | "codex" | "opencode" | "gemini" | "agy" | "amp" | "aider" => .Agent,
+        "vim" | "nvim" | "vi" | "hx" | "helix" | "emacs" | "nano" => .Editor,
+        "node" | "npm" | "npx" | "pnpm" | "yarn" | "bun" | "deno" | "python" | "ruby" | "php" | "java"
+            | "go" | "cargo" | "make" | "just" | "docker" => .Server,
+        "git" | "lazygit" | "gh" => .Git,
+        "ssh" | "mosh" | "mosh-client" => .Remote,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "nu" | "tcsh" | "pwsh" | "elvish" | "xonsh" => .Shell,
+        _ => .Other,
+    }
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// The kind of a terminal whose program goes by these names, the most telling first: the first
+/// that is known.
+pub fn kind_of_any(programs: [str]) -> Kind {
+    for program in programs {
+        let kind = kind_of(program)
+        if kind != .Other { return kind }
+    }
+    .Other
+}
+
+priv fn Kind.slot(k: Kind) -> u64 {
+    match k {
+        .Agent => RED,
+        .Editor => BLUE,
+        .Server => GREEN,
+        .Git => YELLOW,
+        .Remote => CYAN,
+        .Shell => MAGENTA,
+        .Other => GRAY,
+    }
+}
+
+/// The character in the square, for the kinds that aren't drawn with shapes. An unknown
+/// program shows its first letter.
+priv fn glyph(kind: Kind, programs: [str]) -> str {
+    match kind {
+        .Agent => "*",
+        .Editor => "<>",
+        .Remote => "@",
+        .Shell => ">_",
+        .Server | .Git => "",
+        .Other => {
+            if programs.is_empty() || programs[0u64].is_empty() { return "" }
+            let first = std.text.decode_char(programs[0u64], 0u64)
+            programs[0u64][0u64..first.len].clone()
+        }
+    }
+}
+
+priv fn luma(c: ui.Color) -> f32 { LUMA_R * c.r + LUMA_G * c.g + LUMA_B * c.b }
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let high = std.num.max(luma(a), luma(b))
+    let low = std.num.min(luma(a), luma(b))
+    (high + LUMA_FLOOR) / (low + LUMA_FLOOR)
+}
+
+/// What is drawn on a square of color `on`: the theme's background or its text color,
+/// whichever stands out more, so that light themes stay readable too.
+priv fn ink_on(on: ui.Color, fg: ui.Color, bg: ui.Color) -> ui.Color {
+    if contrast(on, fg) > contrast(on, bg) { fg } else { bg }
+}
+
+/// Draws a program's square, `side` points wide, with its icon.
+pub fn draw<Msg>(programs: [str], side: f32, fg: ui.Color, bg: ui.Color, colors: brex.theme.Colors,
+    mut v: ui.View<Msg>) {
+    let kind = kind_of_any(programs)
+    let fill = colors.ansi(Kind.slot(kind))
+    let ink = ink_on(fill, fg, bg)
+    let square = v.style(ui.Style.plain().with_bg(fill))
+    let box = ui.Box {
+        style: square,
+        w: ui.Sizing.Fixed { pt: side },
+        h: ui.Sizing.Fixed { pt: side },
+        align: ui.Align.Center,
+        justify: ui.Justify.Center,
+    }
+
+    v.row("brex_icon", box, { mut v =>
+        let origin = std.f32.trunc((side - SHAPE) / 2.0)
+        match kind {
+            .Server => draw_globe(origin, ink, mut v),
+            .Git => draw_branch(origin, ink, mut v),
+            _ => {
+                let size = if kind == .Agent { STAR_SIZE } else { GLYPH_SIZE }
+                let text = v.style(ui.Style.plain().with_color(ink).with_font(ui.Font.sized(size, ui.FACE_MONO)))
+                let shown = glyph(kind, programs)
+                if !shown.is_empty() { v.text("brex_icon_glyph", shown, text) }
+            }
+        }
+    })
+}
+
+/// Draws the session's square: a drive, as the Mac client shows it.
+pub fn draw_session<Msg>(side: f32, fg: ui.Color, fill: ui.Color, mut v: ui.View<Msg>) {
+    let square = v.style(ui.Style.plain().with_bg(fill))
+    let box = ui.Box { style: square, w: ui.Sizing.Fixed { pt: side }, h: ui.Sizing.Fixed { pt: side } }
+
+    v.row("brex_session_icon", box, { mut v =>
+        let origin = std.f32.trunc((side - SHAPE) / 2.0)
+        outline(within(origin, 0.0, 1.0, SHAPE, SHAPE - 2.0), 0.0, fg, mut v)
+        solid(within(origin, 0.0, 4.0, SHAPE, 1.0), 0.0, fg, mut v)
+        solid(within(origin, 2.0, 6.0, 1.0, 1.0), 0.0, fg, mut v)
+    })
+}
+
+priv fn draw_globe<Msg>(origin: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    outline(within(origin, 0.0, 0.0, SHAPE, SHAPE), SHAPE / 2.0, ink, mut v)
+    outline(within(origin, 2.0, 0.0, SHAPE - 4.0, SHAPE), (SHAPE - 4.0) / 2.0, ink, mut v)
+    solid(within(origin, 0.0, 4.0, SHAPE, 1.0), 0.0, ink, mut v)
+}
+
+/// A branch: a line with a commit at each end, and a third one joined from the side.
+priv fn draw_branch<Msg>(origin: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    solid(within(origin, 1.0, 1.0, 1.0, 7.0), 0.0, ink, mut v)
+    solid(within(origin, 7.0, 2.0, 1.0, 3.0), 0.0, ink, mut v)
+    solid(within(origin, 2.0, 4.0, 6.0, 1.0), 0.0, ink, mut v)
+    solid(within(origin, 0.0, 0.0, 3.0, 3.0), 1.5, ink, mut v)
+    solid(within(origin, 0.0, 6.0, 3.0, 3.0), 1.5, ink, mut v)
+    solid(within(origin, 6.0, 0.0, 3.0, 3.0), 1.5, ink, mut v)
+}
+
+/// A rectangle of the icon whose square starts `origin` points in, along both axes.
+priv fn within(origin: f32, x: f32, y: f32, width: f32, height: f32) -> ui.Rect {
+    ui.Rect.new(origin + x, origin + y, width, height)
+}
+
+priv fn solid<Msg>(at: ui.Rect, radius: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at, fill: color, radius })
+}
+
+priv fn outline<Msg>(at: ui.Rect, radius: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius, border_w: 1.0, border_color: color })
+}
+
+test "each program of the table is of its kind" {
+    let table: [(str, Kind); 18] = [("claude", .Agent), ("pi", .Agent), ("aider", .Agent), ("vim", .Editor),
+        ("nvim", .Editor), ("nano", .Editor), ("node", .Server), ("bun", .Server), ("python3.12", .Server),
+        ("git", .Git), ("lazygit", .Git), ("gh", .Git), ("ssh", .Remote), ("mosh", .Remote), ("zsh", .Shell),
+        ("fish", .Shell), ("top", .Other), ("", .Other)]
+    for (program, kind) in table { assert kind_of(program) == kind }
+}
+
+test "the first known name of a program gives its kind, else its first letter shows" {
+    assert kind_of_any(["server.js", "node"]) == .Server
+    assert kind_of_any(["pi", "node"]) == .Agent
+    assert kind_of_any(["htop"]) == .Other
+    assert glyph(.Other, ["htop"]) == "h"
+    assert glyph(.Other, []) == ""
+}
+
+test "each kind has its own color" {
+    let kinds: [Kind; 7] = [.Agent, .Editor, .Server, .Git, .Remote, .Shell, .Other]
+    for i in 0u64..7u64 {
+        for j in i + 1u64..7u64 { assert Kind.slot(kinds[i]) != Kind.slot(kinds[j]) }
+    }
+}
+
+test "the icon's ink is the one of the theme's two that stands out more" {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let black = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+    let pale = ui.Color.srgb(240u8, 220u8, 120u8, 1.0)
+    let deep = ui.Color.srgb(40u8, 40u8, 160u8, 1.0)
+    // A dark theme, then a light one.
+    for (fg, bg) in [(white, black), (black, white)] {
+        assert ink_on(pale, fg, bg) == black
+        assert ink_on(deep, fg, bg) == white
+    }
+}
