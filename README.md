@@ -53,10 +53,24 @@ Your Rex shortcuts work in brex too. It adds these, which your Rex config can ch
 | `ctrl+=` or `ctrl++` | increase the terminal text size |
 | `ctrl+-` | decrease the terminal text size |
 | `ctrl+0` | reset the terminal text size to the one in your settings |
+| `ctrl+,` | open or close the settings |
 
 brex connects to `$REX_SERVER` when it is set to a Unix socket, and to your own Rex server otherwise.
 
 ## Settings
+
+`ctrl+,` opens a menu with every setting over the session. Press it again or Escape, or click
+outside the panel, to close it. To open it with other keys, bind the action `client.settings.open`
+in your Rex config:
+
+```lua
+rex.bind("ctrl+space>o", "client.settings.open")
+```
+
+Up and down move between the rows, left and right change a value, and Enter or a click on a value
+goes to the next one. Font opens a list of the installed monospace fonts: type to narrow it, and
+press Escape to go back. Each change shows at once and is saved to the settings file, whose path is
+the menu's last line.
 
 brex reads `$XDG_CONFIG_HOME/brex/settings.toml`, or `~/.config/brex/settings.toml`. It works
 without the file and doesn't create it. Write one `key = value` a line, with `#` comments. A change

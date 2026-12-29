@@ -41,6 +41,7 @@ section may follow when something can't be driven. Keep implementation details o
 - [Tabs](./tabs.md): open, switch and close tabs with keys and the tab bar.
 - [Blocks](./blocks.md): split, move focus, zoom and close.
 - [Closing](./closing.md): asking before a close, and what closing the last tab does.
+- [Settings menu](./settings-menu.md): every setting, changed at once.
 - [Terminal](./terminal.md): typing, scrolling, the scrollbar, copy and paste.
 - [Opening](./opening.md): the last session, flags, errors, and Rex not running.
 
