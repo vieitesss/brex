@@ -202,11 +202,20 @@ priv struct Terminal {
     asked: bool = false,
 }
 
+/// What runs in one terminal, for its block's header.
+@derive(Eq)
+pub struct Running {
+    pub block_id: str,
+    /// The most telling first.
+    pub programs: Vec<str>,
+    pub folder: Option<str>,
+}
+
 /// What is known about the session's terminals. It follows Rex's events, and asks about a
-/// terminal only once, when a tab is first named after it.
+/// terminal only once, when a tab or a header first shows it.
 pub struct Names {
     priv terminals: Vec<Terminal> = [],
-    /// Focused terminals not asked about yet. The next one to ask about is last.
+    /// Terminals to be shown and not asked about yet. The next one to ask about is last.
     priv unasked: Vec<str> = [],
     /// Whether the bar has been drawn: nothing is asked before, so that it shows at once.
     priv drawn: bool = false,
@@ -219,7 +228,7 @@ pub fn Names.new() -> Names {
     Names {}
 }
 
-/// Keeps the terminals the view has, and notes which focused ones to ask about.
+/// Keeps the terminals the view has, and notes which shown ones to ask about.
 pub fn Names.follow(mut n: Names, view: brex.rex.SessionView) {
     let kept: Vec<Terminal> = []
     for block_id in brex.layout.terminal_ids(view) {
@@ -234,8 +243,8 @@ pub fn Names.follow(mut n: Names, view: brex.rex.SessionView) {
     n.queue_unasked(view)
 }
 
-/// Lines up the focused terminals to ask about: the active tab's first, then the others from
-/// the first tab to the last.
+/// Lines up the terminals to ask about: the active tab's focused one, then its other ones,
+/// then the focused ones of the other tabs from the first to the last.
 priv fn Names.queue_unasked(mut n: Names, view: brex.rex.SessionView) {
     let active = view.active_window_id.clone()
     let windows = view.windows ?? []
@@ -247,14 +256,41 @@ priv fn Names.queue_unasked(mut n: Names, view: brex.rex.SessionView) {
         if Option.Some(window.window_id.clone()) != active { n.queue(window) }
     }
     for window in windows {
-        if Option.Some(window.window_id.clone()) == active { n.queue(window) }
+        if Option.Some(window.window_id.clone()) != active { continue }
+
+        // The focused one goes in last, so it is left for `queue`.
+        let focused = brex.layout.focused_terminal(window)
+        let ids = brex.layout.window_terminal_ids(window)
+        for back in 0..ids.len() {
+            let id = ids[ids.len() - 1u64 - back]
+            if focused != .Some(id.clone()) { n.queue_terminal(id) }
+        }
+        n.queue(window)
     }
 }
 
 priv fn Names.queue(mut n: Names, window: brex.rex.Window) {
     let block_id = brex.layout.focused_terminal(window) ?? return
+    n.queue_terminal(block_id)
+}
+
+priv fn Names.queue_terminal(mut n: Names, block_id: str) {
     let at = Names.find(n, block_id) ?? return
     if !n.terminals[at].asked { n.unasked.push(block_id.clone()) }
+}
+
+/// What runs in each terminal known to run something.
+pub fn Names.running(n: Names) -> Vec<Running> {
+    let out: Vec<Running> = []
+    for terminal in n.terminals {
+        let process = terminal.facts.foreground.clone() ?? continue
+        let programs = program_names(process)
+        if programs.is_empty() { continue }
+
+        let folder = folder_name(process, terminal.facts.home)
+        out.push(Running { block_id: terminal.block_id.clone(), programs, folder })
+    }
+    out
 }
 
 /// Each tab's name and program.
@@ -443,6 +479,19 @@ test "a tab says what runs in it, also under a label or a title" {
     }
     assert Names.name(names, window, 1u64) == TabName.Text("notes")
     assert Names.programs(names, window) == ["nvim"]
+}
+
+test "what runs in a terminal is its program and folder, whatever title it sets" {
+    let names = Names.new()
+    names.terminals = [
+        Terminal { block_id: "a", facts: editing("a title", .None) },
+        Terminal { block_id: "b", facts: Facts { title: .Some("only a title") } },
+    ]
+
+    let running = Names.running(names)
+
+    assert running.len() == 1u64 && running[0u64].block_id == "a"
+    assert running[0u64].programs == ["nvim"] && running[0u64].folder == .Some("~/code/app")
 }
 
 test "a title left behind by a program that ended doesn't name the tab" {

@@ -1,0 +1,326 @@
+/// The header of a block: its program's icon and name, its folder, and the buttons at its end.
+/// What it has room for, how it is drawn, and what the pointer does with it.
+namespace brex.header
+
+/// The face a program's name is drawn and measured in.
+const NAME_FACE: u8 = ui.FACE_SEMIBOLD
+priv const FOLDER_FACE: u8 = ui.FACE_REGULAR
+
+/// The buttons, in the order they are drawn.
+@derive(Copy, Eq)
+pub enum Button { SplitRight, SplitDown, Zoom, Close }
+
+const BUTTONS: [Button; 4] = [.SplitRight, .SplitDown, .Zoom, .Close]
+
+/// Between one button and the next.
+priv const BUTTON_GAP: f32 = 1.0
+
+/// How much of the text color goes over the background for the folder and the buttons.
+priv const QUIET_TINT: f32 = 0.55
+/// How much of the focus mark fills the button of a zoomed block.
+const MARKED_TINT: f32 = 0.25
+
+/// The colors a header is drawn with: those of its terminal, and of the lines between blocks.
+@derive(Copy)
+pub struct Colors {
+    pub fg: ui.Color,
+    pub bg: ui.Color,
+    pub line: ui.Color,
+}
+
+/// What a header says of its block: the running program and its folder, or the label of a block
+/// that is no terminal. Empty while nothing is known to run.
+priv fn name_of(block: brex.layout.ShownBlock, running: Option<brex.names.Running>) -> str {
+    if !block.terminal { return block.label.clone() }
+    let known = running ?? return ""
+    known.programs[0u64].clone()
+}
+
+priv fn buttons_width(sizes: brex.look.HeaderSizes) -> f32 {
+    let count = BUTTONS.len().to_f32()
+    count * sizes.button + (count - 1.0) * BUTTON_GAP
+}
+
+/// Where a header's name starts, from its left end.
+priv fn name_x(sizes: brex.look.HeaderSizes) -> f32 { sizes.pad_lead + sizes.icon + sizes.gap }
+
+/// Whether the buttons fit beside the whole name. They go before the name is cut.
+priv fn has_buttons(header: brex.look.Header, name_w: f32) -> bool {
+    let sizes = header.sizes
+    header.rect.width >= name_x(sizes) + name_w + sizes.gap + buttons_width(sizes) + sizes.pad_trail
+}
+
+/// The room for the name and the folder.
+priv fn text_room(header: brex.look.Header, buttons: bool) -> f32 {
+    let sizes = header.sizes
+    let trail = if buttons { sizes.gap + buttons_width(sizes) + sizes.pad_trail } else { sizes.pad_trail }
+    std.num.max(0.0, header.rect.width - name_x(sizes) - trail)
+}
+
+/// Draws a header over its whole rectangle, which `v` is.
+pub fn draw<Msg>(header: brex.look.Header, block: brex.layout.ShownBlock, running: Option<brex.names.Running>,
+    colors: Colors, theme: brex.theme.Colors, dimmed: Option<ui.StyleId>, mut v: ui.View<Msg>) {
+    let sizes = header.sizes
+    let name = name_of(block, running)
+    let name_font = ui.Font.sized(brex.terminal.FONT_SIZE, NAME_FACE)
+    let buttons = has_buttons(header, v.measure_text(name, name_font))
+    let height = std.num.max(0.0, header.rect.height - brex.look.BORDER)
+
+    let line = v.style(ui.Style.plain().with_bg(colors.line))
+    let own = dimmed ?? v.style(ui.Style.plain())
+
+    v.col("brex_header_parts", ui.Box { style: own, ..ui.Box.fill() }, { mut v =>
+        let row = ui.Box { h: ui.Sizing.Fixed { pt: height }, align: ui.Align.Center }
+
+        v.row("brex_header_row", row, { mut v =>
+            v.spacer("brex_header_lead", ui.Sizing.Fixed { pt: sizes.pad_lead }, ui.Sizing.Fill)
+            let programs: Vec<str> = match running {
+                .Some(known) => known.programs.clone(),
+                .None => [],
+            }
+            brex.icons.draw(programs, sizes.icon, colors.fg, colors.bg, theme, mut v)
+            v.spacer("brex_header_gap", ui.Sizing.Fixed { pt: sizes.gap }, ui.Sizing.Fill)
+
+            draw_text(name, running, text_room(header, buttons), colors, mut v)
+            v.spacer("brex_header_rest", ui.Sizing.Fill, ui.Sizing.Fill)
+            if buttons { draw_buttons(sizes, block.zoomed, colors, theme, mut v) }
+            v.spacer("brex_header_trail", ui.Sizing.Fixed { pt: sizes.pad_trail }, ui.Sizing.Fill)
+        })
+        v.row("brex_header_line", ui.Box { style: line, h: ui.Sizing.Fixed { pt: brex.look.BORDER } }, { mut _v => })
+    })
+}
+
+/// Draws the name and the dimmed folder after it, cut to `room` as a tab cuts them.
+priv fn draw_text<Msg>(name: str, running: Option<brex.names.Running>, room: f32, colors: Colors,
+    mut v: ui.View<Msg>) {
+    let name_font = ui.Font.sized(brex.terminal.FONT_SIZE, NAME_FACE)
+    let folder_font = ui.Font.sized(brex.terminal.FONT_SIZE, FOLDER_FACE)
+    let quiet = ui.Color.over_srgb(colors.bg, colors.fg, QUIET_TINT)
+
+    let folder: Option<str> = match running {
+        .Some(known) => known.folder.clone(),
+        .None => .None,
+    }
+    let called = brex.names.TabName.Program { program: name.clone(), folder }
+    let (shown, tail) = brex.tabbar.fit_name(mut v, called, room, name_font, folder_font)
+
+    let name_style = v.style(ui.Style.plain().with_color(colors.fg).with_font(name_font))
+    let folder_style = v.style(ui.Style.plain().with_color(quiet).with_font(folder_font))
+    v.text("brex_header_name", shown, name_style)
+    if tail is .Some(tail) { v.text("brex_header_folder", tail, folder_style) }
+}
+
+priv fn draw_buttons<Msg>(sizes: brex.look.HeaderSizes, zoomed: bool, colors: Colors, theme: brex.theme.Colors,
+    mut v: ui.View<Msg>) {
+    let quiet = ui.Color.over_srgb(colors.bg, colors.fg, QUIET_TINT)
+    let mark = theme.focus_mark(colors.fg, colors.bg)
+    let marked = v.style(ui.Style.plain().with_bg(ui.Color.over_srgb(colors.bg, mark, MARKED_TINT)))
+    let plain = v.style(ui.Style.plain())
+
+    for n in 0u64..BUTTONS.len() {
+        if n > 0u64 {
+            let gap = ui.Box { w: ui.Sizing.Fixed { pt: BUTTON_GAP } }
+            v.row_at("brex_header_between", n, gap, { mut _v => })
+        }
+        let button = BUTTONS[n]
+        let on = button == .Zoom && zoomed
+        let box = ui.Box {
+            style: if on { marked } else { plain },
+            w: ui.Sizing.Fixed { pt: sizes.button },
+            h: ui.Sizing.Fixed { pt: sizes.button },
+        }
+        v.row_at("brex_header_button", n, box, { mut v =>
+            brex.icons.draw_button(button, sizes.button, if on { mark } else { quiet }, mut v)
+        })
+    }
+}
+
+namespace brex.rex
+
+/// The board's width in the tests of headers, wide enough for a whole name and folder.
+priv const TEST_HEADER_WIDTH: f32 = 600.0
+
+priv fn test_running(block_id: str, program: str, folder: str) -> brex.names.Running {
+    brex.names.Running { block_id: block_id.clone(), programs: [program.clone()], folder: .Some(folder.clone()) }
+}
+
+/// Splits `a`, focused and running nvim, and `b`, running zsh, on a board `width` wide.
+priv fn test_header_splits(mut win: ui.Window, width: f32, view: brex.rex.SessionView)
+    -> brex.splits.Splits needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+    let board = test_splits_rect(0.0, TEST_SPLITS_TOP, width, 136.0)
+    let shown = brex.look.arrange(brex.layout.shown(view, board), board, .Compact)
+    let s = brex.splits.Splits.new()
+    errdefer s.close()
+    let missing = s.update(mut win, shown, 0u64)
+    for block in missing { s.add(mut win, test_terminal(block, (4, 12))?, 0u64) }
+    s.set_running([test_running("a", "nvim", "~/code/app"), test_running("b", "zsh", "~/notes")])
+    move s
+}
+
+/// Draws the splits on a scene of their own and returns the text of every run.
+priv fn test_header_texts(s: brex.splits.Splits, mut win: ui.Window, width: f32) -> Vec<str>
+    needs { ui.WindowHost } {
+    let scene = ui.Scene.open<TestSplitsMsg>(64u64, width, 160.0)
+    defer scene.close()
+    let fb = test_splits_frame(s, mut win, mut scene)
+    let texts: Vec<str> = []
+    for i in 0u64..fb.runs.len() { texts.push(test_splits_run_text(scene, fb, i)) }
+    texts
+}
+
+/// How many one-point squares are painted: only the close button's cross is made of them.
+priv fn test_header_dots(fb: ui.engine.FrameBuffers) -> u64 {
+    let found = 0u64
+    for q in fb.quads {
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        if r[2u64] == 1.0 && r[3u64] == 1.0 { found += 1u64 }
+    }
+    found
+}
+
+priv fn test_header_window(width: f32) -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(width, 160.0, "header", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+}
+
+/// How tall the name `claude` is drawn.
+priv fn test_header_name_height(s: brex.splits.Splits, mut win: ui.Window, mut scene: ui.Scene<TestSplitsMsg>)
+    -> f32 needs { ui.WindowHost } {
+    let fb = test_splits_frame(s, mut win, mut scene)
+    let tall = 0.0f32
+    for i in 0u64..fb.runs.len() {
+        if test_splits_run_text(scene, fb, i) != "claude" { continue }
+        let r: [f32; 4] = std.simd.f32x4.to_array(fb.runs[i].rect)
+        tall = r[3u64]
+    }
+    tall
+}
+
+test "each header shows its program's icon and name, and its folder, under no title" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(TEST_HEADER_WIDTH)
+        defer win.close()
+        let s = test_header_splits(mut win, TEST_HEADER_WIDTH, test_splits_pair_view("a", true))?
+        defer s.close()
+
+        let texts = test_header_texts(s, mut win, TEST_HEADER_WIDTH)
+
+        assert brex.header.NAME_FACE == ui.FACE_SEMIBOLD
+        for wanted in ["nvim", " ~/code/app", "zsh", " ~/notes"] { assert texts.contains(wanted.clone()) }
+        // The programs' icons: an editor's two signs and a shell's prompt.
+        assert texts.contains("<") && texts.contains(">") && texts.contains(">_")
+    }
+}
+
+test "a narrow header loses the folder, then the buttons, then the name" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        // The width of the board, and whether block `a`, half as wide, keeps its whole folder,
+        // a cut one, the buttons and the name.
+        for (width, whole, cut, buttons, name) in [(600.0f32, true, false, true, true),
+            (370.0, false, true, true, true), (290.0, false, false, true, true),
+            (180.0, false, false, false, true), (50.0, false, false, false, false)] {
+            let win = test_header_window(width)
+            defer win.close()
+            let scene = ui.Scene.open<TestSplitsMsg>(64u64, width, 160.0)
+            defer scene.close()
+            let s = test_header_splits(mut win, width, test_splits_pair_view("a", true))?
+            defer s.close()
+            s.set_running([test_running("a", "nvim", "~/code/app")])
+
+            let fb = test_splits_frame(s, mut win, mut scene)
+            let saw_whole = false
+            let saw_cut = false
+            let saw_name = false
+            for i in 0u64..fb.runs.len() {
+                let text = test_splits_run_text(scene, fb, i)
+                if text == " ~/code/app" { saw_whole = true }
+                if text.contains("…") && text.ends_with("app") { saw_cut = true }
+                if text == "nvim" { saw_name = true }
+            }
+
+            assert saw_whole == whole && saw_cut == cut && saw_name == name
+            assert (test_header_dots(fb) > 0u64) == buttons
+        }
+    }
+}
+
+test "a header is dimmed with its block" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(TEST_HEADER_WIDTH)
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, TEST_HEADER_WIDTH, 160.0)
+        defer scene.close()
+        let s = test_header_splits(mut win, TEST_HEADER_WIDTH, test_splits_pair_view("a", true))?
+        defer s.close()
+
+        let fb = test_splits_frame(s, mut win, mut scene)
+
+        assert test_splits_text_alpha(scene, fb, "nvim") == 255u8
+        assert test_splits_text_alpha(scene, fb, "zsh") < 255u8
+    }
+}
+
+test "a header takes a new theme's colors and keeps its size when the text size changes" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(TEST_HEADER_WIDTH)
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, TEST_HEADER_WIDTH, 160.0)
+        defer scene.close()
+        let s = test_header_splits(mut win, TEST_HEADER_WIDTH, test_splits_pair_view("a", true))?
+        defer s.close()
+
+        // The square behind the editor's icon, 14 points wide, in the theme's color for it.
+        let inks = [ui.terminal.Srgb { r: 210u8, g: 15u8, b: 57u8 }, ui.terminal.Srgb { r: 64u8, g: 160u8, b: 43u8 }]
+        s.set_running([test_running("a", "claude", "~/code/app")])
+        for ink in inks {
+            scene.invalidate()
+            let fb = test_splits_frame_with(s, inked(ink), mut win, mut scene)
+            let found = false
+            for q in fb.quads {
+                let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+                if r[2u64] == 14.0 && r[3u64] == 14.0
+                    && test_splits_premul_matches(q.fill, ui.terminal.srgb_to_ui(ink, 1.0)) { found = true }
+            }
+            assert found
+        }
+
+        let before = test_header_name_height(s, mut win, mut scene)
+        s.set_font_size(mut win, 30.0)
+        scene.invalidate()
+        assert before > 0.0 && test_header_name_height(s, mut win, mut scene) == before
+    }
+}
+
+test "the zoom button of a zoomed block is marked" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let win = test_header_window(TEST_HEADER_WIDTH)
+        defer win.close()
+        let scene = ui.Scene.open<TestSplitsMsg>(64u64, TEST_HEADER_WIDTH, 160.0)
+        defer scene.close()
+        let zoomed = test_splits_pair_view("a", true)
+        let windows = zoomed.windows ?? []
+        windows[0u64].zoomed_block_id = .Some("a")
+        windows[0u64].tiled_zoomed_block_id = .Some("a")
+        zoomed.windows = .Some(move windows)
+
+        // The third of four 16 point buttons, 1 apart, ending 4 short of the board's end, and
+        // centred in the 19 points over the header's line.
+        let at = TEST_HEADER_WIDTH - 4.0 - 2.0 * 16.0 - 1.0
+        for (view, marked) in [(zoomed, true), (test_splits_pair_view("a", true), false)] {
+            let s = test_header_splits(mut win, TEST_HEADER_WIDTH, view)?
+            defer s.close()
+            scene.invalidate()
+            let fb = test_splits_frame(s, mut win, mut scene)
+            let (fg, bg) = s.colors(test_colors())
+            let mark = test_colors().focus_mark(fg, bg)
+            let fill = ui.Color.over_srgb(bg, mark, brex.header.MARKED_TINT)
+
+            let found = false
+            for q in fb.quads {
+                let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+                if r[0u64] == at && r[1u64] == TEST_SPLITS_TOP + 1.5 && r[2u64] == 16.0
+                    && test_splits_premul_matches(q.fill, fill) { found = true }
+            }
+            assert found == marked
+        }
+    }
+}

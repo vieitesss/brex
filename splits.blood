@@ -68,6 +68,8 @@ pub struct Splits {
     priv dirty: bool = false,
     priv laid_out: bool = false,
     priv stream_epoch: u64 = 0,
+    /// What runs in the terminals, for their headers.
+    priv running: Vec<brex.names.Running> = [],
 }
 
 pub fn Splits.new() -> Splits {
@@ -140,6 +142,13 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
     adopt_pending(mut s)
     sync_focus(mut s, mut win, now)
     return open
+}
+
+/// Takes what runs in the terminals, for their headers.
+pub fn Splits.set_running(mut s: Splits, running: Vec<brex.names.Running>) {
+    if s.running == running { return }
+    s.running = running.clone()
+    s.dirty = true
 }
 
 /// Attaches a terminal the window opened for a shown terminal block.
@@ -419,6 +428,16 @@ pub fn Splits.draw<Msg>(s: Splits, theme: brex.theme.Colors, top: f32, mut v: ui
             let slot = s.slots[i]
             let dimmed = several && !slot.shown.focused
             draw_slot(slot, i, top, styles, dimmed, mut v)
+            if slot.shown.header is .Some(header) && slot.shown.headed {
+                let colors = brex.header.Colors { fg, bg, line: faint }
+                let dim: Option<ui.StyleId> = if dimmed { .Some(styles.dimmed) } else { .None }
+                v.col_at("brex_header_slot", i, down_to(header.rect, top), { mut v =>
+                    v.col_at("brex_header", i, sized(header.rect, styles.block), { mut v =>
+                        let running = running_in(s.running, slot.shown.block_id)
+                        brex.header.draw(header, slot.shown, running, colors, theme.clone(), dim, mut v)
+                    })
+                })
+            }
             if slot.shown.framed && !slot.shown.focused {
                 draw_border("brex_border", i, brex.look.frame_of(slot.shown), top, faint, mut v)
             }
@@ -486,35 +505,43 @@ priv struct SlotStyles {
 }
 
 priv fn draw_slot<Msg>(slot: Slot, i: u64, top: f32, styles: SlotStyles, dimmed: bool, mut v: ui.View<Msg>) {
-    let left = slot.shown.rect.x
-    let below = slot.shown.rect.y - top
+    let rect = slot.shown.rect
 
-    v.col_at("brex_block_slot", i, ui.Box.fill(), { mut v =>
-        v.spacer("brex_block_top", ui.Sizing.Fixed { pt: 0.0 }, ui.Sizing.Fixed { pt: below })
-        v.row("brex_block_line", ui.Box { h: ui.Sizing.Fixed { pt: slot.shown.rect.height } }, { mut v =>
-            v.spacer("brex_block_left", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fixed { pt: slot.shown.rect.height })
-            v.col_at("brex_block", i, ui.Box {
-                style: styles.block,
-                w: ui.Sizing.Fixed { pt: slot.shown.rect.width },
-                h: ui.Sizing.Fixed { pt: slot.shown.rect.height },
-            }, { mut v =>
-                // Inside the block's own color, so dimming never shows what is behind the block.
-                let content = ui.Box {
-                    style: if dimmed { styles.dimmed } else { styles.plain },
-                    align: ui.Align.Center,
-                    justify: ui.Justify.Center,
-                    ..ui.Box.fill()
+    v.col_at("brex_block_slot", i, down_to(rect, top), { mut v =>
+        v.col_at("brex_block", i, sized(rect, styles.block), { mut v =>
+            // Inside the block's own color, so dimming never shows what is behind the block.
+            let content = ui.Box {
+                style: if dimmed { styles.dimmed } else { styles.plain },
+                align: ui.Align.Center,
+                justify: ui.Justify.Center,
+                ..ui.Box.fill()
+            }
+            v.col("brex_block_content", content, { mut v =>
+                match slot.content {
+                    .Terminal(.Some(t)) => brex.terminal.Terminal.draw_named(t, i, mut v),
+                    .Terminal(.None) => {},
+                    .Label => { v.text("brex_block_label", slot.shown.label, styles.label) }
                 }
-                v.col("brex_block_content", content, { mut v =>
-                    match slot.content {
-                        .Terminal(.Some(t)) => brex.terminal.Terminal.draw_named(t, i, mut v),
-                        .Terminal(.None) => {},
-                        .Label => { v.text("brex_block_label", slot.shown.label, styles.label) }
-                    }
-                })
             })
         })
     })
+}
+
+/// A box over the whole area, which starts `top` points down the window, that puts what it holds
+/// where `rect` starts.
+priv fn down_to(rect: brex.terminal.Rect, top: f32) -> ui.Box {
+    ui.Box { pad: ui.Insets { left: rect.x, top: rect.y - top }, ..ui.Box.fill() }
+}
+
+priv fn sized(rect: brex.terminal.Rect, style: ui.StyleId) -> ui.Box {
+    ui.Box { style, w: ui.Sizing.Fixed { pt: rect.width }, h: ui.Sizing.Fixed { pt: rect.height } }
+}
+
+priv fn running_in(running: Vec<brex.names.Running>, block_id: str) -> Option<brex.names.Running> {
+    for known in running {
+        if known.block_id == block_id { return .Some(known.clone()) }
+    }
+    .None
 }
 
 /// Reads every live terminal within one shared time limit, rotating which one goes first.
