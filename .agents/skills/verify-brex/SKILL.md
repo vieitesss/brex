@@ -61,6 +61,8 @@ Read the matching file in [features/](features/README.md) and follow it. The bas
 `$d key` cannot type an icon character such as U+E0B0 directly: zsh's line editor shows it as
 `<b0>`. Print it with `printf` and its `\u` escape instead, as above.
 
+For the minus key, use `$d key -k minus`: a lone `-` makes wtype read its standard input.
+
 `$d click` and `$d pointer move` use the output's current size, so resizing the hidden output
 with `swaymsg output ...` needs no scaling. `$d title`, `$d app-id` and `$d doctor` also find
 the window while it is floating.
