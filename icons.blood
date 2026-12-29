@@ -1,4 +1,5 @@
-/// The small icon of each tab and of the session: the kinds of program, and how each is drawn.
+/// The small shapes of the tab bar: the icon of each tab and of the session, by the kind of
+/// program, and the status mark of a tab.
 ///
 /// The only module that knows which program is of which kind.
 namespace brex.icons
@@ -22,6 +23,19 @@ priv const SHAPE: f32 = 9.0
 priv const GLYPH_SIZE: f32 = 10.0
 /// The asterisk sits small and high in its line, so it is drawn larger.
 priv const STAR_SIZE: f32 = 14.0
+
+/// The thickness of a mark's lines, and how far apart the dots that make them up may be.
+priv const STROKE: f32 = 1.4
+priv const DOT_GAP: f32 = 0.5
+
+/// The dots of a whole ring, the first at the top and the rest clockwise, and how many the ring
+/// without progress has, the others being its gap.
+priv const RING_DOTS: u64 = 48u64
+priv const OPEN_DOTS: u64 = 36u64
+/// The turns a ring without progress goes through before it is back where it began.
+pub const RING_TURNS: u64 = 8u64
+
+priv const TAU: f32 = 6.2831853
 
 /// Weights of red, green and blue in how bright a color looks.
 priv const LUMA_R: f32 = 0.2126
@@ -149,6 +163,93 @@ pub fn draw_session<Msg>(side: f32, fg: ui.Color, fill: ui.Color, mut v: ui.View
         solid(within(origin, 0.0, 4.0, SHAPE, 1.0), 0.0, fg, mut v)
         solid(within(origin, 2.0, 6.0, 1.0, 1.0), 0.0, fg, mut v)
     })
+}
+
+/// Draws a tab's status mark in a square `side` points wide at `left` and `top`: a ring while
+/// it works, turned `turn` steps when it says no progress, a warning triangle while it waits for
+/// you, and a circled check or cross for done and failed. `track` is the part of a ring that is
+/// yet to fill.
+pub fn draw_status<Msg>(mark: brex.names.Mark, left: f32, top: f32, side: f32, turn: u64, accent: ui.Color,
+    track: ui.Color, colors: brex.theme.Colors, mut v: ui.View<Msg>) {
+    let square = Square { left: left + STROKE / 2.0, top: top + STROKE / 2.0, span: side - STROKE }
+    let whole = Ring { center: square.at(0.5, 0.5), radius: square.span / 2.0 }
+
+    match mark {
+        .Working { progress } => match progress {
+            .Some(done) => {
+                draw_ring(whole, 0u64, RING_DOTS, track, mut v)
+                draw_ring(whole, 0u64, done * RING_DOTS / brex.names.PROGRESS_WHOLE, accent, mut v)
+            }
+            .None => draw_ring(whole, turn * (RING_DOTS / RING_TURNS), OPEN_DOTS, accent, mut v),
+        },
+        .Blocked => {
+            let color = colors.ansi(YELLOW)
+            line(square.at(0.5, 0.0), square.at(1.0, 0.95), color, mut v)
+            line(square.at(1.0, 0.95), square.at(0.0, 0.95), color, mut v)
+            line(square.at(0.0, 0.95), square.at(0.5, 0.0), color, mut v)
+            line(square.at(0.5, 0.35), square.at(0.5, 0.55), color, mut v)
+            dot(square.at(0.5, 0.75), color, mut v)
+        }
+        .Done => {
+            let color = colors.ansi(GREEN)
+            draw_ring(whole, 0u64, RING_DOTS, color, mut v)
+            line(square.at(0.28, 0.52), square.at(0.44, 0.68), color, mut v)
+            line(square.at(0.44, 0.68), square.at(0.72, 0.34), color, mut v)
+        }
+        .Error => {
+            let color = colors.ansi(RED)
+            draw_ring(whole, 0u64, RING_DOTS, color, mut v)
+            line(square.at(0.33, 0.33), square.at(0.67, 0.67), color, mut v)
+            line(square.at(0.67, 0.33), square.at(0.33, 0.67), color, mut v)
+        }
+    }
+}
+
+/// The square that the centres of a mark's lines stay within, half a line in from its own.
+@derive(Copy)
+priv struct Square {
+    left: f32,
+    top: f32,
+    span: f32,
+}
+
+/// The point that far across and down the square, in parts of it.
+priv fn Square.at(s: Square, x: f32, y: f32) -> (f32, f32) {
+    (s.left + x * s.span, s.top + y * s.span)
+}
+
+@derive(Copy)
+priv struct Ring {
+    center: (f32, f32),
+    radius: f32,
+}
+
+/// `count` dots of the ring, clockwise from the `from`th past the top.
+priv fn draw_ring<Msg>(ring: Ring, from: u64, count: u64, color: ui.Color, mut v: ui.View<Msg>) {
+    for i in from..from + count {
+        let angle = (i % RING_DOTS).to_f32() * TAU / RING_DOTS.to_f32()
+        let x = ring.center.0 + ring.radius * std.f32.sin(angle)
+        let y = ring.center.1 - ring.radius * std.f32.cos(angle)
+        dot((x, y), color, mut v)
+    }
+}
+
+/// A straight line between two points, both ends included.
+priv fn line<Msg>(from: (f32, f32), to: (f32, f32), color: ui.Color, mut v: ui.View<Msg>) {
+    let across = to.0 - from.0
+    let down = to.1 - from.1
+    let length = std.f32.sqrt(across * across + down * down)
+    let steps = (length / DOT_GAP).to_u64() + 1u64
+    for i in 0u64..steps + 1u64 {
+        let part = i.to_f32() / steps.to_f32()
+        dot((from.0 + across * part, from.1 + down * part), color, mut v)
+    }
+}
+
+/// A round dot as thick as a mark's line, around `center`.
+priv fn dot<Msg>(center: (f32, f32), color: ui.Color, mut v: ui.View<Msg>) {
+    let at = ui.Rect.new(center.0 - STROKE / 2.0, center.1 - STROKE / 2.0, STROKE, STROKE)
+    solid(at, STROKE / 2.0, color, mut v)
 }
 
 priv fn draw_globe<Msg>(origin: f32, ink: ui.Color, mut v: ui.View<Msg>) {
