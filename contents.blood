@@ -568,6 +568,45 @@ test "the blocks, a press on the bar and the drawing all follow another bar heig
     }
 }
 
+test "new colors reach every block, the lines and the bar, though Rex refuses one terminal" {
+    provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([failed(1, "unknown_method", "no"), ok(2, "{}"), ok(3, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let win = ui.Window.open(300.0, 160.0, "contents-recolor", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 300.0, 160.0)
+        defer scene.close()
+        let contents = contents_with_two(mut win)?
+        defer contents.close()
+        brex.contents.Contents.draw(mut contents, brex.theme.builtin(), mut win, mut scene)
+        let colors = brex.theme.builtin()
+        colors.kind = .Light
+        colors.terminal.fg = ui.terminal.Srgb { r: 76u8, g: 79u8, b: 105u8 }
+        colors.terminal.bg = ui.terminal.Srgb { r: 239u8, g: 241u8, b: 245u8 }
+
+        contents.with_splits(|mut s: brex.splits.Splits| {
+            try brex.splits.Splits.recolor(mut s, mut c, colors.clone())
+        })?
+
+        assert brex.contents.Contents.needs_draw(contents)
+        assert c.next_id == 4u64
+        brex.contents.Contents.draw(mut contents, colors.clone(), mut win, mut scene)
+        let fb = ui.engine.FrameBuffers.new()
+        fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+        ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+        let (fg, bg) = brex.theme.fg_bg(colors.terminal)
+        let dark = brex.theme.fg_bg(ui.terminal.Theme.dark()).1
+        for q in fb.quads { assert !test_splits_premul_matches(q.fill, dark) }
+        assert fb.quads.any { q => test_splits_premul_matches(q.fill, bg) }
+        for block in ["a", "b"] {
+            let drawn = contents.with_splits(|mut s: brex.splits.Splits| test_splits_with_terminal(mut s, block,
+                |mut t: brex.terminal.Terminal| t.colors()))
+            assert drawn == .Some((fg, bg))
+        }
+    }
+}
+
 test "blur and focus reach the blocks whether or not something covers them" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let win = ui.Window.open(300.0, 160.0, "contents-focus", .Dark, .Headless { scale: .Scale1x })
@@ -668,6 +707,18 @@ test "a right or middle release over the tab bar reaches the program that took t
             }) == sent
         }
     }
+}
+
+/// Contents with two terminals, one above the other, the focus on the upper one.
+priv fn contents_with_two(mut win: ui.Window) -> brex.contents.Contents
+    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random } fails { Error } {
+    let contents = brex.contents.Contents.new()
+    errdefer contents.close()
+    let view = split_view(1u64, "a", "vertical", ["a", "b"])
+    let _ = brex.contents.Contents.follow(mut contents, view, mut win, (300.0, 160.0), 0u64)
+    brex.contents.Contents.add(mut contents, mut win, test_terminal("a", (4, 12))?, 0u64)
+    brex.contents.Contents.add(mut contents, mut win, test_terminal("b", (4, 12))?, 0u64)
+    contents
 }
 
 /// Contents with a terminal that reads all the mouse under a bar 400 points wide with four tabs,

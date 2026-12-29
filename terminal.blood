@@ -108,13 +108,7 @@ pub fn Terminal.open(path: str, mut win: ui.Window, mut rex: brex.rex.Control, s
         apply_style_faces(mut pane, faces)
 
         rex.own(session, block, true)?
-        let _ = try {
-            announce_theme(mut rex, session, block, pane.snap_theme, pane.theme_kind())?
-            true
-        } catch {
-            brex.rex.Error.Refused { .. } => false,
-            e => fail e,
-        }
+        offer_theme(mut rex, session, block, pane.snap_theme, pane.theme_kind())?
 
         let history: Option<brex.rex.History> = .None
         let (loaded, loaded_title) = load(mut pane, win, mut rex, mut stream, session, block, mut history)?
@@ -206,6 +200,13 @@ pub fn Terminal.preferred_size(t: Terminal) -> (f32, f32) {
 /// The terminal's foreground and background colors.
 pub fn Terminal.colors(t: Terminal) -> (ui.Color, ui.Color) {
     brex.theme.fg_bg(t.pane.snap_theme)
+}
+
+/// Draws the screen and the scrollback in `colors` from now on, and tells Rex them.
+pub fn Terminal.recolor(mut t: Terminal, mut rex: brex.rex.Control, colors: brex.theme.Colors)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    t.pane.set_custom_theme(colors.terminal.clone(), colors.kind)
+    offer_theme(mut rex, t.session, t.block, colors.terminal, colors.kind)?
 }
 
 /// Prepares the terminal's snapshot for the frame the caller is about to draw.
@@ -509,6 +510,18 @@ priv fn act(mut t: Terminal, win: ui.Window, now: u64, mut actions: Vec<ui.termi
                 _ => {}
             }
         }
+    }
+}
+
+/// `announce_theme`, going on when Rex refuses: the window has the colors either way.
+priv fn offer_theme(mut rex: brex.rex.Control, session: str, block: str, theme: ui.terminal.Theme, kind: ui.terminal.ThemeKind)
+    needs { std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let _ = try {
+        announce_theme(mut rex, session, block, theme, kind)?
+        true
+    } catch {
+        brex.rex.Error.Refused { .. } => false,
+        e => fail e,
     }
 }
 
@@ -1861,6 +1874,35 @@ test "a terminal opens when Rex refuses the theme" {
         let seen = requests_on_open(.Some("unknown_method"), brex.theme.builtin())?
 
         assert seen.contains(theme_request("light"))
+    }
+}
+
+test "new colors repaint an open terminal and are told to Rex, without taking it over" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let (c, server) = test_replies([ok(1, "{}"), ok(2, "{}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        let t = test_terminal("b", (4, 12))?
+        defer t.close()
+        test_feed(mut t, "\u{1b}[34mblue\u{1b}[0m")
+        test_clear_redraw(mut t)
+        let colors = brex.theme.builtin()
+        colors.kind = .Light
+        colors.terminal.fg = ui.terminal.Srgb { r: 76u8, g: 79u8, b: 105u8 }
+        colors.terminal.bg = ui.terminal.Srgb { r: 239u8, g: 241u8, b: 245u8 }
+        colors.terminal.ansi[4] = ui.terminal.Srgb { r: 30u8, g: 102u8, b: 245u8 }
+
+        t.recolor(mut c, colors.clone())?
+
+        assert t.needs_redraw()
+        assert t.colors() == brex.theme.fg_bg(colors.terminal)
+        assert t.pane.snap_theme.ansi[4] == colors.terminal.ansi[4]
+        assert t.pane.theme_kind() is .Light
+        for scheme in ["dark", "light"] {
+            let .Some(sent) = next_frame(server) else { assert false; return }
+            assert "${sent.method} ${std.json.encode(sent.payload)}" == latte_request(scheme)
+        }
+        assert c.next_id == 3u64
     }
 }
 
