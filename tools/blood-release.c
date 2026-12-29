@@ -13,6 +13,7 @@
 #define TERMINAL_FACE 16u
 #define SANS_FACE     0u
 #define DRAWN_CAP     16u
+#define NO_SUCH_FACE  999
 
 typedef struct {
     uint32_t  count;
@@ -130,6 +131,37 @@ static bool installed(const char *pattern, char *path, size_t cap) {
     return found;
 }
 
+// A collection's file and the place in it of a face after the first.
+static bool later_face(char *path, size_t cap, int *index) {
+    FcPattern *pat = FcPatternCreate();
+    FcObjectSet *want = FcObjectSetBuild(FC_FILE, FC_INDEX, (char *)NULL);
+    FcFontSet *set = FcFontList(NULL, pat, want);
+    bool found = false;
+    for (int i = 0; set && i < set->nfont && !found; i++) {
+        FcChar8 *file = NULL;
+        // The high 16 bits number a variable font's instances.
+        if (FcPatternGetString(set->fonts[i], FC_FILE, 0, &file) != FcResultMatch ||
+            FcPatternGetInteger(set->fonts[i], FC_INDEX, 0, index) != FcResultMatch || *index < 1 || *index > 0xFFFF) continue;
+        snprintf(path, cap, "%s", (const char *)file);
+        found = true;
+    }
+    if (set) FcFontSetDestroy(set);
+    FcObjectSetDestroy(want);
+    FcPatternDestroy(pat);
+    return found;
+}
+
+static bool takes_face(UiText *t, const char *path, int index) {
+    char spec[1100];
+    snprintf(spec, sizeof(spec), "%s#%d", path, index);
+    return ui_text_register_face(t, TERMINAL_FACE, (const uint8_t *)spec, strlen(spec), 0u);
+}
+
+// The face asked for is opened, and one the file doesn't have isn't.
+static bool opens_later_faces(UiText *t, const char *path, int index) {
+    return takes_face(t, path, index) && !takes_face(t, path, NO_SUCH_FACE);
+}
+
 static bool report(const char *what, bool fixed) {
     printf("%s: %s\n", fixed ? "fixed  " : "missing", what);
     return fixed;
@@ -154,6 +186,13 @@ int main(void) {
         }
     }
 
+    char collection[1024];
+    int index = 0;
+    if (!later_face(collection, sizeof(collection), &index)) {
+        puts("can't tell: no installed font collection has a face after its first");
+        return 2;
+    }
+
     UiText *t = ui_text_create(1.0f);
     if (!t) {
         puts("can't tell: Blood's text code didn't start");
@@ -171,6 +210,8 @@ int main(void) {
     all &= report("a borrowed character fits its cell after a Chinese character", fits_terminal_cells_after_chinese(t));
     all &= report("right-to-left words keep their order when their letters are borrowed", keeps_rtl_word_order(t));
     all &= report("emoji draw from a color font", draws_emoji(t));
+    // Last, as it takes the terminal's face for itself.
+    all &= report("a font after the first in its collection file can be chosen", opens_later_faces(t, collection, index));
     ui_text_destroy(t);
     return all ? 0 : 1;
 }
