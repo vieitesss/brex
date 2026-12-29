@@ -110,6 +110,12 @@ static bool keeps_rtl_word_order(UiText *t) {
     return drawn_apart(t, "م", "ر", TERMINAL_FACE) && right > left;
 }
 
+// Each emoji is a glyph of its own, and one joined from several, a woman at a computer, is one too.
+static bool draws_emoji(UiText *t) {
+    Drawn joined = draw(t, "👩‍💻", TERMINAL_FACE, 20u);
+    return drawn_apart(t, "🚀", "🎉", TERMINAL_FACE) && joined.count == 1u;
+}
+
 // The file of an installed font that matches 'pattern'.
 static bool installed(const char *pattern, char *path, size_t cap) {
     FcPattern *pat = FcNameParse((const FcChar8 *)pattern);
@@ -132,15 +138,16 @@ static bool report(const char *what, bool fixed) {
 int main(void) {
     FcInit();
     char terminal[1024], other[1024];
-    const char *needed[6] = {
+    const char *needed[7] = {
         TERMINAL_FONT ":style=Regular",
         ":charset=82f9 679c:scalable=true",
         ":charset=273b 2736:spacing=100:scalable=true",
         ":charset=4e2d:scalable=true",
         ":charset=23bf:spacing=100:scalable=true",
         ":charset=627 628 62d 631 643 645:scalable=true",
+        ":charset=1f680 1f389:color=true",
     };
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         if (!installed(needed[i], i == 0 ? terminal : other, sizeof(other))) {
             printf("can't tell: no installed font matches %s\n", needed[i]);
             return 2;
@@ -163,6 +170,7 @@ int main(void) {
     all &= report("borrowed characters fit a terminal's cells", fits_terminal_cells(t));
     all &= report("a borrowed character fits its cell after a Chinese character", fits_terminal_cells_after_chinese(t));
     all &= report("right-to-left words keep their order when their letters are borrowed", keeps_rtl_word_order(t));
+    all &= report("emoji draw from a color font", draws_emoji(t));
     ui_text_destroy(t);
     return all ? 0 : 1;
 }
