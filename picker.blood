@@ -524,7 +524,7 @@ pub fn draw<Msg>(state: State, shown: Option<str>, window_w: f32, window_h: f32,
                 pad: ui.Insets.all(brex.look.BORDER),
             }, { mut v =>
                 let inner_w = at.panel.w - brex.look.BORDER * 2.0
-                draw_field(state, inner_w, p, st, mut v)
+                draw_field(state.text, state.density, inner_w, p, st, mut v)
                 if at.shown > 0u64 { draw_list(state, shown, at, inner_w, p, st, mut v) }
                 if at.create_top is .Some(_) { draw_foot(state, inner_w, p, st, mut v) }
                 draw_message(state, inner_w, st, mut v)
@@ -551,21 +551,23 @@ pub fn frame_styles<Msg>(dims: bool, p: Palette, mut v: ui.View<Msg>) -> (ui.Sty
     (v.style(backdrop), v.style(panel))
 }
 
-/// Dims the session under the tab bar.
+/// Dims the session under the tab bar, or with `under_bar` false the whole window.
 pub fn draw_scrim<Msg>(density: brex.look.Density, window: (f32, f32), colors: brex.theme.Colors,
-    mut v: ui.View<Msg>) {
+    mut v: ui.View<Msg>, under_bar: bool = true) {
     let cover = match colors.kind {
         .Dark => SCRIM_ALPHA_DARK,
         .Light => SCRIM_ALPHA_LIGHT,
     }
     let (_, bg) = brex.theme.fg_bg(colors.terminal)
-    let top = brex.look.sizes(density).bar_h
+    let top = if under_bar { brex.look.sizes(density).bar_h } else { 0.0 }
     let at = ui.Rect.new(0.0, top, window.0, std.num.max(0.0, window.1 - top))
     let _ = v.paint_rect(ui.PaintRect { at, fill: bg.with_alpha(cover) })
 }
 
-priv fn draw_field<Msg>(state: State, inner_w: f32, p: Palette, st: Styles, mut v: ui.View<Msg>) {
-    let sizes = brex.look.picker(state.density)
+/// The field a panel's list is filtered in, with the typed `text`.
+pub fn draw_field<Msg>(typed: str, density: brex.look.Density, inner_w: f32, p: Palette, st: Styles,
+    mut v: ui.View<Msg>) {
+    let sizes = brex.look.picker(density)
     let input_style = v.style(ui.Style {
         bg: .Some(p.field),
         border: .Some(p.line),
@@ -590,7 +592,7 @@ priv fn draw_field<Msg>(state: State, inner_w: f32, p: Palette, st: Styles, mut 
             pad: ui.Insets.xy(sizes.field_pad, 0.0),
         }, { mut v =>
             draw_magnifier(p.quiet, mut v)
-            let text = fit_label(mut v, state.text, text_w, st.font)
+            let text = fit_label(mut v, typed, text_w, st.font)
             v.text("brex_picker_text", text, st.text)
         })
     })
@@ -598,7 +600,7 @@ priv fn draw_field<Msg>(state: State, inner_w: f32, p: Palette, st: Styles, mut 
 }
 
 /// The box of a row inside the panel: an icon, then its text.
-priv fn row_box(sizes: brex.look.Picker, style: ui.StyleId) -> ui.Box {
+pub fn row_box(sizes: brex.look.Picker, style: ui.StyleId) -> ui.Box {
     ui.Box {
         style,
         w: ui.Sizing.Fill,
@@ -610,7 +612,7 @@ priv fn row_box(sizes: brex.look.Picker, style: ui.StyleId) -> ui.Box {
 }
 
 /// The box that keeps a row in from the panel's sides.
-priv fn row_line(sizes: brex.look.Picker) -> ui.Box {
+pub fn row_line(sizes: brex.look.Picker) -> ui.Box {
     ui.Box {
         w: ui.Sizing.Fill,
         h: ui.Sizing.Fixed { pt: sizes.row_h },
@@ -651,7 +653,7 @@ priv fn draw_list<Msg>(state: State, shown: Option<str>, at: Place, inner_w: f32
                 draw_session_row(state, ix, visible[ix], shown, inner_w, p, st, mut v)
             }
         })
-        draw_scrollbar(state, at, inner_w, p, mut v)
+        draw_scrollbar(session_count(state), at.capacity, state.first, inner_w, at.list_h, p.fg, mut v)
     })
 }
 
@@ -677,26 +679,26 @@ priv fn draw_session_row<Msg>(state: State, ix: u64, row: Row, shown: Option<str
     })
 }
 
-/// The bar the terminals use, when not every session shows.
-priv fn draw_scrollbar<Msg>(state: State, at: Place, inner_w: f32, p: Palette, mut v: ui.View<Msg>) {
-    let count = session_count(state)
-    if count <= at.capacity { return }
+/// The bar the terminals use, when not all `count` rows of a list show.
+pub fn draw_scrollbar<Msg>(count: u64, capacity: u64, first: u64, inner_w: f32, list_h: f32, color: ui.Color,
+    mut v: ui.View<Msg>) {
+    if count <= capacity { return }
 
-    let loaded = count - at.capacity
+    let loaded = count - capacity
     let metrics = brex.scrollbar.Metrics {
         window_w: inner_w,
-        window_h: at.list_h,
+        window_h: list_h,
         pad_x: 0.0,
         pad_y: 0.0,
         cell_w: 0.0,
         cols: 0u64,
-        viewport: at.capacity,
+        viewport: capacity,
         loaded,
         older: 0u64,
-        offset: loaded - std.num.min(state.first, loaded),
+        offset: loaded - std.num.min(first, loaded),
         alt: false,
     }
-    brex.scrollbar.draw(brex.scrollbar.Scrollbar.new(), metrics, p.fg, mut v)
+    brex.scrollbar.draw(brex.scrollbar.Scrollbar.new(), metrics, color, mut v)
 }
 
 /// The line under the sessions and the row that creates one.
@@ -770,7 +772,7 @@ priv fn draw_new_icon<Msg>(color: ui.Color, mut v: ui.View<Msg>) {
     })
 }
 
-priv fn draw_check<Msg>(color: ui.Color, mut v: ui.View<Msg>) {
+pub fn draw_check<Msg>(color: ui.Color, mut v: ui.View<Msg>) {
     v.row("brex_picker_check", ICON_BOX, { mut v =>
         // Down to the right, then up to the right.
         for x in [1.0f32, 2.0, 3.0] { dot(x, x + 4.0, color, mut v) }
@@ -881,7 +883,7 @@ priv fn has_exact(sessions: [brex.rex.Session], name: str) -> bool {
     false
 }
 
-priv fn contains_ignore_case(haystack: str, needle: str) -> bool {
+pub fn contains_ignore_case(haystack: str, needle: str) -> bool {
     if needle.is_empty() { return true }
     if needle.len() > haystack.len() { return false }
     let last = haystack.len() - needle.len()
