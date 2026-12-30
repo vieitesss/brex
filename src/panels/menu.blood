@@ -293,89 +293,99 @@ priv fn binding_direction(b: brex.rex.KeymapLayerBinding) -> Option<str> {
     }
 }
 
-/// Derives the "Follows main keys" and "Fixed shortcuts" lists from the bindings brex sends to Rex.
-priv fn shortcut_groups(keys: brex.actions.ShortcutKeys) -> (Vec<ShortcutRow>, Vec<ShortcutRow>) {
-    let current = brex.actions.default_bindings(keys)
-    let other_keys: brex.actions.ShortcutKeys = if keys is .CtrlShift { .Alt } else { .CtrlShift }
-    let other = brex.actions.default_bindings(other_keys)
+priv struct FixedAccum {
+    next_tab: Option<str> = .None,
+    prev_tab: Option<str> = .None,
+    goto_prefix: Option<str> = .None,
+    focus_prefix: Option<str> = .None,
+    resize_prefix: Option<str> = .None,
+    font_inc: Vec<str> = [],
+    font_dec: Option<str> = .None,
+    font_reset: Option<str> = .None,
+    settings_open: Option<str> = .None,
+}
 
-    let follows: Vec<ShortcutRow> = []
-    let fixed: Vec<ShortcutRow> = []
-    let next_tab: Option<str> = .None
-    let prev_tab: Option<str> = .None
-    let goto_prefix: Option<str> = .None
-    let focus_prefix: Option<str> = .None
-    let resize_prefix: Option<str> = .None
-    let font_inc: Vec<str> = []
-    let font_dec: Option<str> = .None
-    let font_reset: Option<str> = .None
-    let settings_open: Option<str> = .None
+priv fn collect_binding(entry: brex.actions.DefaultBinding, mut follows: Vec<ShortcutRow>,
+    mut fixed: Vec<ShortcutRow>, mut acc: FixedAccum) {
+    let b = entry.binding
+    let raw_key = if b.keys.is_empty() { "" } else { b.keys[0u64] }
+    let key_text = format_key(raw_key)
+    let action = b.action
 
-    for i in 0u64..current.len() {
-        let b = current[i]
-        let raw_key = if b.keys.is_empty() { "" } else { b.keys[0u64] }
-        let is_dynamic = i < other.len() && current[i].keys != other[i].keys
-        let key_text = format_key(raw_key)
-
-        match b.action {
-            "client.tab.new" => push_row(mut follows, mut fixed, is_dynamic, "New tab", key_text),
-            "pane.close" => push_row(mut follows, mut fixed, is_dynamic, "Close the terminal", key_text),
-            "client.session.pick" => push_row(mut follows, mut fixed, is_dynamic, "Sessions", key_text),
-            "pane.split" => {
-                let dir = binding_direction(b) ?? ""
-                let name = if dir == "right" { "Split right" } else if dir == "down" { "Split down" } else { "Split" }
-                push_row(mut follows, mut fixed, is_dynamic, name, key_text)
-            }
-            "pane.zoom" => push_row(mut follows, mut fixed, is_dynamic, "Zoom", key_text),
-            "client.tab.next" => { next_tab = .Some(key_text) }
-            "client.tab.previous" => { prev_tab = .Some(key_text) }
-            "client.tab.goto" => {
-                if goto_prefix is .None { goto_prefix = .Some(key_prefix(raw_key)) }
-            }
-            "pane.focus" => {
-                if focus_prefix is .None { focus_prefix = .Some(key_prefix(raw_key)) }
-            }
-            "pane.resize" => {
-                if resize_prefix is .None { resize_prefix = .Some(key_prefix(raw_key)) }
-            }
-            "client.font.increase" => { font_inc.push(key_text) }
-            "client.font.decrease" => { font_dec = .Some(key_text) }
-            "client.font.reset" => { font_reset = .Some(key_text) }
-            "client.settings.open" => { settings_open = .Some(key_text) }
-            _ => {}
-        }
+    if action == brex.actions.TAB_NEW {
+        push_row(mut follows, mut fixed, entry.follows_main, "New tab", key_text)
+    } else if action == brex.actions.PANE_CLOSE {
+        push_row(mut follows, mut fixed, entry.follows_main, "Close the terminal", key_text)
+    } else if action == brex.actions.SESSION_PICK {
+        push_row(mut follows, mut fixed, entry.follows_main, "Sessions", key_text)
+    } else if action == brex.actions.PANE_SPLIT {
+        let dir = binding_direction(b) ?? ""
+        let name = if dir == "right" { "Split right" } else if dir == "down" { "Split down" } else { "Split" }
+        push_row(mut follows, mut fixed, entry.follows_main, name, key_text)
+    } else if action == brex.actions.PANE_ZOOM {
+        push_row(mut follows, mut fixed, entry.follows_main, "Zoom", key_text)
+    } else if action == brex.actions.TAB_NEXT {
+        acc.next_tab = .Some(key_text)
+    } else if action == brex.actions.TAB_PREVIOUS {
+        acc.prev_tab = .Some(key_text)
+    } else if action == brex.actions.TAB_GOTO {
+        if acc.goto_prefix is .None { acc.goto_prefix = .Some(key_prefix(raw_key)) }
+    } else if action == brex.actions.PANE_FOCUS {
+        if acc.focus_prefix is .None { acc.focus_prefix = .Some(key_prefix(raw_key)) }
+    } else if action == brex.actions.PANE_RESIZE {
+        if acc.resize_prefix is .None { acc.resize_prefix = .Some(key_prefix(raw_key)) }
+    } else if action == brex.actions.FONT_INCREASE {
+        acc.font_inc.push(key_text)
+    } else if action == brex.actions.FONT_DECREASE {
+        acc.font_dec = .Some(key_text)
+    } else if action == brex.actions.FONT_RESET {
+        acc.font_reset = .Some(key_text)
+    } else if action == brex.actions.SETTINGS_OPEN {
+        acc.settings_open = .Some(key_text)
     }
+}
 
-    if next_tab is .Some(n) && prev_tab is .Some(p) {
+priv fn push_fixed_groups(acc: FixedAccum, mut fixed: Vec<ShortcutRow>) {
+    if acc.next_tab is .Some(n) && acc.prev_tab is .Some(p) {
         fixed.push(ShortcutRow { label: "Next / previous tab", keys: "$n / $p" })
-    } else if next_tab is .Some(n) {
-        fixed.push(ShortcutRow { label: "Next tab", keys: n })
-    } else if prev_tab is .Some(p) {
-        fixed.push(ShortcutRow { label: "Previous tab", keys: p })
+    } else if acc.next_tab is .Some(n) {
+        fixed.push(ShortcutRow { label: "Next tab", keys: n.clone() })
+    } else if acc.prev_tab is .Some(p) {
+        fixed.push(ShortcutRow { label: "Previous tab", keys: p.clone() })
     }
-    if goto_prefix is .Some(pref) {
+    if acc.goto_prefix is .Some(pref) {
         fixed.push(ShortcutRow { label: "Jump to tab", keys: "$pref+1-9" })
     }
-    if focus_prefix is .Some(pref) {
+    if acc.focus_prefix is .Some(pref) {
         fixed.push(ShortcutRow { label: "Focus pane", keys: "$pref+Arrows" })
     }
-    if resize_prefix is .Some(pref) {
+    if acc.resize_prefix is .Some(pref) {
         fixed.push(ShortcutRow { label: "Resize pane", keys: "$pref+Arrows" })
     }
-    if !font_inc.is_empty() && font_dec is .Some(dec) {
-        fixed.push(ShortcutRow { label: "Larger / smaller font", keys: "${font_inc[0u64]} / $dec" })
-    } else if !font_inc.is_empty() {
-        fixed.push(ShortcutRow { label: "Larger font", keys: std.text.join(font_inc, " / ") })
-    } else if font_dec is .Some(dec) {
-        fixed.push(ShortcutRow { label: "Smaller font", keys: dec })
+    if !acc.font_inc.is_empty() && acc.font_dec is .Some(dec) {
+        fixed.push(ShortcutRow { label: "Larger / smaller font", keys: "${acc.font_inc[0u64]} / $dec" })
+    } else if !acc.font_inc.is_empty() {
+        fixed.push(ShortcutRow { label: "Larger font", keys: std.text.join(acc.font_inc, " / ") })
+    } else if acc.font_dec is .Some(dec) {
+        fixed.push(ShortcutRow { label: "Smaller font", keys: dec.clone() })
     }
-    if font_reset is .Some(k) {
-        fixed.push(ShortcutRow { label: "Reset font", keys: k })
+    if acc.font_reset is .Some(k) {
+        fixed.push(ShortcutRow { label: "Reset font", keys: k.clone() })
     }
-    if settings_open is .Some(k) {
-        fixed.push(ShortcutRow { label: "Settings", keys: k })
+    if acc.settings_open is .Some(k) {
+        fixed.push(ShortcutRow { label: "Settings", keys: k.clone() })
     }
+}
 
+/// Derives the "Follows main keys" and "Fixed shortcuts" lists from the bindings brex sends to Rex.
+priv fn shortcut_groups(keys: brex.actions.ShortcutKeys) -> (Vec<ShortcutRow>, Vec<ShortcutRow>) {
+    let follows: Vec<ShortcutRow> = []
+    let fixed: Vec<ShortcutRow> = []
+    let acc = FixedAccum {}
+    for entry in brex.actions.default_binding_list(keys) {
+        collect_binding(entry, mut follows, mut fixed, mut acc)
+    }
+    push_fixed_groups(acc, mut fixed)
     (follows, fixed)
 }
 
