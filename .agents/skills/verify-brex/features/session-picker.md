@@ -54,7 +54,7 @@ Preconditions:
 
 - A refusal of a chosen session can't be forced live: a killed session leaves the list before the
   next key arrives, and the private server accepts a chosen session before it can refuse. The
-  fake-server tests in `window.blood` ("a refused choice in the app-window picker drops the rest of
+  fake-server tests in `src/window/window.blood` ("a refused choice in the app-window picker drops the rest of
   the batch" and "a refused choice in the overlay keeps the old session and shows the refusal")
   prove it. Report it as not reached.
 - Keys sent to a stopped brex are lost. Check `$d title` first.
