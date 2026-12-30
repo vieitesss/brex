@@ -887,6 +887,15 @@ priv fn feed_font_key(mut m: Menu, mut panel: Panel, key: i32) {
     panel.fonts = .Some(move fonts)
 }
 
+priv fn scroll_page_by(s: brex.settings.Settings, mut panel: Panel, delta: f32) -> bool {
+    let at = place(s, panel)
+    let max_scroll = std.num.max(0.0, at.content_h - at.view_h)
+    let next = std.num.clamp(panel.scroll + delta, 0.0, max_scroll)
+    if next == panel.scroll { return false }
+    panel.scroll = next
+    true
+}
+
 /// Scrolls the font list by whole rows, or the active page smoothly by points.
 priv fn feed_wheel(mut m: Menu, mut panel: Panel, wheel: brex.input.Wheel) {
     let at = place(m.settings, panel)
@@ -919,12 +928,7 @@ priv fn feed_wheel(mut m: Menu, mut panel: Panel, wheel: brex.input.Wheel) {
         .Points(points) => points,
         .Steps(steps) => steps.to_f32() * row_base_h(m.settings.look.density),
     }
-    let max_scroll = std.num.max(0.0, at.content_h - at.view_h)
-    let next = std.num.clamp(panel.scroll + delta, 0.0, max_scroll)
-    if next != panel.scroll {
-        panel.scroll = next
-        m.dirty = true
-    }
+    if scroll_page_by(m.settings, mut panel, delta) { m.dirty = true }
 }
 
 /// Tab/Shift+Tab move between sidebar and rows. In sidebar: Up/Down switch page, Enter goes to rows.
@@ -962,8 +966,20 @@ priv fn feed_key(mut m: Menu, mut panel: Panel, event: ui.engine.HostEvent) -> b
         }
         .Rows => {
             if key == ui.engine.HOST_KEY_UP {
+                let items = items_of(panel.page)
+                let at_ix = items.index_of(panel.chosen) ?? 0u64
+                if at_ix == 0u64 && panel.scroll > 0.0 {
+                    let _ = scroll_page_by(m.settings, mut panel, -row_base_h(m.settings.look.density))
+                    return false
+                }
                 move_by(mut panel, -1i64)
             } else if key == ui.engine.HOST_KEY_DOWN {
+                let items = items_of(panel.page)
+                let at_ix = items.index_of(panel.chosen) ?? 0u64
+                if at_ix + 1u64 >= items.len() {
+                    let _ = scroll_page_by(m.settings, mut panel, row_base_h(m.settings.look.density))
+                    return false
+                }
                 move_by(mut panel, 1i64)
             } else if key == ui.engine.HOST_KEY_LEFT {
                 change(mut m, panel.chosen, -1i64)
@@ -1267,13 +1283,18 @@ priv fn draw_content<Msg>(m: Menu, panel: Panel, at: Place, p: brex.picker.Palet
 
         v.stack("brex_menu_list", ui.Box { style: clip_style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: at.view_h } }, { mut v =>
             let entries = page_entries(m.settings, panel.page)
-            v.col("brex_menu_rows", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: at.view_h }, pad: ui.Insets.xy(pad_x, 0.0) }, { mut v =>
+            v.stack("brex_menu_rows", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: at.view_h }, pad: ui.Insets.xy(pad_x, 0.0) }, { mut v =>
                 let y = 0.0
                 for i in 0u64..entries.len() {
                     let h = entry_h(entries[i], m.settings.look.density, m.settings.font_size)
                     let end_y = y + h
                     if end_y > panel.scroll && y < panel.scroll + at.view_h {
-                        draw_entry(m, panel, entries[i], i, h, inner_w, at, p, st, mut v)
+                        // A partly scrolled top entry starts above the viewport: holding it at the
+                        // bottom of a box ending at `end_y - panel.scroll` shifts it up cleanly.
+                        let bot_rel = end_y - panel.scroll
+                        v.col_ix(i, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: bot_rel }, justify: ui.Justify.End }, { mut v =>
+                            draw_entry(m, panel, entries[i], i, h, inner_w, at, p, st, mut v)
+                        })
                     }
                     y = end_y
                 }
@@ -1583,6 +1604,14 @@ priv fn chosen_of(m: Menu) -> Item {
     }
 }
 
+priv fn set_scroll(mut m: Menu, scroll: f32) {
+    if m.panel is .Some(_) {
+        let .Some(panel) = std.mem.replace(mut m.panel, .None) else { return }
+        panel.scroll = scroll
+        m.panel = .Some(move panel)
+    }
+}
+
 priv fn scroll_of(m: Menu) -> f32 {
     match m.panel {
         .Some(panel) => panel.scroll,
@@ -1733,12 +1762,21 @@ priv fn colors() -> brex.theme.Colors {
 priv struct Drawn {
     texts: Vec<str>,
     xs: Vec<f32>,
+    ys: Vec<f32>,
+    hs: Vec<f32>,
     panel: Option<ui.Rect>,
 }
 
 priv fn run_x(shown: Drawn, text: str) -> Option<f32> {
     for i in 0u64..shown.texts.len() {
         if shown.texts[i] == text { return .Some(shown.xs[i]) }
+    }
+    .None
+}
+
+priv fn run_center_y(shown: Drawn, text: str) -> Option<f32> {
+    for i in 0u64..shown.texts.len() {
+        if shown.texts[i] == text { return .Some(shown.ys[i] + shown.hs[i] / 2.0) }
     }
     .None
 }
@@ -1757,15 +1795,20 @@ priv fn drawn(m: Menu, window: (f32, f32)) -> Drawn needs { ui.WindowHost } {
     ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
     let texts: Vec<str> = []
     let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    let hs: Vec<f32> = []
     let bytes = scene.slab.v.decl.bytes.view_of()
     for run in fb.runs {
         let from = run.byte_off.to_u64()
         texts.push(std.text.from_utf8_lossy(bytes[from..from + run.byte_len.to_u64()]))
-        xs.push(std.simd.f32x4.to_array(run.rect)[0u64])
+        let rect = std.simd.f32x4.to_array(run.rect)
+        xs.push(rect[0u64])
+        ys.push(rect[1u64])
+        hs.push(rect[3u64])
     }
 
     let panel = ui.Id.root().child("brex_menu").child("brex_menu_line").child("brex_menu_panel")
-    Drawn { texts, xs, panel: scene.rect_of(panel) }
+    Drawn { texts, xs, ys, hs, panel: scene.rect_of(panel) }
 }
 
 priv fn typed(mut m: Menu, text: str) {
@@ -2023,6 +2066,67 @@ test "Main keys cycles through all modifiers and shortcut list follows it from d
         let _ = pressed(mut m, [RIGHT])
         assert value(m.settings, .ShortcutKeys) == "Ctrl+Shift"
     }
+}
+
+test "scrolled rows are drawn where clicks land at partial-row scroll offsets in both looks" {
+    provide { ui.WindowHost } {
+        for density in [brex.look.Density.Compact, .Comfortable] {
+            let m = Menu.new()
+            m.settings.look.density = density
+            m.open((800.0, 280.0))
+            let .Some(at) = place_of(m) else { assert false; return }
+            let scroll = HEADING_H + 1.0 + row_base_h(density) / 2.0
+            let max_scroll = std.num.max(0.0, at.content_h - at.view_h)
+            assert scroll < max_scroll
+            set_scroll(mut m, scroll)
+
+            let shown = drawn(m, (800.0, 280.0))
+            for item in [Item.HighlightSplit, .DimSplits, .SplitHeaders] {
+                let .Some(expect_y) = row_center_y(m, item) else { assert false; return }
+                if expect_y >= at.view_y + 12.0 && expect_y <= at.view_y + at.view_h - 12.0 {
+                    let .Some(drawn_y) = run_center_y(shown, label(item)) else { assert false; return }
+                    let diff = std.f32.abs(drawn_y - expect_y)
+                    assert diff <= 2.0
+
+                    let click_m = Menu.new()
+                    click_m.settings.look.density = density
+                    click_m.open((800.0, 280.0))
+                    set_scroll(mut click_m, scroll)
+                    let _ = click_m.feed(down_at(at.control_left - 20.0, drawn_y))
+                    assert chosen_of(click_m) == item
+                }
+            }
+        }
+    }
+}
+
+test "Down past the last row and Up before the first scroll the page by a row until its end" {
+    let m = opened()
+    go_to_page(mut m, .Shortcuts)
+    let .Some(at) = place_of(m) else { assert false; return }
+    let max_scroll = std.num.max(0.0, at.content_h - at.view_h)
+    assert max_scroll > 0.0
+    assert scroll_of(m) == 0.0
+
+    let _ = pressed(mut m, [DOWN])
+    assert scroll_of(m) == row_base_h(m.settings.look.density)
+    assert chosen_of(m) is .ShortcutKeys
+
+    for _ in 0..40 { let _ = pressed(mut m, [DOWN]) }
+    assert scroll_of(m) == max_scroll
+
+    let _ = pressed(mut m, [UP])
+    assert scroll_of(m) < max_scroll && scroll_of(m) > 0.0
+    for _ in 0..40 { let _ = pressed(mut m, [UP]) }
+    assert scroll_of(m) == 0.0
+
+    let small = Menu.new()
+    small.open((440.0, 260.0))
+    let .Some(sat) = place_of(small) else { assert false; return }
+    let smax = std.num.max(0.0, sat.content_h - sat.view_h)
+    for _ in 0..20 { let _ = pressed(mut small, [DOWN]) }
+    assert chosen_of(small) is .Animations
+    assert scroll_of(small) == smax
 }
 
 test "the Shortcuts page scrolls and a small window keeps the chosen row in view" {
