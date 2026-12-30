@@ -2350,6 +2350,12 @@ priv fn serve_terminal_session(server: std.os.Fd, session: str, target: str, gon
             sessions_reply
         } else if sent.method == "com.superlogical.terminal.write" {
             "{\"bytes_written\":1}"
+        } else if sent.method == "client.keymap" {
+            if std.json.encode(sent.payload).contains("\"alt+t\"") {
+                "{\"bindings\":[{\"keys\":[\"alt+t\"],\"action\":\"client.tab.new\"}]}"
+            } else {
+                "{\"bindings\":[{\"keys\":[\"ctrl+shift+t\"],\"action\":\"client.tab.new\"}]}"
+            }
         } else {
             "{}"
         }
@@ -2400,7 +2406,16 @@ priv fn run_terminal_session(move options: TerminalSessionOptions)
     -> (brex.window.SessionOutcome, Vec<str>)
     needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks }
     fails { brex.rex.Error, std.sys.IoError } {
-    let TerminalSessionOptions { view, window, target, events, bindings, headless, gone_after,
+    let shortcuts = brex.actions.Shortcuts.from_bindings(move options.bindings.clone())
+    run_terminal_session_with(move options, mut shortcuts)?
+}
+
+/// Runs one session with the caller's shortcuts so tests can inspect what a reload swapped in.
+priv fn run_terminal_session_with(move options: TerminalSessionOptions, mut shortcuts: brex.actions.Shortcuts)
+    -> (brex.window.SessionOutcome, Vec<str>)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks }
+    fails { brex.rex.Error, std.sys.IoError } {
+    let TerminalSessionOptions { view, window, target, events, bindings: _, headless, gone_after,
         allow_resizes, sessions, after_end, theme, pushed, retheme, settings, resettings } = move options
     let dir = std.r#test.TempDir.with_prefix("session")?
     defer std.r#test.TempDir.close_quiet(move dir)
@@ -2436,7 +2451,6 @@ priv fn run_terminal_session(move options: TerminalSessionOptions)
         shown: "",
         after_end,
     }
-    let shortcuts = brex.actions.Shortcuts.from_bindings(move bindings)
     let input = brex.window.Input.new(window)
     let overlay: Option<brex.session_picker.OpenPicker> = .None
     let appearance = test_appearance(test_faces(mut win))
@@ -8780,6 +8794,78 @@ test "what the menu changes is saved and reaches the session at once" {
         assert sizes[sizes.len() - 1u64] != resizes_sent(sent[0u64])[resizes_sent(sent[0u64]).len() - 1u64]
         let themes = themes_sent(sent[1u64])
         assert themes[themes.len() - 1u64].contains("\"background\":\"#0f1116\"")
+    }
+}
+
+test "shortcut_keys changed in the settings file applies while a session is open" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("shortcut-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.r#test.TempDir.join(dir, "settings.toml")?
+        std.sys.write_text(file, "shortcut_keys = \"ctrl+shift\"\n")?
+
+        let view = test_view(1u64, "b", brex.layout.TERMINAL, ["b"])
+        let cs = brex.keys.Mods { super: false, shift: true, alt: false, ctrl: true }
+        let alt = brex.keys.Mods { super: false, shift: false, alt: true, ctrl: false }
+        let options = TerminalSessionOptions {
+            view: view.clone(),
+            window: (300.0, 160.0),
+            target: test_reply(view),
+            events: [key_host(cs.host_bits(), 't'), key_host(alt.host_bits(), 't')],
+            bindings: [brex.keys.Binding { keys: ["ctrl+shift+t"], action: "client.tab.new" }],
+            gone_after: "never",
+            settings: .Some(file.clone()),
+            resettings: .Some((file.clone(), "shortcut_keys = \"alt\"\n")),
+        }
+
+        let (_, seen) = run_terminal_session(move options)?
+
+        assert seen.any { request => request.starts_with("client.keymap") && request.contains("\"alt+t\"") }
+        assert seen.any { request => request.starts_with("com.superlogical.terminal.write") }
+        assert seen.any { request => request.starts_with("session.new_window") }
+    }
+}
+
+test "shortcut_keys changed in the settings menu applies while a session is open" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("shortcut-menu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.r#test.TempDir.join(dir, "settings.toml")?
+        std.sys.write_text(file, "")?
+
+        let down = named_key(ui.engine.HOST_KEY_DOWN)
+        let right = named_key(ui.engine.HOST_KEY_RIGHT)
+        let esc = named_key(ui.engine.HOST_KEY_ESCAPE)
+        let view = test_view(1u64, "b", brex.layout.TERMINAL, ["b"])
+        let shortcuts = brex.actions.Shortcuts.from_bindings([
+            brex.keys.Binding { keys: ["ctrl+,"], action: "client.settings.open" },
+            brex.keys.Binding { keys: ["ctrl+shift+t"], action: "client.tab.new" },
+        ])
+        let options = TerminalSessionOptions {
+            view: view.clone(),
+            window: (300.0, 160.0),
+            target: test_reply(view),
+            events: [
+                settings_key(),
+                down, down, down, down, down, down, down, down, down, down,
+                right,
+                esc,
+            ],
+            gone_after: "never",
+            settings: .Some(file.clone()),
+        }
+
+        let (_, seen) = run_terminal_session_with(move options, mut shortcuts)?
+
+        assert std.sys.Fs.read_text(file)? == "shortcut_keys = \"alt\"\n"
+        assert seen.any { request => request.starts_with("client.keymap") && request.contains("\"alt+t\"") }
+
+        let cs = brex.keys.Mods { super: false, shift: true, alt: false, ctrl: true }
+        let alt = brex.keys.Mods { super: false, shift: false, alt: true, ctrl: false }
+        let t: u8 = 't'
+        assert shortcuts.feed(brex.keys.event_to_bindings(key_host(cs.host_bits(), t))) is .Forward { .. }
+        let .Run { action, .. } = shortcuts.feed(brex.keys.event_to_bindings(key_host(alt.host_bits(), t))) else { assert false; return }
+        assert action == "client.tab.new"
     }
 }
 
