@@ -124,11 +124,12 @@ shows in every open brex window within about a second.
 | `dim_splits` | `true` dims the other splits | `true` |
 | `split_headers` | `true` shows headers beside other splits, and on hover | `true` |
 | `animations` | `true` glides splits to their places as they open, close or zoom, slides tabs to theirs when their order or number changes or the bar scrolls to the active one, fades the highlight to the focused one, bounces the icon of a tab whose program waits for you or failed, scrolls a pane smoothly with the wheel or, on Wayland, a touchpad, where a flick keeps it moving, and glides a pane's cursor to its new cell; with `false` the cursor jumps there | `true` |
-| `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"never"` |
+| `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"automatic"` |
 | `last_tab` | `"close_session"` removes a session that runs out of tabs, `"keep_session"` gives it a new one | `"close_session"` |
 | `icons` | a folder of your own PNG icons for programs; a `~` at its start is your home; only the file sets it | `""` |
 
-`"automatic"` asks when a program other than the shell runs in what would close. A shell
+`"automatic"` asks when a program other than the shell runs in what would close. The question names
+the programs that would end, and the tab when a whole tab would close. A shell
 running a script or a `-c` command counts as one too: brex reads that from `/proc`, so it only
 tells on Linux, with the Rex server on the same machine. A terminal whose program brex doesn't
 know yet counts as running one. The question takes Enter for the

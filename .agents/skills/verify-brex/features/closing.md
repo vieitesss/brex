@@ -2,13 +2,13 @@
 
 What a close does is set in brex's settings file: whether brex asks first, and what happens when a
 session runs out of tabs. The question is a panel over the dimmed session with what would close
-("Close tab?" or "Close split?"), up to three running programs and how many more, and "Cancel" and
+("Close tab NAME?" or "Close split?"), up to three running programs and how many more, and "Cancel" and
 "Close".
 
 ## Sub-features
 
-- `confirm-never`, the default, closes at once.
-- `confirm-automatic` asks when a program other than a shell runs in what would close, a shell
+- `confirm-never` closes at once.
+- `confirm-automatic`, the default, asks when a program other than a shell runs in what would close, a shell
   runs a script or a `-c` command there (read from `/proc`), or brex doesn't know yet what runs
   there. A shell at its prompt, nested ones included, closes at once.
 - `confirm-always` asks every time.
