@@ -68,6 +68,8 @@ priv enum Target {
     None,
     Name,
     Tab { index: u64 },
+    /// The cross of the tab under the pointer.
+    Cross { index: u64 },
     Plus,
 }
 
@@ -97,6 +99,8 @@ priv enum Drag {
     /// Not yet moved far enough to be more than a click.
     Pressed(Press),
     Moving { press: Press, scroll_at: Option<u64> },
+    /// The press was on the cross of this tab: it never moves the tab.
+    Cross(str),
     /// Escape, or the tab going away, ended it; the button is still down.
     Cancelled,
 }
@@ -107,6 +111,8 @@ pub enum PointerResult {
     /// An event while a press on a tab is held, and where a release moved the tab to.
     Dragged { redraw: bool, dropped: Option<Move> },
     Moved { redraw: bool },
+    /// A tab's cross was clicked: close that tab.
+    Close(str),
     Pressed { redraw: bool, clicked: Option<Clicked> },
 }
 
@@ -285,7 +291,7 @@ pub fn hit(m: Metrics, x: f32, y: f32) -> Target {
 
 priv fn Target.tab(t: Target) -> Option<u64> {
     match t {
-        .Tab { index } => .Some(index),
+        .Tab { index } | .Cross { index } => .Some(index),
         _ => .None,
     }
 }
@@ -297,7 +303,7 @@ priv fn State.metrics(s: State) -> Metrics {
 /// The tab the pointer is on and where its left edge is, unless a tab is being dragged.
 pub fn State.resting_tab(s: State) -> Option<(str, f32)> {
     if State.dragging(s) { return .None }
-    let .Tab { index } = State.hover(s) else { return .None }
+    let .Some(index) = Target.tab(State.hover(s)) else { return .None }
     let m = State.metrics(s)
     let left = m.strip_x + (index - m.first).to_f32() * m.tab_w
     .Some((s.tabs[index].window_id.clone(), left))
@@ -309,10 +315,14 @@ pub fn State.dots_time(s: State) -> u64 { s.dots_at }
 /// The tab, name, or plus under the pointer, if any.
 priv fn State.hover(s: State) -> Target {
     let m = State.metrics(s)
-    match s.pointer {
-        .Some((x, y)) => hit(m, x, y),
-        .None => .None,
-    }
+    let .Some((x, y)) = s.pointer else { return .None }
+    let target = hit(m, x, y)
+    let .Tab { index } = target else { return target }
+    let .Some(cross) = cross_rect(s.sizes, m.tab_w - s.sizes.tab_gap) else { return target }
+    let tab_x = x - m.strip_x - (index - m.first).to_f32() * m.tab_w
+    let tab_y = y - (s.sizes.bar_h - s.sizes.tab_h) / 2.0
+    let on_cross = tab_x >= cross.x && tab_x < cross.x + cross.w && tab_y >= cross.y && tab_y < cross.y + cross.h
+    if on_cross { .Cross { index } } else { target }
 }
 
 /// Sets what each tab is called and what runs in it, saying whether drawing is needed. It
@@ -705,6 +715,9 @@ priv fn State.drop_tab(mut s: State) -> Option<Move> {
 /// Takes an event while a press on a tab is held. Only the left button moves or ends it.
 priv fn State.drag_pointer(mut s: State, kind: u32, button: ui.Button, x: f32, y: f32) -> PointerResult {
     let left = button is .Left
+    if kind == ui.engine.EV_UP && left && s.drag.clone() is .Some(.Cross(pressed)) {
+        return State.release_cross(mut s, pressed, x, y)
+    }
     if kind == ui.engine.EV_UP && left {
         s.pointer = .Some((x, y))
         let was_moving = State.dragging(s)
@@ -753,6 +766,10 @@ priv fn State.take_pointer(mut s: State, kind: u32, button: ui.Button, x: f32, y
         let clicked: Option<Clicked> = match target {
             .Plus => .Some(Clicked.Plus),
             .Name => .Some(Clicked.Name),
+            .Cross { index } => {
+                s.drag = .Some(Drag.Cross(s.tabs[index].window_id.clone()))
+                .None
+            }
             .Tab { index } => {
                 State.press_tab(mut s, index, x)
                 let tab = s.tabs[index]
@@ -763,6 +780,16 @@ priv fn State.take_pointer(mut s: State, kind: u32, button: ui.Button, x: f32, y
         return .Pressed { redraw, clicked }
     }
     .Moved { redraw }
+}
+
+/// Ends a press on the cross of the tab `pressed`, which closes it if let go on that cross.
+priv fn State.release_cross(mut s: State, pressed: str, x: f32, y: f32) -> PointerResult {
+    let was = State.hover(s)
+    s.pointer = .Some((x, y))
+    s.drag = .None
+    let now = State.hover(s)
+    if now is .Cross { index } && s.tabs[index].window_id == pressed { return .Close(pressed.clone()) }
+    .Dragged { redraw: was != now, dropped: .None }
 }
 
 priv fn State.press_tab(mut s: State, index: u64, x: f32) {
@@ -1094,7 +1121,12 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
                         } else {
                             .Plain
                         }
-                        draw_tab(State.named(state, tab), state.pictures, m.strip_x + span.x, look, sizes, span.w, State.lift(state, tab), styles, colors, p, mut v)
+                        let cross: Option<ui.StyleId> = if Target.tab(hovered) == .Some(ix) {
+                            .Some(cross_style(tab.active, hovered is .Cross { .. }, p, mut v))
+                        } else {
+                            .None
+                        }
+                        draw_tab(State.named(state, tab), state.pictures, m.strip_x + span.x, look, cross, sizes, span.w, State.lift(state, tab), styles, colors, p, mut v)
                         v.spacer("brex_tab_space", ui.Sizing.Fixed { pt: sizes.tab_gap }, ui.Sizing.Fill)
                     }
                 })
@@ -1106,17 +1138,37 @@ priv fn draw_tabs<Msg>(state: State, colors: brex.theme.Colors, p: Palette, font
                 v.spacer("brex_tab_before", ui.Sizing.Fixed { pt: left }, ui.Sizing.Fill)
                 v.row("brex_tab_dragged", ui.Box { w: ui.Sizing.Fixed { pt: m.tab_w }, h: ui.Sizing.Fill }, { mut v =>
                     // It looks like the active one, whose fill hides the tabs under it.
-                    draw_tab(State.named(state, state.tabs[home]), state.pictures, m.strip_x + left, .Active, sizes, m.tab_w, State.lift(state, state.tabs[home]), styles, colors, p, mut v)
+                    draw_tab(State.named(state, state.tabs[home]), state.pictures, m.strip_x + left, .Active, .None, sizes, m.tab_w, State.lift(state, state.tabs[home]), styles, colors, p, mut v)
                 })
             })
         }
     })
 }
 
+/// The fill of the cross on the tab under the pointer: none until the pointer is on it.
+priv fn cross_style<Msg>(active: bool, on: bool, p: Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    if !on { return v.style(ui.Style.plain()) }
+    let behind = if active { p.active } else { p.hover }
+    v.style(ui.Style.plain().with_bg(brex.header.hover_fill(behind, p.fg)))
+}
+
+/// The room kept at a tab's right end for its status mark.
+priv fn status_room(sizes: brex.look.Sizes) -> f32 { sizes.badge_gap + sizes.status }
+
+/// Where the cross goes in a tab `width` points wide, from the tab's top left corner: before the
+/// room for the status mark. A tab too narrow to hold it beside the icon has none.
+priv fn cross_rect(sizes: brex.look.Sizes, width: f32) -> Option<ui.Rect> {
+    let side = sizes.badge
+    let x = width - sizes.tab_pad - status_room(sizes) - side
+    if x < sizes.tab_pad + sizes.badge + sizes.badge_gap { return .None }
+    .Some(ui.Rect.new(x, (sizes.tab_h - side) / 2.0, side, side))
+}
+
 /// Draws one tab in a slot `slot_w` wide that starts `slot_x` points into the window: its program's icon, its name, and its status mark at
-/// the end, in the room that is kept for it. The icon is drawn `lift` points above its rest.
-priv fn draw_tab<Msg>(named: brex.names.Named, pictures: brex.pictures.Shown, slot_x: f32, look: Look, sizes: brex.look.Sizes, slot_w: f32,
-    lift: f32, styles: TabStyles, colors: brex.theme.Colors, p: Palette, mut v: ui.View<Msg>) {
+/// the end, in the room that is kept for it. The icon is drawn `lift` points above its rest. A cross,
+/// filled as `cross` says, is drawn before that room when given.
+priv fn draw_tab<Msg>(named: brex.names.Named, pictures: brex.pictures.Shown, slot_x: f32, look: Look, cross: Option<ui.StyleId>,
+    sizes: brex.look.Sizes, slot_w: f32, lift: f32, styles: TabStyles, colors: brex.theme.Colors, p: Palette, mut v: ui.View<Msg>) {
     let width = std.num.max(0.0, slot_w - sizes.tab_gap)
     let (style, names) = match look {
         .Active => (styles.active, styles.active_names),
@@ -1149,12 +1201,26 @@ priv fn draw_tab<Msg>(named: brex.names.Named, pictures: brex.pictures.Shown, sl
         })
         v.spacer("brex_tab_icon_gap", ui.Sizing.Fixed { pt: sizes.badge_gap }, ui.Sizing.Fill)
 
-        let status_room = sizes.badge_gap + sizes.status
+        let close: Option<ui.Rect> = if cross is .Some(_) { cross_rect(sizes, width) } else { .None }
+        let close_w = if close is .Some(at) { sizes.badge_gap + at.w } else { 0.0 }
         let inner = std.num.max(0.0,
-            width - sizes.tab_pad * 2.0 - sizes.badge - sizes.badge_gap - status_room)
+            width - sizes.tab_pad * 2.0 - sizes.badge - sizes.badge_gap - status_room(sizes) - close_w)
         let (name, folder) = fit_name(mut v, named.name, inner, styles.font, styles.font)
         v.text("brex_tab_label", name, names.name)
         if folder is .Some(folder) { v.text("brex_tab_folder", folder, names.folder) }
+
+        if close is .Some(at) && cross is .Some(style) {
+            let square = ui.Box {
+                style,
+                w: ui.Sizing.Fixed { pt: at.w },
+                h: ui.Sizing.Fixed { pt: at.h },
+            }
+            v.spacer("brex_tab_cross_lead", ui.Sizing.Fill, ui.Sizing.Fill)
+            v.row("brex_tab_cross", square, { mut v =>
+                brex.icons.draw_button(brex.header.Button.Close, at.w, p.quiet_fg, mut v)
+            })
+            v.spacer("brex_tab_cross_trail", ui.Sizing.Fixed { pt: status_room(sizes) }, ui.Sizing.Fill)
+        }
     })
 }
 
@@ -1503,7 +1569,7 @@ test "clicks report the tab window id, plus, or name in bar terms" {
         let bar = bar_for(view, 300.0, name_text_w)
         let m = layout_named(6u64, 300.0, 0u64, name_text_w, SIZES)
 
-        let on_tab = State.pointer_event(mut bar, ui.engine.EV_DOWN, left, m.strip_x + m.tab_w * 1.5, y, 0u64, true)
+        let on_tab = State.pointer_event(mut bar, ui.engine.EV_DOWN, left, m.strip_x + m.tab_w * 1.25, y, 0u64, true)
         match on_tab {
             .Pressed { redraw, clicked } => {
                 assert redraw
@@ -1552,9 +1618,9 @@ test "clicks on a scrolled tab strip give the id of the tab drawn there" {
         assert m.tab_w * 4.0 > m.visible_w
 
         let xs: [f32; 4] = [
-            m.strip_x + m.tab_w * 0.5,
-            m.strip_x + m.tab_w * 1.5,
-            m.strip_x + m.tab_w * 2.5,
+            m.strip_x + m.tab_w * 0.25,
+            m.strip_x + m.tab_w * 1.25,
+            m.strip_x + m.tab_w * 2.25,
             m.strip_x + (m.tab_w * 3.0 + m.visible_w) / 2.0,
         ]
         for n in 0u64..4u64 {
@@ -2183,14 +2249,14 @@ test "a drag goes on through other clients' changes, unless its tab is closed" {
     let .Some(moved) = left_at(mut bar, ui.engine.EV_UP, 220.0) else { assert false; return }
     assert moved.window_id == "w1" && (moved.before ?? "") == "w3"
 
-    drag_to(mut bar, 36.0, 200.0)
+    drag_to(mut bar, 20.0, 184.0)
     let _ = State.update(mut bar, view_of_ids(.Some("w1"), ["w1", "w2"]), 0u64, true)
     assert !State.dragging(bar)
     assert left_at(mut bar, ui.engine.EV_UP, 200.0) is .None
     assert ids_of(bar) == "w1 w2 "
 
     // A press that has not moved yet goes with its tab too.
-    let _ = left_at(mut bar, ui.engine.EV_DOWN, 36.0)
+    let _ = left_at(mut bar, ui.engine.EV_DOWN, 20.0)
     let _ = State.update(mut bar, view_of_ids(.Some("w2"), ["w2"]), 0u64, true)
     let _ = left_at(mut bar, ui.engine.EV_MOVE, 100.0)
     assert !State.dragging(bar)
@@ -2201,7 +2267,7 @@ test "the strip scrolls a tab at a time under a tab held near an end" {
     let visible = State.metrics(bar).visible_w
     assert State.wait_ms(bar, 0u64) is .None
 
-    drag_to(mut bar, 36.0, visible - EDGE_W, 0u64, false) // passed tabs' slides would ask for frames of their own
+    drag_to(mut bar, 20.0, visible - EDGE_W, 0u64, false) // passed tabs' slides would ask for frames of their own
     assert !State.tick(mut bar, 1_000u64)
     assert State.wait_ms(bar, 1_000u64) == .Some(250u64)
     assert !State.tick(mut bar, 1_000u64 + SCROLL_STEP_NS - 1u64)
@@ -2244,7 +2310,7 @@ test "when to scroll depends on how near an end the pointer is and what is left 
 test "the strip does not jump to the active tab under a drag" {
     let labels = ["0", "1", "2", "3", "4", "5"]
     let bar = bar_for(view_of(.Some(0u64), labels), 300.0, 0.0)
-    drag_to(mut bar, 36.0, 100.0)
+    drag_to(mut bar, 20.0, 100.0)
     let _ = State.update(mut bar, view_of(.Some(5u64), labels), 0u64, true)
     assert bar.first == 0u64
     let _ = State.resize(mut bar, 301.0)
@@ -2441,7 +2507,7 @@ test "the wheel and a tab held at an end scroll at once, ending a slide under wa
         assert s.slide is .None
 
         let held = bar_for(view_of_ids(.Some("a"), ids), 400.0, 0.0)
-        drag_to(mut held, 36.0, 360.0, test_ms(0u64))
+        drag_to(mut held, 20.0, 360.0, test_ms(0u64))
         let _ = State.tick(mut held, test_ms(1_000u64))
         let _ = State.tick(mut held, test_ms(1_300u64))
         assert held.first == 1u64
@@ -2567,6 +2633,8 @@ priv struct Drawn {
     tabs: Vec<ui.Rect>,
     icons: Vec<ui.Rect>,
     labels: Vec<ui.Rect>,
+    /// The crosses drawn, by place.
+    crosses: Vec<ui.Rect>,
 }
 
 /// Draws the bar as on screen, in a window `width` points wide.
@@ -2589,7 +2657,7 @@ priv fn drawn(state: State, width: f32, colors: brex.theme.Colors) -> Drawn need
     fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
     ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
 
-    let out = Drawn { texts: [], quads: [], session: [], tabs: [], icons: [], labels: [] }
+    let out = Drawn { texts: [], quads: [], session: [], tabs: [], icons: [], labels: [], crosses: [] }
     let bytes = scene.slab.v.decl.bytes.view_of()
     for run in fb.runs {
         let from = run.byte_off.to_u64()
@@ -2612,6 +2680,7 @@ priv fn drawn(state: State, width: f32, colors: brex.theme.Colors) -> Drawn need
         out.tabs.push(r)
         if scene.rect_of(tab.child("brex_tab_hop").child("brex_icon")) is .Some(icon) { out.icons.push(icon) }
         if scene.rect_of(tab.child("brex_tab_label")) is .Some(label) { out.labels.push(label) }
+        if scene.rect_of(tab.child("brex_tab_cross")) is .Some(cross) { out.crosses.push(cross) }
     }
     out
 }
@@ -3071,6 +3140,191 @@ test "the session's name is bold, after an icon" {
         assert out.session[1u64].x == 11.0 + 16.0 + 5.0
         assert (out.session[1u64].w - name_w).abs() < 1.0
         assert NAME_FACE == ui.FACE_BOLD && out.texts.contains("dev")
+    }
+}
+
+/// Moves the pointer to `x` on the bar.
+priv fn point_at(mut s: State, x: f32) {
+    let _ = State.pointer_event(mut s, ui.engine.EV_MOVE, left_button(), x, HEIGHT / 2.0, 0u64, true)
+}
+
+test "the tab under the pointer has a cross at its end, and no other does" {
+    provide { ui.WindowHost } {
+        let sizes = brex.look.sizes(brex.look.DEFAULT)
+        let bar = four_tabs()
+        assert drawn(bar, 400.0, brex.rex.test_tabbar_colors()).crosses.len() == 0u64
+
+        // The first tab is the active one.
+        for (place, x) in [(0u64, 46.0f32), (2u64, 230.0)] {
+            point_at(mut bar, x)
+            let out = drawn(bar, 400.0, brex.rex.test_tabbar_colors())
+            assert out.crosses.len() == 1u64
+            let cross = out.crosses[0u64]
+            let tab = out.tabs[place]
+            assert cross.x >= tab.x && cross.x + cross.w == tab.x + tab.w - sizes.tab_pad - sizes.status - sizes.badge_gap
+        }
+    }
+}
+
+/// The middle of the cross drawn in a bar 400 points wide, from the window's left edge.
+priv fn cross_middle(s: State) -> f32 needs { ui.WindowHost } {
+    let cross = drawn(s, 400.0, brex.rex.test_tabbar_colors()).crosses[0u64]
+    cross.x + cross.w / 2.0
+}
+
+test "a click on a tab's cross closes it, active or not, and selects nothing" {
+    provide { ui.WindowHost } {
+        // The first tab is the active one.
+        for (id, over) in [("w0", 46.0f32), ("w2", 230.0)] {
+            let bar = four_tabs()
+            point_at(mut bar, over)
+            let x = cross_middle(bar)
+            let press = State.pointer_event(mut bar, ui.engine.EV_DOWN, left_button(), x, HEIGHT / 2.0, 0u64, true)
+            assert press is .Pressed { clicked: .None, .. }
+            assert State.resting_tab(bar) is .Some(_)
+
+            let release = State.pointer_event(mut bar, ui.engine.EV_UP, left_button(), x, HEIGHT / 2.0, 0u64, true)
+            match release {
+                .Close(window_id) => assert window_id == id,
+                _ => assert false,
+            }
+            assert !State.holds_tab(bar)
+        }
+    }
+}
+
+test "a press on the cross never drags, and a release off it closes nothing" {
+    provide { ui.WindowHost } {
+        let bar = four_tabs()
+        point_at(mut bar, 230.0)
+        let x = cross_middle(bar)
+        // Off the cross but on its tab, and on another tab.
+        for off in [x - 40.0, 46.0f32] {
+            let _ = left_at(mut bar, ui.engine.EV_DOWN, x)
+            let _ = left_at(mut bar, ui.engine.EV_MOVE, off)
+            assert !State.dragging(bar)
+            let release = State.pointer_event(mut bar, ui.engine.EV_UP, left_button(), off, HEIGHT / 2.0, 0u64, true)
+            assert release is .Dragged { dropped: .None, .. }
+            assert !State.holds_tab(bar)
+        }
+
+        // Pressed beside the cross and let go on it: a click on the tab.
+        let _ = left_at(mut bar, ui.engine.EV_DOWN, x - 40.0)
+        assert State.pointer_event(mut bar, ui.engine.EV_UP, left_button(), x, HEIGHT / 2.0, 0u64, true) is .Dragged { .. }
+    }
+}
+
+test "a press on one tab's cross let go on another tab's cross closes nothing" {
+    provide { ui.WindowHost } {
+        let bar = four_tabs()
+        point_at(mut bar, 46.0)
+        let other = cross_middle(bar)
+        point_at(mut bar, 230.0)
+        let pressed = cross_middle(bar)
+        let _ = left_at(mut bar, ui.engine.EV_DOWN, pressed)
+        let _ = left_at(mut bar, ui.engine.EV_MOVE, other)
+        assert State.hover(bar) is .Cross { index } && bar.tabs[index].window_id == "w0"
+        let release = State.pointer_event(mut bar, ui.engine.EV_UP, left_button(), other, HEIGHT / 2.0, 0u64, true)
+        assert release is .Dragged { dropped: .None, .. }
+        assert !State.holds_tab(bar)
+    }
+}
+
+test "a release on another tab's cross after a tab before it closes closes nothing" {
+    provide { ui.WindowHost } {
+        let bar = four_tabs()
+        point_at(mut bar, 230.0)
+        let x = cross_middle(bar)
+        let _ = left_at(mut bar, ui.engine.EV_DOWN, x)
+
+        update_after(mut bar, 0u64, .Some("w2"), ["w1", "w2", "w3", "w4"])
+        let _ = slid(mut bar, 200u64)
+        assert State.hover(bar) is .Cross { index } && bar.tabs[index].window_id == "w3"
+        let release = State.pointer_event(mut bar, ui.engine.EV_UP, left_button(), x, HEIGHT / 2.0, 200u64, true)
+        assert release is .Dragged { dropped: .None, .. }
+        assert !State.holds_tab(bar)
+    }
+}
+
+test "a release on another tab's cross after the pressed tab closes closes nothing" {
+    provide { ui.WindowHost } {
+        let bar = four_tabs()
+        point_at(mut bar, 230.0)
+        let x = cross_middle(bar)
+        let _ = left_at(mut bar, ui.engine.EV_DOWN, x)
+
+        update_after(mut bar, 0u64, .Some("w0"), ["w0", "w1", "w3", "w4"])
+        let _ = slid(mut bar, 200u64)
+        assert State.hover(bar) is .Cross { index } && bar.tabs[index].window_id == "w3"
+        let release = State.pointer_event(mut bar, ui.engine.EV_UP, left_button(), x, HEIGHT / 2.0, 200u64, true)
+        assert release is .Dragged { dropped: .None, .. }
+        assert !State.holds_tab(bar)
+    }
+}
+
+test "the cross is tinted under the pointer, and only then" {
+    provide { ui.WindowHost } {
+        let colors = brex.rex.test_tabbar_colors()
+        // The first tab is the active one.
+        for over in [46.0f32, 230.0] {
+            let bar = four_tabs()
+            point_at(mut bar, over)
+            let beside = drawn(bar, 400.0, colors.clone())
+            let cross = beside.crosses[0u64]
+            point_at(mut bar, cross.x + cross.w / 2.0)
+            let on = drawn(bar, 400.0, colors.clone())
+            assert !beside.quads.any { q => covers(q.0, cross) }
+            assert on.quads.any { q => covers(q.0, cross) }
+        }
+    }
+}
+
+test "the cross is hidden while a tab is dragged, and on a tab too narrow for it and the icon" {
+    provide { ui.WindowHost } {
+        let colors = brex.rex.test_tabbar_colors()
+        let dragged = four_tabs()
+        drag_to(mut dragged, 138.0, 230.0)
+        assert State.dragging(dragged)
+        assert drawn(dragged, 400.0, colors.clone()).crosses.len() == 0u64
+
+        for (min_tab_w, shown) in [(30.0f32, 0u64), (90.0, 1u64)] {
+            let narrow = State.new()
+            narrow.sizes = brex.look.Sizes { min_tab_w, ..SIZES }
+            let _ = State.resize(mut narrow, 200.0)
+            let _ = State.update(mut narrow, view_of(.Some(0u64), ["0", "1", "2", "3"]), 0u64, true)
+            point_at(mut narrow, 10.0)
+            assert drawn(narrow, 200.0, colors.clone()).crosses.len() == shown
+        }
+    }
+}
+
+test "a long name is cut shorter for the cross, and the tab, icon and mark stay, in both densities" {
+    provide { ui.WindowHost } {
+        for density in [brex.look.Density.Compact, .Comfortable] {
+            let colors = brex.rex.test_tabbar_colors()
+            let bar = marked(density, brex.names.Mark.Blocked)
+            let long = "a very long title that would not fit in any tab of the bar"
+            let _ = State.set_tab_names(mut bar, [brex.names.Named {
+                status: .Some(brex.names.Mark.Blocked),
+                ..running("w0", long, "vim")
+            }])
+            let before = drawn(bar, 600.0, colors.clone())
+            let accent = ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+            let marks = mark_quads(bar, accent)
+            point_at(mut bar, before.tabs[0u64].x + 10.0)
+            let after = drawn(bar, 600.0, colors.clone())
+
+            let cross = after.crosses[0u64]
+            assert after.tabs[0u64] == before.tabs[0u64]
+            assert after.icons[0u64] == before.icons[0u64]
+            let moved = mark_quads(bar, accent)
+            assert moved.len() == marks.len()
+            for n in 0u64..marks.len() {
+                assert moved[n].0[0u64] == marks[n].0[0u64] && moved[n].0[1u64] == marks[n].0[1u64]
+            }
+            assert after.labels[0u64].w < before.labels[0u64].w
+            assert after.labels[0u64].x + after.labels[0u64].w + bar.sizes.badge_gap <= cross.x
+        }
     }
 }
 

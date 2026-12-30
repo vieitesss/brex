@@ -49,6 +49,8 @@ pub enum Heard {
     FocusBlock(str),
     /// A tab was dragged to another place: tell Rex.
     MoveTab(brex.tabbar.Move),
+    /// A tab's cross was clicked: close that tab.
+    CloseTab(str),
     /// A block's header was used: do what it asks.
     Header(brex.header.Ask),
 }
@@ -63,6 +65,8 @@ priv enum Owner {
     Block,
     /// The tab bar, a dragged tab having just been let go in another place.
     Dropped(brex.tabbar.Move),
+    /// Close the tab whose cross was clicked.
+    Close(str),
 }
 
 pub fn Contents.new() -> Contents {
@@ -224,7 +228,13 @@ pub fn Contents.question(c: Contents, view: brex.rex.SessionView, move target: b
     if c.confirm_close is .Never { return .None }
     let programs = brex.names.Names.busy(c.names, target.terminals(view))
     if c.confirm_close is .Automatic && programs.is_empty() { return .None }
-    .Some(brex.confirm.Question.new(move target, move programs))
+    let tab: Option<str> = match target {
+        .Block(_) => .None,
+        .Tab(window_id) => brex.names.Names.tabs(c.names, view)
+            .find { named => named.window_id == window_id }
+            .map { move named => brex.names.TabName.text(named.name) },
+    }
+    .Some(brex.confirm.Question.new(move target, move programs, move tab))
 }
 
 /// Asks for a draw of everything, once a cover is gone.
@@ -390,6 +400,10 @@ priv fn owner(mut c: Contents, kind: u32, button: ui.Button, now: u64) -> Owner 
             if redraw { c.tabs_dirty = true }
             .Bar(clicked)
         }
+        .Close(window_id) => {
+            c.tabs_dirty = true
+            .Close(window_id.clone())
+        }
         .Moved { redraw } => {
             if redraw { c.tabs_dirty = true }
             let over_bar = kind == ui.engine.EV_MOVE && brex.tabbar.over(y, c.tabs_bar.sizes.bar_h)
@@ -420,6 +434,7 @@ priv fn handle_pointer(mut c: Contents, mut win: ui.Window, event: ui.engine.Hos
             .None => .Done,
         },
         .Dropped(moved) => .MoveTab(moved),
+        .Close(window_id) => .CloseTab(window_id.clone()),
         .Scrollbar => {
             brex.splits.Splits.move_scrollbar(mut c.splits, c.pointer)
             .Done
@@ -1422,6 +1437,32 @@ test "brex asks as confirm_close says, and automatic counts a shell as nothing t
         brex.contents.Contents.set_confirm_close(mut contents, .Always)
         for target in targets {
             assert brex.contents.Contents.question(contents, view, target.clone()) is .Some(_)
+        }
+    }
+}
+
+test "by default brex asks about a tab that runs a program, naming it, and not about a shell at its prompt" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let win = ui.Window.open(400.0, 160.0, "close-default", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let scene = ui.Scene.open<brex.window.Nothing>(64u64, 400.0, 160.0)
+        defer scene.close()
+        for (program, question) in [("zsh", Option<str>.None), ("vim", .Some("Close tab work?"))] {
+            let answer = told("", program)
+            let (c, server) = test_replies([ok(1, answer[0]), ok(2, answer[1]), ok(3, answer[2])])?
+            defer std.sys.Net.close_quiet(move server)
+            defer c.close()
+            c.watch("s")
+            let contents = contents_showing(mut win, test_terminal("b", (4, 12))?, (400.0, 160.0))
+            defer contents.close()
+            brex.contents.Contents.set_confirm_close(mut contents, brex.settings.Settings {}.confirm_close)
+            let view = test_view(1u64, "b", brex.layout.TERMINAL, ["b"])
+            let _ = brex.contents.Contents.follow(mut contents, view, mut win, (400.0, 160.0), 0u64)
+            brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
+            brex.contents.Contents.read_names(mut contents, mut c, "s", view, 0u64)?
+
+            let asked = brex.contents.Contents.question(contents, view, .Tab("w1"))
+            assert "${asked.map { move q => brex.confirm.Question.title(q) }}" == "$question"
         }
     }
 }

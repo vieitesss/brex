@@ -40,6 +40,9 @@ This puts brex in `~/.local`, with an entry for your app launcher. Set `BREX_PRE
 | `brex -s work` | the session `work` |
 | `brex -s work -w notes` | its tab `notes` |
 
+The tab under the pointer has a cross at its right end. Click it to close that tab, whether or not
+it is the one shown.
+
 brex adds these keys, which your Rex config can change:
 
 | Keys | Do |
