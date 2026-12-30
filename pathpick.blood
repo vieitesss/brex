@@ -26,10 +26,9 @@ priv const HIGHLIGHT: f32 = 0.35
 priv const SPACE: u64 = 0x20u64
 priv const DELETE: u64 = 0x7Fu64
 priv const LAST_CONTROL: u64 = 0x9Fu64
-/// The characters a shell reads as more than a name, wherever they are.
-priv const SPECIAL: str = " |&;<>()$`\\\"'*?[]{}!^"
-/// Those it reads so only when a word starts with them.
-priv const SPECIAL_FIRST: str = "~#="
+/// The characters a shell reads as more than a name, wherever they are. zsh reads `#` and `~`
+/// with its `EXTENDED_GLOB` option on.
+priv const SPECIAL: str = " |&;<>()$`\\\"'*?[]{}!^#~"
 
 /// An action of the menu.
 @derive(Copy, Eq)
@@ -324,8 +323,8 @@ pub fn typed_path(path: str, folder: Option<str>) -> Option<str> {
     // A program would read the name as an option.
     if text.starts_with("-") { text = "./$text" }
 
-    let first = "${text[0..std.text.decode_char(text, 0u64).len]}"
-    let special = SPECIAL_FIRST.contains(first)
+    // zsh reads a word that starts with `=` as a command's path.
+    let special = text.starts_with("=")
     for c in text.chars() {
         for other in SPECIAL.chars() {
             if c == other { special = true }
@@ -460,8 +459,8 @@ priv fn keep_panel(mut p: Paths, panel: Option<Panel>) {
 }
 
 /// Sizes the menu for `title` and puts it beside the path in `rects`.
-priv fn place_menu<Msg>(mut v: ui.View<Msg>, title: str, rects: Vec<brex.terminal.Rect>, font: ui.Font,
-    density: brex.look.Density, window: (f32, f32)) -> Panel {
+priv fn place_menu<Msg>(mut v: ui.View<Msg>, title: str, rects: Vec<brex.terminal.Rect>,
+    st: brex.picker.Styles, density: brex.look.Density, window: (f32, f32)) -> Panel {
     let sizes = brex.look.picker(density)
     let margin = sizes.field_margin
     let chrome = (margin + brex.look.BORDER) * 2.0
@@ -469,10 +468,10 @@ priv fn place_menu<Msg>(mut v: ui.View<Msg>, title: str, rects: Vec<brex.termina
     let key_w: f32 = 0.0
     let name_w: f32 = 0.0
     for action in ACTIONS {
-        key_w = std.num.max(key_w, v.measure_text(key_of(action), font))
-        name_w = std.num.max(name_w, v.measure_text(name_of(action), font))
+        key_w = std.num.max(key_w, v.measure_text(key_of(action), st.font))
+        name_w = std.num.max(name_w, v.measure_text(name_of(action), st.font))
     }
-    let widest = std.num.max(v.measure_text(title, font), key_w + margin + name_w)
+    let widest = std.num.max(v.measure_text(title, st.name_font), key_w + margin + name_w)
     let width = std.num.min(std.f32.ceil(widest) + chrome, window.0)
 
     // In a window too low for it, the lines close up.
@@ -496,7 +495,7 @@ priv fn draw_menu<Msg>(label: Label, colors: brex.theme.Colors, density: brex.lo
     let plain = v.style(ui.Style.plain())
 
     let title = match label.line { .Some(line) => "${label.path}:$line", .None => label.path.clone() }
-    let panel = place_menu(mut v, title, label.rects, st.font, density, window)
+    let panel = place_menu(mut v, title, label.rects, st, density, window)
     let rect = panel.rect
     let inner_w = rect.w - brex.look.BORDER * 2.0
     let text_w = inner_w - panel.margin * 2.0
@@ -506,7 +505,7 @@ priv fn draw_menu<Msg>(label: Label, colors: brex.theme.Colors, density: brex.lo
         v.col("brex_path_menu", outer, { mut v =>
             v.spacer("brex_path_menu_top", ui.Sizing.Fixed { pt: inner_w }, ui.Sizing.Fixed { pt: panel.margin })
             v.row("brex_path_menu_title", menu_line(panel.line_h, panel.margin), { mut v =>
-                v.text("brex_path_menu_path", fit_middle(mut v, title, text_w, st.font), st.name)
+                v.text("brex_path_menu_path", fit_middle(mut v, title, text_w, st.name_font), st.name)
             })
             for i in 0u64..ACTIONS.len() {
                 v.col_at("brex_path_menu_row", i, sized(inner_w, panel.row_h, plain), { mut v =>
@@ -611,7 +610,7 @@ priv fn draw_message<Msg>(message: str, colors: brex.theme.Colors, width: f32, m
     let st = brex.picker.styles(p, brex.terminal.FONT_SIZE, mut v)
     let (_, panel) = brex.picker.frame_styles(true, p, mut v)
     let sizes = brex.look.picker(.Compact)
-    let text_w = v.measure_text(message, st.font)
+    let text_w = v.measure_text(message, st.name_font)
     let box_w = text_w + sizes.field_margin * 2.0 + brex.look.BORDER * 2.0
 
     v.col("brex_path_message_at", at((width - box_w) / 2.0, sizes.row_h * MESSAGE_ROWS_DOWN), { mut v =>
@@ -652,13 +651,13 @@ test "past 676 paths, the lowest on screen get the labels" {
 }
 
 test "a path is quoted only for what a shell would read as more than its name" {
-    let plain = ["/p/a-b_c.d+e,f%g:h@i", "/p/a~b#c=d", "/p/ñ…"]
+    let plain = ["/p/a-b_c.d+e,f%g:h@i", "/p/c=d", "/p/ñ…"]
     for path in plain { assert typed_path(path, .None) == .Some(path.clone()) }
     for name in ["a b", "a;b", "a&b", "a|b", "a<b", "a>b", "a(b)", "a$$b", "a`b", "a\\b", "a\"b", "a*b", "a?b", "a[b]",
-        "a{b}", "a!b", "a^b"] {
+        "a{b}", "a!b", "a^b", "a#b", "a~b"] {
         assert typed_path("/p/$name", .None) == .Some("'/p/$name'")
     }
-    // At the start of a word, so only a relative path can have them there.
+    // Only a relative path can have them at its start.
     for name in ["~a", "#a", "=a"] { assert typed_path("/p/$name", .Some("/p")) == .Some("'$name'") }
     assert typed_path("/p/it's", .None) == .Some("'/p/it'\\''s'")
 }

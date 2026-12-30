@@ -33,7 +33,8 @@ Preconditions: the README's baseline, then `$d open -s alpha`.
     $d shot labels
     $d key s                             # choose a label: its menu opens
     $d shot menu
-    $d key i                             # or y, or I for Shift+I; a row can be clicked too
+    $d key i                             # or y; a row can be clicked too
+    # Shift+I instead of i: $d key -M shift -k I -m shift
     $d shot inserted
 
 - **Copy.** After `y`, read the clipboard with `wl-paste` inside the hidden sway.
