@@ -25,6 +25,12 @@ priv const HIGHLIGHT: f32 = 0.35
 /// An action of the menu.
 @derive(Copy, Eq)
 pub enum Action {
+    /// Edit in nvim, in a new tab.
+    Edit,
+    /// Open in the desktop's default app.
+    Open,
+    /// A shell in a new tab, in the folder or in the file's folder.
+    ShellHere,
     Copy,
     Insert,
     /// Insert, relative to the focused block's folder.
@@ -40,11 +46,22 @@ priv struct Row {
 }
 
 /// The menu's rows, top to bottom.
-priv const ROWS: [Row; 3] = [
+priv const ROWS: [Row; 6] = [
+    Row { action: .Edit, key: "e", shift: false, name: "Edit" },
+    Row { action: .Open, key: "o", shift: false, name: "Open" },
+    Row { action: .ShellHere, key: "s", shift: false, name: "Shell here" },
     Row { action: .Copy, key: "y", shift: false, name: "Copy" },
     Row { action: .Insert, key: "i", shift: false, name: "Insert" },
     Row { action: .InsertRelative, key: "i", shift: true, name: "Insert relative" },
 ]
+
+/// What marks the row that Enter runs.
+priv const ENTER_MARK: str = "⏎"
+
+/// What Enter does to a path: a file is edited, and a folder gets a shell.
+priv fn usual(folder: bool) -> Action {
+    if folder { .ShellHere } else { .Edit }
+}
 
 /// The key of `row` as the menu shows it.
 priv fn shown_key(row: Row) -> str {
@@ -55,8 +72,8 @@ priv fn shown_key(row: Row) -> str {
 pub enum Fed {
     Stay,
     Cancel,
-    /// Do `action` to the path, absolute and without its line number.
-    Run { action: Action, path: str },
+    /// Do `action` to the path, absolute, at `line` when it was printed with one.
+    Run { action: Action, path: str, line: Option<u64>, folder: bool },
 }
 
 /// A path that can be chosen: what to type, and where it is drawn.
@@ -67,6 +84,7 @@ priv struct Label {
     cells: brex.terminal.CellGrid,
     path: str,
     line: Option<u64>,
+    folder: bool,
 }
 
 /// Where the menu and its parts are, for drawing it and for clicks on it.
@@ -113,6 +131,7 @@ priv struct Candidate {
     cells: brex.terminal.CellGrid,
     path: str,
     line: Option<u64>,
+    folder: bool,
 }
 
 /// Whether the labels, the menu or a message shows.
@@ -138,6 +157,7 @@ pub fn Paths.open(mut p: Paths, move screens: Vec<brex.splits.Screen>, folders: 
                 cells: screen.place.cells,
                 path: path.path.clone(),
                 line: path.line,
+                folder: path.folder,
             })
         }
         places.push(screen.place.clone())
@@ -182,6 +202,7 @@ priv fn label(move found: Vec<Candidate>) -> Vec<Label> {
             cells: kept[i].cells,
             path: kept[i].path.clone(),
             line: kept[i].line,
+            folder: kept[i].folder,
         })
     }
     labels
@@ -264,6 +285,10 @@ pub fn Paths.feed(mut p: Paths, event: ui.engine.HostEvent) -> Fed {
     if event.kind == ui.engine.EV_KEY {
         if event.a == ui.engine.HOST_KEY_ESCAPE { return .Cancel }
         if event.a == ui.engine.HOST_KEY_BACKSPACE { erase(mut p) }
+        if event.a == ui.engine.HOST_KEY_ENTER && !chord && !held {
+            let .Menu { label, .. } = p.showing else { return .Stay }
+            return run(p, usual(label.folder))
+        }
         return .Stay
     }
     if event.kind != ui.engine.EV_TEXT || chord || held { return .Stay }
@@ -284,7 +309,7 @@ pub fn Paths.feed(mut p: Paths, event: ui.engine.HostEvent) -> Fed {
 
 priv fn run(p: Paths, action: Action) -> Fed {
     let .Menu { label, .. } = p.showing else { return .Stay }
-    .Run { action, path: label.path.clone() }
+    .Run { action, path: label.path.clone(), line: label.line, folder: label.folder }
 }
 
 priv fn click(p: Paths, event: ui.engine.HostEvent) -> Fed {
@@ -349,6 +374,7 @@ priv fn type_letter(mut p: Paths, letter: str) {
         cells: labels[i].cells,
         path: labels[i].path.clone(),
         line: labels[i].line,
+        folder: labels[i].folder,
     }
     p.showing = .Menu { label: move label, places: places.clone(), panel: .None }
     p.drawn_in = .None
@@ -429,7 +455,7 @@ priv fn keep_panel(mut p: Paths, panel: Option<Panel>) {
 
 /// Sizes the menu for `title` and puts it beside the path in `rects`.
 priv fn place_menu<Msg>(mut v: ui.View<Msg>, title: str, rects: Vec<brex.terminal.Rect>,
-    st: brex.picker.Styles, density: brex.look.Density, window: (f32, f32)) -> Panel {
+    st: brex.picker.Styles, density: brex.look.Density, window: (f32, f32), usual: Action) -> Panel {
     let sizes = brex.look.picker(density)
     let margin = sizes.field_margin
     let chrome = (margin + brex.look.BORDER) * 2.0
@@ -438,7 +464,8 @@ priv fn place_menu<Msg>(mut v: ui.View<Msg>, title: str, rects: Vec<brex.termina
     let name_w: f32 = 0.0
     for row in ROWS {
         key_w = std.num.max(key_w, v.measure_text(shown_key(row), st.font))
-        name_w = std.num.max(name_w, v.measure_text(row.name, st.font))
+        let mark_w = if row.action == usual { margin + v.measure_text(ENTER_MARK, st.font) } else { 0.0 }
+        name_w = std.num.max(name_w, v.measure_text(row.name, st.font) + mark_w)
     }
     let widest = std.num.max(v.measure_text(title, st.name_font), key_w + margin + name_w)
     let width = std.num.min(std.f32.ceil(widest) + chrome, window.0)
@@ -464,7 +491,8 @@ priv fn draw_menu<Msg>(label: Label, colors: brex.theme.Colors, density: brex.lo
     let plain = v.style(ui.Style.plain())
 
     let title = match label.line { .Some(line) => "${label.path}:$line", .None => label.path.clone() }
-    let panel = place_menu(mut v, title, label.rects, st, density, window)
+    let default = usual(label.folder)
+    let panel = place_menu(mut v, title, label.rects, st, density, window, default)
     let rect = panel.rect
     let inner_w = rect.w - brex.look.BORDER * 2.0
     let text_w = inner_w - panel.margin * 2.0
@@ -488,6 +516,16 @@ priv fn draw_menu<Msg>(label: Label, colors: brex.theme.Colors, density: brex.lo
                             v.text("brex_path_menu_key", shown_key(ROWS[i]), st.quiet)
                         })
                         v.text("brex_path_menu_name", ROWS[i].name, st.text)
+                        if ROWS[i].action == default {
+                            let mark = ui.Box {
+                                h: ui.Sizing.Fixed { pt: panel.row_h },
+                                align: ui.Align.Center,
+                                pad: ui.Insets { left: panel.margin },
+                            }
+                            v.row("brex_path_menu_enter_box", mark, { mut v =>
+                                v.text("brex_path_menu_enter", ENTER_MARK, st.quiet)
+                            })
+                        }
                     })
                 })
             }
@@ -605,7 +643,7 @@ priv fn sized(width: f32, height: f32, style: ui.StyleId) -> ui.Box {
 priv fn test_candidate(n: u64, row: u64) -> Candidate {
     let rect = brex.terminal.Rect { x: 0.0, y: row.to_f32(), width: 1.0, height: 1.0 }
     let cells = brex.terminal.CellGrid { pad_x: 0.0, pad_y: 0.0, w: 1.0, h: 1.0, size_pt: 1.0, face: 0u8 }
-    Candidate { key: "${n}", rects: [rect], cells, path: "/${n}", line: .None }
+    Candidate { key: "${n}", rects: [rect], cells, path: "/${n}", line: .None, folder: false }
 }
 
 test "past 676 paths, the lowest on screen get the labels" {
