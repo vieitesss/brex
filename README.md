@@ -21,11 +21,15 @@ session picker. Your Rex shortcuts work in it, and it follows your Omarchy theme
 
 ![A failing test in one split, and Claude Code's fix for it in the other](docs/assets/brex.png)
 
-| Switch or create sessions | Open any path on screen with a letter |
+| Open any path on screen: type its letter | then choose what to do with it |
 |---|---|
-| ![The session picker over a session](docs/assets/sessions.png) | ![Letters over the start of each path in two terminals](docs/assets/paths.png) |
-| **See from any tab when an agent is working** | **Change every setting in one panel** |
-| ![A tab running Claude Code, with three dots while it works](docs/assets/tab-working.png) | ![The settings panel on its Interface page](docs/assets/settings.png) |
+| ![Letters over the start of each path in two terminals](docs/assets/paths.png) | ![A menu beside the chosen path, with Edit, Open, Shell here, Copy and Insert](docs/assets/path-menu.png) |
+| **Switch or create sessions** | **Change every setting in one panel** |
+| ![The session picker over a session](docs/assets/sessions.png) | ![The settings panel on its Interface page](docs/assets/settings.png) |
+
+**See from any tab when an agent is working**
+
+![A tab running Claude Code, with three dots while it works](docs/assets/tab-working.png)
 
 </details>
 
