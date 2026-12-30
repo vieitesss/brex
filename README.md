@@ -66,7 +66,18 @@ The action is `client.paths.pick` ("Pick a Path") and has no key until you bind 
 rex.bind("ctrl+space>f", "client.paths.pick")
 ```
 
-Type a label to highlight its path. Escape, a click or the shortcut again cancels.
+Type a label to highlight its path and open a menu beside it. Press a key, or click its row:
+
+| Key | What it does |
+| --- | --- |
+| `y` | copies the absolute path |
+| `i` | inserts the absolute path into the focused split |
+| `Shift+I` | inserts it relative to the folder the focused split's program is in |
+
+Inserting works like a paste and never presses Enter. The path is quoted only when a shell needs it,
+and none of the three includes a line number.
+
+Escape, a click outside the menu or the shortcut again cancels.
 
 ## Settings
 
