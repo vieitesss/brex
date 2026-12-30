@@ -1,10 +1,12 @@
-/// A pane's view on its way. Places are rows above the live screen, and may fall between two.
+/// A pane's view, and its cursor, on their way. The view's places are rows above the live screen,
+/// and may fall between two.
 namespace brex.glide
 
 priv const NOTCH_NS: u64 = 120_000_000
 priv const SETTLE_NS: u64 = 100_000_000
 /// Fingers that have not moved the view for this long have left it.
 priv const STILL_NS: u64 = 100_000_000
+priv const CURSOR_NS: u64 = 80_000_000
 
 @derive(Copy)
 priv enum Way {
@@ -107,4 +109,87 @@ pub fn place(at: f64, cell_h: f32) -> (u64, f32) {
     let row = at.to_u64()
     let down = std.f32.floor((at - row.to_f64()).to_f32() * cell_h + 0.5)
     if down >= cell_h { (row + 1u64, 0.0) } else { (row, down) }
+}
+
+/// What a pane's cursor is on. It jumps, rather than glide, from one to another.
+@derive(Copy)
+pub struct Field {
+    pub rows: u64,
+    pub cols: u64,
+    pub width: f32,
+    pub height: f32,
+    pub cell_w: f32,
+    pub cell_h: f32,
+}
+
+/// A cursor on its way: how far from its cell it started, in points.
+@derive(Copy)
+priv struct Slide {
+    time: brex.motion.Timeline,
+    dx: f32,
+    dy: f32,
+}
+
+/// A pane's cursor as last drawn: its cell, and how far from it.
+pub struct Caret {
+    pub row: u64,
+    pub col: u64,
+    /// The line of text on its row, which changes when the text scrolls.
+    pub line: vt.RowId,
+    pub field: Field,
+    priv slide: Option<Slide> = .None,
+}
+
+/// A cursor resting on its cell.
+pub fn caret(row: u64, col: u64, line: vt.RowId, field: Field) -> Caret { Caret { row, col, line, field } }
+
+/// `next`, on its way from where `was` is drawn at `now`. With no `was`, or one on another field,
+/// it is there at once.
+pub fn follow(move was: Option<Caret>, move next: Caret, now: u64) -> Caret {
+    let .Some(c) = move was else { return next }
+    if !same_field(c.field, next.field) { return next }
+    if c.row == next.row && c.col == next.col {
+        let held = move c
+        held.line = next.line
+        Caret.advance(mut held, now)
+        return held
+    }
+
+    // From the clock rather than the last frame: moves faster than frames still get on.
+    let (dx, dy): (f32, f32) = if c.slide is .Some(s) { left_of(s, brex.motion.progress_at(s.time, now)) } else { (0.0, 0.0) }
+    let across = (c.col.to_i64() - next.col.to_i64()).to_f32() * next.field.cell_w
+    let down = (c.row.to_i64() - next.row.to_i64()).to_f32() * next.field.cell_h
+    let moving = move next
+    moving.slide = .Some(Slide { time: brex.motion.timeline(now, CURSOR_NS), dx: dx + across, dy: dy + down })
+    moving
+}
+
+priv fn same_field(a: Field, b: Field) -> bool {
+    a.rows == b.rows && a.cols == b.cols && a.width == b.width && a.height == b.height
+        && a.cell_w == b.cell_w && a.cell_h == b.cell_h
+}
+
+priv fn left_of(s: Slide, done: f32) -> (f32, f32) { (s.dx * (1.0 - done), s.dy * (1.0 - done)) }
+
+/// Moves on to the frame due at `now`, if one is.
+priv fn Caret.advance(mut c: Caret, now: u64) {
+    let .Some(s) = c.slide else { return }
+    // The timeline says when a frame is due; the caret has nothing else to mark.
+    let due = false
+    c.slide = match brex.motion.advance(mut due, s.time, now) {
+        .Some(time) => .Some(Slide { time, ..s }),
+        .None => .None,
+    }
+}
+
+/// How far right of and below its cell the frame draws it.
+pub fn Caret.shift(c: Caret) -> (f32, f32) {
+    if c.slide is .Some(s) { left_of(s, brex.motion.progress(s.time)) } else { (0.0f32, 0.0f32) }
+}
+
+pub fn Caret.moving(c: Caret) -> bool { c.slide is .Some(_) }
+
+/// How long the loop may wait before the next frame, while it moves.
+pub fn Caret.wait_ms(c: Caret, now: u64) -> Option<u64> {
+    if c.slide is .Some(s) { .Some(brex.motion.next_frame_ms(s.time, now)) } else { .None }
 }

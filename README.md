@@ -97,7 +97,7 @@ shows in every open brex window within about a second.
 | `highlight_split` | `true` draws an accent border on the focused split | `true` |
 | `dim_splits` | `true` dims the other splits | `true` |
 | `split_headers` | `true` shows headers beside other splits, and on hover | `true` |
-| `animations` | `true` glides splits to their places as they open, close or zoom, slides tabs to theirs when their order or number changes or the bar scrolls to the active one, fades the highlight to the focused one, bounces the icon of a tab whose program waits for you or failed, and scrolls a pane smoothly with the wheel or, on Wayland, a touchpad | `true` |
+| `animations` | `true` glides splits to their places as they open, close or zoom, slides tabs to theirs when their order or number changes or the bar scrolls to the active one, fades the highlight to the focused one, bounces the icon of a tab whose program waits for you or failed, scrolls a pane smoothly with the wheel or, on Wayland, a touchpad, and glides a pane's cursor to its new cell; with `false` the cursor jumps there | `true` |
 | `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"never"` |
 | `last_tab` | `"close_session"` removes a session that runs out of tabs, `"keep_session"` gives it a new one | `"close_session"` |
 | `icons` | a folder of your own PNG icons for programs; a `~` at its start is your home; only the file sets it | `""` |

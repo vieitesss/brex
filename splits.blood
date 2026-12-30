@@ -23,6 +23,8 @@ pub struct Animate {
     pub fade: bool = true,
     /// The blocks, to their places as a split opens, closes or zooms.
     pub glide: bool = true,
+    /// Not of the blocks: each pane's cursor, to its new cell, from this update on.
+    pub cursor: bool = false,
 }
 
 /// What a slot keeps when the active tab shows its block again.
@@ -90,6 +92,7 @@ pub struct Splits {
     priv read_cursor: u64 = 0,
     priv dirty: bool = false,
     priv laid_out: bool = false,
+    priv glides_cursor: bool = false,
     priv stream_epoch: u64 = 0,
     /// What runs in the terminals, for their headers.
     priv running: Vec<brex.names.Running> = [],
@@ -164,6 +167,7 @@ pub fn Splits.update(mut s: Splits, mut win: ui.Window, shown: brex.layout.Shown
     follow_focus(mut s, old_slots, next, now, animate.fade)
     let parks = follow_motion(mut s, old_slots, next, now, animate.glide)
     s.laid_out = true
+    s.glides_cursor = animate.cursor
 
     let empty = std.mem.replace(mut s.slots, move next)
     close_slots(move empty)
@@ -221,7 +225,8 @@ priv fn level(fade: Option<Fade>, shown: brex.layout.ShownBlock) -> f32 {
 
 /// Moves the fade and the movement on to `now`, asking for a frame when one is due.
 pub fn Splits.animate(mut s: Splits, now: u64) needs { std.sys.Net, std.sys.Random } {
-    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.animate(mut t, now))
+    let cursor = s.glides_cursor
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.animate(mut t, now, cursor))
 
     if std.mem.replace(mut s.fade, .None) is .Some(fade) {
         if brex.motion.advance(mut s.dirty, fade.time, now) is .Some(time) { s.fade = .Some(Fade { time, ..move fade }) }
@@ -3822,6 +3827,33 @@ test "a wheel over a block glides it while the block is shown, and ending animat
         // A block no longer shown asks for no frames.
         s.feed_event(mut win, test_splits_scroll_event(0, 640), (20.0, 60.0), 0u64, true)
         let _ = s.update(mut win, test_splits_shown([]), 0u64)
+        assert s.animation_wait_ms(0u64) is .None
+    }
+}
+
+test "an update says whether the cursors of the blocks glide, and ending animations puts them on their cells" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = ui.Window.open(300.0, 160.0, "splits-cursor", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let rect = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let block = test_splits_block("a", "a", true, true, rect)
+        let _ = s.update(mut win, test_splits_shown([block.clone()]), 0u64)
+        let (t, peer) = test_terminal_pair("a", (4, 12))?
+        defer std.sys.Net.close_quiet(move peer)
+        s.add(mut win, move t, 0u64)
+
+        let waits: [(bool, Option<u64>); 2] = [(false, Option.None), (true, .Some(16u64))]
+        for (cursor, wait) in waits {
+            let _ = s.update(mut win, test_splits_shown([block.clone()]), 0u64, brex.splits.Animate { cursor })
+            test_splits_feed_shown(mut s, "a", "\u{1b}[1;1H")
+            s.animate(0u64)
+            test_splits_feed_shown(mut s, "a", "\u{1b}[3;9H")
+            s.animate(0u64)
+            assert s.animation_wait_ms(0u64) == wait
+        }
+        s.end_animations()
         assert s.animation_wait_ms(0u64) is .None
     }
 }
