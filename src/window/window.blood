@@ -1381,6 +1381,7 @@ priv enum Taken {
     Pick,
     FocusBlock { block: str, event: ui.engine.HostEvent },
     MoveTab(brex.tabbar.Move),
+    CloseTab(str),
     Header(brex.header.Ask),
 }
 
@@ -1419,6 +1420,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
             .Pick => return Taken.Pick,
             .FocusBlock(block) => return Taken.FocusBlock { block, event: event.raw },
             .MoveTab(moved) => return Taken.MoveTab(moved),
+            .CloseTab(window_id) => return Taken.CloseTab(window_id),
             .Header(ask) => return Taken.Header(ask),
         }
         if quiet_swallows(mut i, event.raw, now) { continue }
@@ -1805,6 +1807,7 @@ fn drive_events(
             .MoveTab(moved) => {
                 brex.actions.tab_move(mut rex, live.state.session, moved)?
             }
+            .CloseTab(window_id) => brex.actions.Effect.Close(brex.confirm.Target.Tab(window_id.clone())),
             .Header(ask) => {
                 brex.actions.perform_on(mut rex, live.state.session, live.state.view, ask)?
             }
@@ -5295,6 +5298,77 @@ test "clicking a tab or + leaves terminal input unused" {
     }
 }
 
+
+test "a click on a tab's cross closes it through Rex, active or not, without selecting it" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        // Where each of the two tabs has its cross.
+        for (id, x) in [("w1", 103.0f32), ("w2", 239.0)] {
+            let view = tabs_view(1u64, "w1", ["w1", "w2"])
+            let bar = window_bar(view, 300.0, 0.0)
+            let (c, server) = test_replies([
+                ok(1, "{\"revision\":2}"),
+                ok(2, test_reply(tabs_view(2u64, "w1", ["w1"]))),
+            ])?
+            defer std.sys.Net.close_quiet(move server)
+            defer c.close()
+
+            let t = test_terminal("b1", (8, 20))?
+            let shortcuts = brex.actions.Shortcuts.from_bindings([])
+            let win = ui.Window.headless(.Dark)
+            defer win.close()
+            let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+            let state = brex.live.SessionState { path: "/work", session: "s", label: "dev", view, shown: "" }
+            let live = live_of_bar(mut win, move state, move t, (300.0, 160.0), move bar)
+            defer live.contents.close()
+
+            let input = brex.window.Input.new((300.0, 160.0))
+            let y = brex.tabbar.HEIGHT / 2.0
+            input.script([pointer_event(ui.engine.EV_DOWN, x, y), pointer_event(ui.engine.EV_UP, x, y)])
+            let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+
+            expect_sent(server, "session.close_window", "{\"session_id\":\"s\",\"window_id\":\"$id\",\"undoable\":true}")
+            expect_sent(server, "session.view", "{\"session_id\":\"s\"}")
+        }
+    }
+}
+
+test "the cross of a tab that is not shown asks about that tab by name, and Cancel changes nothing" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let view = tabs_view(1u64, "w1", ["w1", "w2"])
+        let bar = window_bar(view, 300.0, 0.0)
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let t = test_terminal("b1", (8, 20))?
+        let shortcuts = brex.actions.Shortcuts.from_bindings([])
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let scene = ui.Scene.new<brex.window.Nothing>(300.0, 160.0)
+        let state = brex.live.SessionState { path: "/work", session: "s", label: "dev", view, shown: "" }
+        let live = live_of_bar(mut win, move state, move t, (300.0, 160.0), move bar)
+        defer live.contents.close()
+        // Nothing is known of what runs in the tab, which counts as a program running.
+        brex.contents.Contents.set_confirm_close(mut live.contents, .Automatic)
+
+        let input = brex.window.Input.new((300.0, 160.0))
+        let y = brex.tabbar.HEIGHT / 2.0
+        input.script([pointer_event(ui.engine.EV_DOWN, 239.0, y), pointer_event(ui.engine.EV_UP, 239.0, y)])
+        let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+
+        let .Some(asked) = std.mem.replace(mut live.question, .None) else { assert false; return }
+        assert brex.confirm.Question.title(asked) == "Close tab t2?"
+        live.question = .Some(move asked)
+        assert c.next_id == 1u64
+
+        input.script([named_key(ui.engine.HOST_KEY_ESCAPE)])
+        let _ = brex.window.drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut c, 0u64, test_open)?
+
+        assert live.question is .None
+        assert c.next_id == 1u64
+        assert live.state.view.active_window_id == .Some("w1")
+    }
+}
 
 test "right and middle clicks over the tab bar keep a pane drag" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
