@@ -2,15 +2,23 @@
 namespace brex.glide
 
 priv const NOTCH_NS: u64 = 120_000_000
+priv const SETTLE_NS: u64 = 100_000_000
+/// Fingers that have not moved the view for this long have left it.
+priv const STILL_NS: u64 = 100_000_000
 
-/// A movement from one place to a whole row.
+@derive(Copy)
+priv enum Way {
+    /// On its way to a whole row.
+    Easing { time: brex.motion.Timeline, from: f64, to: u64 },
+    /// Under the fingers, which last moved it at `moved`.
+    Held { moved: u64 },
+}
+
 @derive(Copy)
 pub struct Glide {
     /// Where the view is drawn.
     pub at: f64,
-    priv time: brex.motion.Timeline,
-    priv from: f64,
-    priv to: u64,
+    priv way: Way,
 }
 
 /// `rows` more wheel rows back, from what is drawn, or none when there is nowhere to go. `row` is
@@ -23,36 +31,75 @@ pub fn notch(was: Option<Glide>, row: u64, rows: i64, top: u64, now: u64) -> Opt
     }
     let to = std.num.clamp(meant.to_i64() + rows, 0i64, top.to_i64()).to_u64()
     if to.to_f64() == at { return .None }
-    .Some(Glide { at, time: brex.motion.timeline(now, NOTCH_NS), from: at, to })
+    .Some(eased(at, to, now, NOTCH_NS))
+}
+
+/// The view under fingers that moved it `rows` further back, or a part of one.
+pub fn drag(was: Option<Glide>, row: u64, rows: f64, top: u64, now: u64) -> Glide {
+    let from = if was is .Some(g) { g.at } else { row.to_f64() }
+    let at = std.num.clamp(from + rows, 0.0f64, top.to_f64())
+    Glide { at, way: .Held { moved: now } }
+}
+
+priv fn eased(from: f64, to: u64, now: u64, length: u64) -> Glide {
+    Glide { at: from, way: .Easing { time: brex.motion.timeline(now, length), from, to } }
 }
 
 /// The whole row the view ends on.
-pub fn Glide.target(g: Glide) -> u64 { g.to }
+pub fn Glide.target(g: Glide) -> u64 {
+    match g.way {
+        .Easing { to, .. } => to,
+        .Held { .. } => Glide.nearest(g),
+    }
+}
 
 /// The whole row nearest to what is drawn.
 pub fn Glide.nearest(g: Glide) -> u64 { (g.at + 0.5).to_u64() }
 
-/// Moves on to `now`. False once the view rests on its row.
-pub fn Glide.advance(mut g: Glide, now: u64) -> bool {
-    // A frame is due when the timeline steps, which is when its progress changes.
-    let due = false
-    if brex.motion.advance(mut due, g.time, now) is .Some(next) {
-        g.at = g.from + (g.to.to_f64() - g.from) * brex.motion.progress(next).to_f64()
-        g.time = next
-        return true
-    }
-    g.at = g.to.to_f64()
-    false
+/// Settles on the nearest row, or none when the view is on it.
+pub fn Glide.lift(g: Glide, now: u64) -> Option<Glide> {
+    let to = Glide.nearest(g)
+    if to.to_f64() == g.at { return .None }
+    .Some(eased(g.at, to, now, SETTLE_NS))
 }
 
-/// How long the loop may wait before the next frame.
-pub fn Glide.wait_ms(g: Glide, now: u64) -> u64 { brex.motion.next_frame_ms(g.time, now) }
+/// Moves on to `now`. False once the view rests on its row.
+pub fn Glide.advance(mut g: Glide, now: u64) -> bool {
+    match g.way {
+        .Easing { time, from, to } => {
+            // A frame is due when the timeline steps, which is when its progress changes.
+            let due = false
+            if brex.motion.advance(mut due, time, now) is .Some(next) {
+                g.at = from + (to.to_f64() - from) * brex.motion.progress(next).to_f64()
+                g.way = .Easing { time: next, from, to }
+                return true
+            }
+            g.at = to.to_f64()
+            false
+        }
+        .Held { moved } => {
+            if now < moved + STILL_NS { return true }
+            let .Some(settle) = Glide.lift(g, now) else { return false }
+            g.way = settle.way
+            true
+        }
+    }
+}
+
+/// How long the loop may wait before the view moves again by itself.
+pub fn Glide.wait_ms(g: Glide, now: u64) -> u64 {
+    match g.way {
+        .Easing { time, .. } => brex.motion.next_frame_ms(time, now),
+        .Held { moved } => brex.tabbar.ms_until(moved + STILL_NS, now),
+    }
+}
 
 /// Carries the movement `rows` further back, with the text printed below it.
 pub fn Glide.follow(mut g: Glide, rows: u64) {
     g.at += rows.to_f64()
-    g.from += rows.to_f64()
-    g.to += rows
+    if g.way is .Easing { time, from, to } {
+        g.way = .Easing { time, from: from + rows.to_f64(), to: to + rows }
+    }
 }
 
 /// How the pane shows `at`: the row its view is on, and the whole points its lines are drawn below.

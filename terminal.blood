@@ -55,7 +55,7 @@ pub struct Terminal {
     priv pane: ui.terminal.PaneState,
     priv scroll: Scrollback,
     priv bar: brex.scrollbar.Scrollbar,
-    /// The view on its way to a row, while the wheel scrolls it smoothly.
+    /// The view on its way to a row, while the wheel or a touchpad scrolls it smoothly.
     priv glide: Option<brex.glide.Glide> = .None,
     priv fit: Fit,
     priv ended: bool,
@@ -420,7 +420,11 @@ pub fn Terminal.feed_event(mut t: Terminal, mut win: ui.Window, event: ui.engine
     smooth: bool = false) needs { ui.WindowHost } {
     // Whether the wheel moves the view smoothly here. Anything else gets it as line by line wheels do.
     let wheel = event.kind == ui.engine.EV_SCROLL
-    let ours = wheel && smooth && !ui.engine.wheel_precise(event.mods) && scrolls_view(t, event.mods)
+    let ours = wheel && smooth && scrolls_view(t, event.mods)
+    if ours && ui.engine.wheel_precise(event.mods) {
+        follow_fingers(mut t, event, now)
+        return
+    }
     let actions: Vec<ui.terminal.PaneAction> = []
     let context = ui.terminal.InputContext {
         overlay_open: !(t.pane.overlay is .None),
@@ -480,6 +484,22 @@ priv fn moves_on(what: ui.terminal.PaneInput) -> bool {
 priv fn notch(mut t: Terminal, rows: i64, now: u64) {
     let term = t.pane.term
     t.glide = brex.glide.notch(t.glide, term.viewport_offset(), rows, term.scrollback_len(), now)
+}
+
+/// Moves the view with the fingers at once, and settles it when they lift.
+priv fn follow_fingers(mut t: Terminal, event: ui.engine.HostEvent, now: u64) {
+    let phase = ui.engine.wheel_phase(event.mods)
+    if phase is ui.ScrollPhase.Ended || phase is ui.ScrollPhase.Cancelled {
+        if t.glide is .Some(g) { t.glide = g.lift(now) }
+        return
+    }
+    if event.b == 0 { return }
+
+    let rows = brex.input.points(event.b) / t.pane.metrics.cell_h
+    let term = t.pane.term
+    let g = brex.glide.drag(t.glide, term.viewport_offset(), rows.to_f64(), term.scrollback_len(), now)
+    t.glide = .Some(g)
+    draw_at(mut t.pane, g.at)
 }
 
 /// How much of a row the view is drawn further back than the row it is on.
@@ -2100,6 +2120,15 @@ priv fn wheel_event(b: i32, mods: u32 = 0u32) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods, a: 0, b, t_ns: 0u64 }
 }
 
+/// A touchpad's movement of `rows` rows back.
+priv fn finger_event(t: brex.terminal.Terminal, rows: f32) -> ui.engine.HostEvent {
+    wheel_event(brex.input.fixed(rows * brex.terminal.test_metrics(t).cell_h), ui.engine.WHEEL_PRECISE)
+}
+
+priv fn lift_event() -> ui.engine.HostEvent {
+    wheel_event(0, ui.engine.WHEEL_PRECISE | (ui.engine.WHEEL_PHASE_ENDED << ui.engine.WHEEL_PHASE_SHIFT))
+}
+
 /// Scrolls with brex moving the view smoothly.
 priv fn glide_feed(mut t: brex.terminal.Terminal, mut win: ui.Window, event: ui.engine.HostEvent, now: u64)
     needs { ui.WindowHost } {
@@ -2186,6 +2215,71 @@ test "the text stops at the live screen and at the top of the history" {
     }
 }
 
+test "a touchpad moves the text by parts of a row at once, and lifting settles it on the nearest in 100 ms" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, finger_event(t, 3.25), GLIDE_AT)
+        assert near(drawn(t), 3.25f64) && brex.terminal.test_viewport_offset(t) == 3u64
+        assert t.needs_redraw()
+        glide_feed(mut t, mut win, finger_event(t, 0.5), GLIDE_AT + 10 * GLIDE_MS)
+        assert near(drawn(t), 3.75f64)
+
+        glide_feed(mut t, mut win, lift_event(), GLIDE_AT + 20 * GLIDE_MS)
+        assert near(drawn(t), 3.75f64)
+        t.animate(GLIDE_AT + 70 * GLIDE_MS)
+        assert drawn(t) > 3.75f64 && drawn(t) < 4.0f64
+        t.animate(GLIDE_AT + 120 * GLIDE_MS)
+        assert drawn(t) == 4.0f64 && brex.terminal.test_viewport_offset(t) == 4u64
+        assert t.glide_wait_ms(GLIDE_AT + 120 * GLIDE_MS) is .None
+    }
+}
+
+test "fingers that stop moving for 100 ms settle the text too, and a notch then goes on from a whole row" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, finger_event(t, 2.25), GLIDE_AT)
+        // No frames while the fingers rest: only the wake that settles.
+        assert t.glide_wait_ms(GLIDE_AT) == .Some(100u64)
+        t.prepare_frame(mut win)
+        t.presented()
+        t.animate(GLIDE_AT + 99 * GLIDE_MS)
+        assert !t.needs_redraw()
+
+        t.animate(GLIDE_AT + 100 * GLIDE_MS)
+        assert t.glide_wait_ms(GLIDE_AT + 100 * GLIDE_MS) == .Some(16u64)
+        t.animate(GLIDE_AT + 200 * GLIDE_MS)
+        assert drawn(t) == 2.0f64 && t.glide_wait_ms(GLIDE_AT + 200 * GLIDE_MS) is .None
+
+        // A notch midway under the fingers goes from what is drawn to a whole row.
+        glide_feed(mut t, mut win, finger_event(t, 0.25), GLIDE_AT + 300 * GLIDE_MS)
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT + 310 * GLIDE_MS)
+        t.animate(GLIDE_AT + 600 * GLIDE_MS)
+        assert drawn(t) == 5.0f64
+    }
+}
+
+test "fingers move the text no further than the live screen and the top of the history" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, finger_event(t, -2.5), GLIDE_AT)
+        assert drawn(t) == 0.0f64
+        glide_feed(mut t, mut win, finger_event(t, 500.0), GLIDE_AT)
+        assert drawn(t) == brex.terminal.test_scrollback_len(t).to_f64()
+    }
+}
+
 test "a program that takes the wheel and the alternate screen get what a wheel gave them, from a touchpad too" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
         let win = glide_window()
@@ -2203,6 +2297,7 @@ test "a program that takes the wheel and the alternate screen get what a wheel g
                 plain.feed_event(mut win, wheel_event(NOTCH), (10.0, 60.0), GLIDE_AT)
                 glide_feed(mut glided, mut win, wheel_event(NOTCH, ui.engine.WHEEL_PRECISE), GLIDE_AT)
             }
+            glide_feed(mut glided, mut win, lift_event(), GLIDE_AT)
             assert !test_unsent_text(plain).is_empty()
             assert test_unsent_text(glided) == test_unsent_text(plain)
             assert glided.glide_wait_ms(GLIDE_AT) is .None
