@@ -1,33 +1,32 @@
 /// What brex animates: the clock the focus fade and a movement share, and where each block is
 /// drawn while splits open, close or zoom.
-namespace brex.splits
+namespace brex.motion
 
-/// How long a movement takes, and the time between an animation's frames.
-priv const MOTION_NS: u64 = 220_000_000
-pub const ANIMATION_FRAME_NS: u64 = 16_000_000
+/// The time between an animation's frames.
+pub const FRAME_NS: u64 = 16_000_000
 
 /// The time an animation runs, and the moment of the last frame drawn of it.
 @derive(Copy)
-priv struct Timeline {
+pub struct Timeline {
     started: u64,
     stepped: u64,
     length: u64,
 }
 
-priv fn timeline(now: u64, length: u64) -> Timeline { Timeline { started: now, stepped: now, length } }
+pub fn timeline(now: u64, length: u64) -> Timeline { Timeline { started: now, stepped: now, length } }
 
 /// How far along the frame drawn last is, from 0 to 1: fast at first and then slower.
-priv fn progress(t: Timeline) -> f32 {
+pub fn progress(t: Timeline) -> f32 {
     let left = 1.0 - (t.stepped - t.started).to_f32() / t.length.to_f32()
     1.0 - left * left
 }
 
-/// Moves on to `now`, asking `s` for a frame when one is due. Returns the timeline while it still
+/// Moves on to `now`, setting `dirty` when a frame is due. Returns the timeline while it still
 /// runs. It follows the clock, so a late step lands where an earlier one would have led.
-priv fn advance(mut s: Splits, t: Timeline, now: u64) -> Option<Timeline> {
+pub fn advance(mut dirty: bool, t: Timeline, now: u64) -> Option<Timeline> {
     let ended = now >= t.started + t.length
-    let due = ended || now >= t.stepped + ANIMATION_FRAME_NS
-    if due { s.dirty = true }
+    let due = ended || now >= t.stepped + FRAME_NS
+    if due { dirty = true }
     if ended { return .None }
 
     let stepped = if due { now } else { t.stepped }
@@ -35,15 +34,25 @@ priv fn advance(mut s: Splits, t: Timeline, now: u64) -> Option<Timeline> {
 }
 
 /// How long the loop may wait before the next frame.
-priv fn next_frame_ms(t: Timeline, now: u64) -> u64 {
-    let at = std.num.min(t.stepped + ANIMATION_FRAME_NS, t.started + t.length)
+pub fn next_frame_ms(t: Timeline, now: u64) -> u64 {
+    let at = std.num.min(t.stepped + FRAME_NS, t.started + t.length)
     brex.tabbar.ms_until(at, now)
 }
+
+/// On whole points, so that text stays sharp as it moves.
+pub fn between(from: f32, to: f32, done: f32) -> f32 {
+    std.f32.floor(from + (to - from) * done + 0.5)
+}
+
+namespace brex.splits
+
+/// How long a movement takes.
+priv const MOTION_NS: u64 = 220_000_000
 
 /// Blocks on their way to the places a split that opened, closed or zoomed gave them. A block's
 /// frame is its content with the header above it.
 priv struct Motion {
-    time: Timeline,
+    time: brex.motion.Timeline,
     /// Where each moving block's frame started.
     from: Vec<(str, brex.terminal.Rect)>,
     /// The block zooming in or out, drawn over the others of its layer.
@@ -87,7 +96,7 @@ priv fn motion_to(motion: Option<Motion>, old: Vec<Slot>, next: Vec<Slot>, zoome
     if from.is_empty() { return .None }
 
     let front: Option<str> = if !zoom { .None } else if zoomed_now is .Some(block) { .Some(block.clone()) } else { zoomed_was.clone() }
-    .Some(Motion { time: timeline(now, MOTION_NS), from: move from, front })
+    .Some(Motion { time: brex.motion.timeline(now, MOTION_NS), from: move from, front })
 }
 
 /// Where a block that opened grows from: nothing, at the border it shares with the split it came
@@ -114,23 +123,18 @@ priv fn grows_from(old: Vec<Slot>, next: Vec<Slot>, opened: brex.layout.ShownBlo
 priv fn drawn_frame(motion: Option<Motion>, shown: brex.layout.ShownBlock) -> brex.terminal.Rect {
     let to = brex.look.frame_of(shown)
     let .Some(running) = motion else { return to }
-    let done = progress(running.time)
+    let done = brex.motion.progress(running.time)
 
     for (block, from) in running.from {
         if block != shown.block_id { continue }
         return brex.terminal.Rect {
-            x: between(from.x, to.x, done),
-            y: between(from.y, to.y, done),
-            width: between(from.width, to.width, done),
-            height: between(from.height, to.height, done),
+            x: brex.motion.between(from.x, to.x, done),
+            y: brex.motion.between(from.y, to.y, done),
+            width: brex.motion.between(from.width, to.width, done),
+            height: brex.motion.between(from.height, to.height, done),
         }
     }
     to
-}
-
-/// On whole points, so that text stays sharp as it moves.
-priv fn between(from: f32, to: f32, done: f32) -> f32 {
-    std.f32.trunc(from + (to - from) * done + 0.5)
 }
 
 /// The block with its content and header where its drawn frame puts them.

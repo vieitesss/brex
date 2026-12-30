@@ -68,6 +68,11 @@ the one that needs you most: blocked, error, working, done. `done` and `error` g
 the active one in a focused window, and show again on a newer report. While a tab is blocked and
 its program gives a message, the message shows in place of the name, unless the user named the tab.
 
+While a tab is marked blocked or error and isn't the active one, its program's icon hops: up 3
+points and down, then 1.5, in 0.7 s, again every 4 s from when the mark appeared. `animations =
+false` stops it, and the popup and the headers never hop. A screenshot takes too long to time by
+hand, so take a burst and keep the frames where the icon is up: `$d shot hop1; $d shot hop2; ...`.
+
 Rex drops `working` and `blocked` reports when their program leaves the foreground, and keeps
 `done` and `error`. A Rex without `program_status` gives no marks.
 
