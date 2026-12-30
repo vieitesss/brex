@@ -19,13 +19,13 @@ session picker. Your Rex shortcuts work in it, and it follows your Omarchy theme
 <details>
 <summary>Screenshots</summary>
 
-![A brex window with two tabs, showing an editor beside two terminals](docs/assets/brex.png)
+![A failing test in one split, and Claude Code's fix for it in the other](docs/assets/brex.png)
 
 | Switch or create sessions | Open any path on screen with a letter |
 |---|---|
 | ![The session picker over a session](docs/assets/sessions.png) | ![Letters over the start of each path in two terminals](docs/assets/paths.png) |
-| **See what runs in a tab** | **Change every setting in one panel** |
-| ![The list of a tab's three terminals, below the tab](docs/assets/tab-popup.png) | ![The settings panel on its Interface page](docs/assets/settings.png) |
+| **See from any tab when an agent is working** | **Change every setting in one panel** |
+| ![A tab running Claude Code, with three dots while it works](docs/assets/tab-working.png) | ![The settings panel on its Interface page](docs/assets/settings.png) |
 
 </details>
 
