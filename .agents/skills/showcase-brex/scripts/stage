@@ -1,0 +1,455 @@
+#!/usr/bin/env bash
+# Stages and captures brex on the live Hyprland desktop against a private Rex server.
+# Run `stage help` for commands. RUN=NAME selects the instance (default: showcase).
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO=$(git -C "$HERE" rev-parse --show-toplevel)
+DRIVE="$REPO/.agents/skills/verify-brex/scripts/drive"
+
+export RUN=${RUN:-showcase}
+[[ $RUN =~ ^[A-Za-z0-9_-]{1,24}$ ]] || { echo "stage: bad RUN name: $RUN" >&2; exit 2; }
+
+R="/tmp/brex-verify-$UID/$RUN"
+WORKSPACE=${WORKSPACE:-9}
+DEFAULT_PROJECT="$HOME/orbit"
+MARKER=".brex-showcase"
+
+die() { echo "stage: $*" >&2; exit 1; }
+need_up() { [ -f "$R/out_dir" ] || die "no run '$RUN'; run: stage up"; }
+out_dir() { need_up; cat "$R/out_dir"; }
+project_dir() { [ -f "$R/project_dir" ] && cat "$R/project_dir" || echo "$DEFAULT_PROJECT"; }
+
+make_project() {
+  local dir=$1 fixed=$2
+  if [ -e "$dir" ] && [ ! -e "$dir/$MARKER" ]; then
+    die "$dir exists and was not created by stage (missing $MARKER); pass --project DIR"
+  fi
+  rm -rf "$dir"
+  mkdir -p "$dir/src" "$dir/tests" "$dir/docs" "$dir/.claude"
+  touch "$dir/$MARKER"
+
+  local angle_expr="day / self.period"
+  if [ "$fixed" = "1" ]; then
+    angle_expr="tau * day / self.period"
+  fi
+
+  cat >"$dir/src/planet.py" <<PY
+"""Where each planet is, a day at a time."""
+from dataclasses import dataclass
+from math import cos, sin, tau
+
+
+@dataclass(frozen=True)
+class Planet:
+    name: str
+    radius: float  # AU
+    period: float  # days
+
+    def at(self, day: float) -> tuple[float, float]:
+        angle = $angle_expr
+        return self.radius * cos(angle), self.radius * sin(angle)
+
+
+PLANETS = [
+    Planet("Mercury", 0.39, 88.0),
+    Planet("Venus", 0.72, 224.7),
+    Planet("Earth", 1.00, 365.2),
+    Planet("Mars", 1.52, 687.0),
+]
+PY
+
+  cat >"$dir/tests/test_planet.py" <<'PY'
+import sys
+import unittest
+
+sys.path.insert(0, "src")
+from planet import PLANETS
+
+
+class Orbits(unittest.TestCase):
+    def test_a_year_is_a_full_circle(self):
+        for p in PLANETS:
+            self.assertAlmostEqual(p.at(p.period)[0], p.at(0)[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
+PY
+
+  cat >"$dir/README.md" <<'MD'
+# Orbit
+
+Minimal planetary position calculator.
+MD
+  cat >"$dir/docs/notes.md" <<'MD'
+# Notes
+
+Angles are measured in radians from day 0.
+MD
+
+  echo '{"permissions":{"allow":["Bash(python3 tests/test_planet.py)","Edit","Read"]}}' >"$dir/.claude/settings.json"
+  printf '%s\n.claude/\n__pycache__/\n' "$MARKER" >"$dir/.gitignore"
+  git -C "$dir" init -q -b main
+  git -C "$dir" add -A
+  git -C "$dir" -c core.hooksPath=/dev/null commit -qm "feat: the planets and their orbits"
+}
+
+cmd_up() {
+  local project="$DEFAULT_PROJECT" fixed=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --project) project=$2; shift 2 ;;
+      --fixed) fixed=1; shift ;;
+      *) die "unknown flag for up: $1" ;;
+    esac
+  done
+
+  make_project "$project" "$fixed"
+
+  "$DRIVE" down >/dev/null 2>&1 || true
+  "$DRIVE" up --user-fonts | grep -E 'FAIL|evidence|monospace' || true
+  [ -x "$R/brex" ] || die "brex binary missing after drive up"
+
+  mkdir -p "$R/home/.config/brex" "$R/home/.local/state/omarchy/current/theme"
+  if [ -f "$HOME/.local/state/omarchy/current/theme/colors.toml" ]; then
+    cp "$HOME/.local/state/omarchy/current/theme/colors.toml" \
+      "$R/home/.local/state/omarchy/current/theme/"
+  fi
+  if [ -f "$HOME/.config/brex/settings.toml" ]; then
+    sed "s|~/|$HOME/|" "$HOME/.config/brex/settings.toml" >"$R/home/.config/brex/settings.toml"
+  fi
+
+  # Real shell prompt and tools, with ephemeral history that never touches the user's history file.
+  cat >"$R/home/.zshenv" <<Z
+export HOME=$HOME XDG_CONFIG_HOME=$HOME/.config ZDOTDIR=$R/home
+export PATH=$HOME/.local/bin:$HOME/.local/state/omarchy/agent-accounts/bin:/usr/local/bin:/usr/bin:/bin
+Z
+  cat >"$R/home/.zshrc" <<'Z'
+unset ZDOTDIR
+[ -f ~/.zshrc ] && source ~/.zshrc
+fc -p
+claude() { command claude --setting-sources project "$@"; }
+clear
+Z
+
+  # Restart the private Rex server with HOME=$HOME so paths render as ~/orbit rather than /tmp/...
+  "$DRIVE" server stop
+  setsid env -i PATH="$PATH" LANG=C.UTF-8 TERM=xterm-256color SHELL=/bin/zsh \
+    HOME="$HOME" ZDOTDIR="$R/home" \
+    XDG_CONFIG_HOME="$R/home/.config" XDG_RUNTIME_DIR="$R/run" \
+    BREX_VERIFY_RUN="$R" \
+    rex server run --listen "unix://$R/run/rex/server.sock" \
+    --state-dir "$R/state" --restore=false \
+    </dev/null >"$R/server.out" 2>"$R/server.err" &
+  echo $! >"$R/pid.server"
+
+  local ready=0
+  for _ in $(seq 50); do
+    if "$DRIVE" rex ls >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.1
+  done
+  [ "$ready" = "1" ] || die "private Rex server did not start"
+
+  local out="$REPO/.agents/reports/showcase/${RUN}-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$out"
+  echo "$out" >"$R/out_dir"
+  echo "$project" >"$R/project_dir"
+  echo "$out"
+}
+
+hl_dispatch() {
+  hyprctl dispatch "$1" | grep -v '^ok$' || true
+}
+
+win_pid() { [ -f "$R/pid.real" ] && cat "$R/pid.real" || true; }
+
+win_addr() {
+  local p
+  p=$(win_pid)
+  [ -n "$p" ] || return 0
+  hyprctl clients -j | jq -r --argjson p "$p" '.[] | select(.pid == $p) | .address' | head -n1
+}
+
+win_focused() {
+  local p active
+  p=$(win_pid)
+  [ -n "$p" ] || return 1
+  active=$(hyprctl activewindow -j | jq -r '.pid // empty')
+  [ "$active" = "$p" ]
+}
+
+require_focus() {
+  win_focused || die "staged brex window lost focus; aborting input to protect user windows"
+}
+
+compute_geom() {
+  # Derive a centered 16:9 wallpaper-framed region and centered brex window from the focused monitor.
+  local mon w h scale lw lh
+  mon=$(hyprctl monitors -j | jq -r '.[] | select(.focused == true) | "\(.width) \(.height) \(.scale)"' | head -n1)
+  [ -n "$mon" ] || die "no focused Hyprland monitor"
+  read -r w h scale <<<"$mon"
+  lw=$(awk "BEGIN{printf \"%d\", $w / $scale}")
+  lh=$(awk "BEGIN{printf \"%d\", $h / $scale}")
+
+  # Target ~83.5% width, capped by 16:9 height with room for the top bar; round to multiples of 16.
+  local reg_w reg_h reg_x reg_y win_w win_h win_x win_y pad_x pad_y park_x park_y
+  reg_w=$(awk "BEGIN{rw=int($lw * 0.835 / 16) * 16; rh=int(rw * 9 / 16); if (rh > $lh - 200) { rh=int(($lh - 200) / 16) * 16; rw=int(rh * 16 / 9 / 16) * 16 } print rw}")
+  reg_h=$(awk "BEGIN{printf \"%d\", int($reg_w * 9 / 16 / 2) * 2}")
+  reg_x=$(( (lw - reg_w) / 2 ))
+  reg_y=$(( (lh - reg_h) / 2 + 17 ))
+  if [ "$reg_y" -lt 48 ]; then reg_y=48; fi
+
+  pad_x=40
+  pad_y=40
+  win_w=$(( reg_w - 2 * pad_x ))
+  win_h=$(( reg_h - 2 * pad_y ))
+  win_x=$(( reg_x + pad_x ))
+  win_y=$(( reg_y + pad_y + 6 ))
+  park_x=4
+  park_y=$(( lh - 4 ))
+
+  cat >"$R/geom.env" <<EOF
+REG_W=$reg_w
+REG_H=$reg_h
+REG_X=$reg_x
+REG_Y=$reg_y
+WIN_W=$win_w
+WIN_H=$win_h
+WIN_X=$win_x
+WIN_Y=$win_y
+PARK_X=$park_x
+PARK_Y=$park_y
+GSR_REGION=${reg_w}x${reg_h}+${reg_x}+${reg_y}
+GRIM_REGION="${reg_x},${reg_y} ${reg_w}x${reg_h}"
+GRIM_WINDOW="${win_x},${win_y} ${win_w}x${win_h}"
+EOF
+}
+
+cmd_new() {
+  need_up
+  local name=${1:-} dir=${2:-$(project_dir)}
+  [ -n "$name" ] || die "usage: stage new NAME [DIR]"
+  "$DRIVE" rex new "$name" -c "$dir" >/dev/null
+  sleep 1.2
+}
+
+cmd_open() {
+  need_up
+  if [ ! -f "$R/workspace.before" ]; then
+    hyprctl activeworkspace -j | jq -r '.id' >"$R/workspace.before"
+  fi
+  compute_geom
+  # shellcheck disable=SC1090
+  . "$R/geom.env"
+
+  hl_dispatch "hl.dsp.focus({ workspace = \"$WORKSPACE\" })"
+
+  mkdir -p "$R/home/.local/state"
+  setsid env BREX_VERIFY_RUN="$R" \
+    REX_SERVER="unix://$R/run/rex/server.sock" \
+    XDG_CONFIG_HOME="$R/home/.config" \
+    XDG_STATE_HOME="$R/home/.local/state" \
+    "$R/brex" "$@" </dev/null >"$R/real.out" 2>"$R/real.err" &
+  echo $! >"$R/pid.real"
+
+  local addr=""
+  for _ in $(seq 50); do
+    addr=$(win_addr)
+    [ -n "$addr" ] && break
+    sleep 0.1
+  done
+  [ -n "$addr" ] || die "brex window did not appear (check $R/real.err)"
+
+  sleep 0.4
+  local w="window = \"address:$addr\""
+  hl_dispatch "hl.dsp.focus({ $w })"
+  hl_dispatch "hl.dsp.window.float({ $w, action = \"on\" })"
+  hl_dispatch "hl.dsp.window.resize({ $w, x = $WIN_W, y = $WIN_H })"
+  hl_dispatch "hl.dsp.window.move({ $w, x = $WIN_X, y = $WIN_Y })"
+  cmd_park
+  sleep 0.5
+  hyprctl clients -j | jq -c --arg a "$addr" '.[] | select(.address == $a) | {at, size, floating, ws: .workspace.id}'
+}
+
+cmd_park() {
+  [ -f "$R/geom.env" ] || return 0
+  # shellcheck disable=SC1090
+  . "$R/geom.env"
+  hyprctl eval "hl.dispatch(hl.dsp.cursor.move({ x = $PARK_X, y = $PARK_Y }))" >/dev/null
+}
+
+cmd_hover() {
+  need_up
+  require_focus
+  local rx=${1:-} ry=${2:-}
+  [ -n "$rx" ] && [ -n "$ry" ] || die "usage: stage hover X Y (window-relative)"
+  local addr at_x at_y sx sy
+  addr=$(win_addr)
+  read -r at_x at_y <<<"$(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) | "\(.at[0]) \(.at[1])"')"
+  sx=$(( at_x + rx ))
+  sy=$(( at_y + ry ))
+  hyprctl eval "hl.dispatch(hl.dsp.cursor.move({ x = $sx, y = $sy }))" >/dev/null
+}
+
+cmd_key() {
+  need_up
+  require_focus
+  wtype "$@"
+}
+
+cmd_type() {
+  need_up
+  require_focus
+  local text=${1:-} delay=${2:-0}
+  [ -n "$text" ] || die "usage: stage type TEXT [DELAY_MS]"
+  if [ "$delay" = "0" ]; then
+    wtype "$text"
+  else
+    wtype -d "$delay" "$text"
+  fi
+}
+
+cmd_shot() {
+  need_up
+  [ -f "$R/geom.env" ] || die "no staged window; run: stage open"
+  local name="" mode="region"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --window) mode="window"; shift ;;
+      *) name=$1; shift ;;
+    esac
+  done
+  [ -n "$name" ] || die "usage: stage shot NAME [--window]"
+
+  local out geom
+  out="$(out_dir)/${name}.png"
+  # shellcheck disable=SC1090
+  . "$R/geom.env"
+  if [ "$mode" = "window" ]; then
+    local addr
+    addr=$(win_addr)
+    geom=$(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"')
+  else
+    geom=$GRIM_REGION
+  fi
+  grim -g "$geom" "$out"
+  echo "$out"
+}
+
+cmd_rec_start() {
+  need_up
+  [ -f "$R/geom.env" ] || die "no staged window; run: stage open"
+  local name=${1:-take}
+  # shellcheck disable=SC1090
+  . "$R/geom.env"
+  local out="$(out_dir)/${name}.mp4"
+  gpu-screen-recorder -w region -region "$GSR_REGION" -f 60 -fm cfr -cursor no \
+    -q very_high -k h264 -o "$out" >"$R/rec.log" 2>&1 &
+  echo $! >"$R/pid.rec"
+  echo "$out" >"$R/rec.file"
+  sleep 1.2
+  echo "$out"
+}
+
+cmd_rec_stop() {
+  local delay=${1:-0.6}
+  if [ -f "$R/pid.rec" ]; then
+    local pid
+    pid=$(cat "$R/pid.rec")
+    sleep "$delay"
+    kill -INT "$pid" 2>/dev/null || true
+    for _ in $(seq 40); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    rm -f "$R/pid.rec"
+    [ -f "$R/rec.file" ] && cat "$R/rec.file"
+  fi
+}
+
+cmd_frame() {
+  need_up
+  local video=${1:-} ts=${2:-} name=${3:-}
+  [ -n "$video" ] && [ -n "$ts" ] && [ -n "$name" ] || die "usage: stage frame VIDEO TIME OUT_NAME"
+  local out="$(out_dir)/${name}.png"
+  ffmpeg -v error -y -ss "$ts" -i "$video" -frames:v 1 "$out"
+  echo "$out"
+}
+
+cmd_close() {
+  if [ -f "$R/pid.real" ]; then
+    local pid
+    pid=$(cat "$R/pid.real")
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 20); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    rm -f "$R/pid.real"
+  fi
+}
+
+cmd_down() {
+  cmd_rec_stop 0 >/dev/null 2>&1 || true
+  cmd_close
+
+  if [ -f "$R/workspace.before" ]; then
+    local ws
+    ws=$(cat "$R/workspace.before")
+    if [ -n "$ws" ]; then
+      hl_dispatch "hl.dsp.focus({ workspace = \"$ws\" })"
+    fi
+    rm -f "$R/workspace.before"
+  fi
+
+  local proj
+  proj=$(project_dir)
+  if [ -e "$proj/$MARKER" ]; then
+    rm -rf "$proj"
+  fi
+
+  "$DRIVE" down >/dev/null 2>&1 || true
+}
+
+cmd_help() {
+  cat <<'EOF'
+stage up [--fixed] [--project DIR]   build brex, private Rex server, real theme/shell, ~/orbit demo
+stage new NAME [DIR]                 create a session on the private Rex server
+stage open [BREX_ARGS...]            switch to workspace 9, float/center brex, park cursor
+stage key WTYPE_ARGS...              focus-guarded wtype into the staged brex window
+stage type TEXT [DELAY_MS]           focus-guarded typing (0=instant, 42=video cadence)
+stage hover X Y                      move cursor to window-relative (X, Y)
+stage park                           move cursor out of frame
+stage shot NAME [--window]           save PNG of wallpaper+window (or window only) to out dir
+stage rec-start NAME                 start 60fps CFR recording of the 16:9 stage region
+stage rec-stop [DELAY_S]             stop recording cleanly and print MP4 path
+stage frame VIDEO TIME OUT_NAME      extract a PNG frame at TIME from VIDEO into out dir
+stage rex ARGS...                    run rex against the private server only
+stage out                            print current run's output directory
+stage close                          close the staged brex window
+stage down                           stop recorder/window/server, restore workspace, clean ~/orbit
+EOF
+}
+
+cmd=${1:-help}
+shift || true
+case "$cmd" in
+  up) cmd_up "$@" ;;
+  new) cmd_new "$@" ;;
+  open) cmd_open "$@" ;;
+  key) cmd_key "$@" ;;
+  type) cmd_type "$@" ;;
+  hover) cmd_hover "$@" ;;
+  park) cmd_park "$@" ;;
+  shot) cmd_shot "$@" ;;
+  rec-start) cmd_rec_start "$@" ;;
+  rec-stop) cmd_rec_stop "$@" ;;
+  frame) cmd_frame "$@" ;;
+  rex) "$DRIVE" rex "$@" ;;
+  out) out_dir ;;
+  close) cmd_close ;;
+  down) cmd_down ;;
+  help|-h|--help) cmd_help ;;
+  *) die "unknown command: $cmd (try: stage help)" ;;
+esac
