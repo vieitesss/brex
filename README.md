@@ -43,15 +43,25 @@ This puts brex in `~/.local`, with an entry for your app launcher. Set `BREX_PRE
 The tab under the pointer has a cross at its right end. Click it to close that tab, whether or not
 it is the one shown.
 
-brex adds these keys, which your Rex config can change:
+brex adds these keys, which your Rex config can change. `shortcut_keys` in
+[settings](docs/settings.md) changes `ctrl+shift` on the first six:
 
 | Keys | Do |
 |---|---|
 | `ctrl+shift+s` | open, create or switch session |
 | `ctrl+shift+t` | new tab |
 | `ctrl+shift+w` | close the terminal |
+| `ctrl+shift+o` | split right |
+| `ctrl+shift+e` | split down |
+| `ctrl+shift+enter` | zoom the split |
+| `ctrl+tab`, `ctrl+shift+tab` | next or previous tab |
+| `alt+1` to `alt+9` | go to that tab |
+| `ctrl+alt+arrows` | focus the split that way |
+| `ctrl+alt+shift+arrows` | resize the split |
 | `ctrl+=`, `ctrl+-`, `ctrl+0` | bigger, smaller or default text |
 | `ctrl+,` | settings |
+
+A desktop may keep Super keys for itself, as Omarchy does with Super+W.
 
 brex connects to `$REX_SERVER` when it is set to a Unix socket, and to your own Rex server otherwise.
 

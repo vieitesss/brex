@@ -1,5 +1,6 @@
--- Rex config for verification runs. brex itself only binds ctrl+shift+t, ctrl+shift+w and
--- ctrl+shift+s; every other action needs a binding from the user's config, so this has them.
+-- Rex config for verification runs. brex binds ctrl+shift+t/w/s/o/e/enter (movable via
+-- shortcut_keys), ctrl+tab, ctrl+shift+tab, alt+1..9, ctrl+alt+arrows, ctrl+alt+shift+arrows,
+-- ctrl+, and the font keys; this adds extra bindings as a stand-in for the user's config.
 local P = "ctrl+space>"
 
 rex.bind(P .. "-", "pane.split", { direction = "down" })

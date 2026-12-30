@@ -3,8 +3,10 @@ namespace brex.menu
 
 priv const SYSTEM_FONT: str = "System default"
 priv const READING: str = "Reading the fonts…"
+priv const ARROW_LEFT: str = "‹"
+priv const ARROW_RIGHT: str = "›"
 /// The widest a row's value gets, and the most of its row it takes, in points and as a share.
-priv const VALUE_WIDTH: f32 = 170.0
+priv const VALUE_WIDTH: f32 = 200.0
 priv const VALUE_SHARE: f32 = 0.55
 
 /// One setting's row.
@@ -20,6 +22,7 @@ priv enum Item {
     SplitHeaders,
     ConfirmClose,
     LastTab,
+    ShortcutKeys,
 }
 
 /// One line of the list: a small heading, or a setting.
@@ -34,6 +37,7 @@ priv fn lines() -> Vec<Line> {
         .Heading("Appearance"), .Row(.Colors), .Row(.Look), .Row(.TabNames),
         .Heading("Splits"), .Row(.HighlightSplit), .Row(.DimSplits), .Row(.SplitHeaders),
         .Heading("Closing"), .Row(.ConfirmClose), .Row(.LastTab),
+        .Heading("Shortcuts"), .Row(.ShortcutKeys),
     ]
 }
 
@@ -49,6 +53,7 @@ priv fn label(item: Item) -> str {
         .SplitHeaders => "Headers",
         .ConfirmClose => "Ask before closing",
         .LastTab => "Closing the last tab",
+        .ShortcutKeys => "Main keys",
     }
 }
 
@@ -69,6 +74,14 @@ priv fn value(s: brex.settings.Settings, item: Item) -> str {
             .Always => "Always",
         },
         .LastTab => match s.last_tab { .CloseSession => "Closes the session", .KeepSession => "Opens a new tab" },
+        .ShortcutKeys => match s.shortcut_keys {
+            .CtrlShift => "Ctrl+Shift",
+            .Alt => "Alt",
+            .AltShift => "Alt+Shift",
+            .CtrlAlt => "Ctrl+Alt",
+            .Super => "Super",
+            .SuperShift => "Super+Shift",
+        },
     }
 }
 
@@ -98,6 +111,14 @@ priv fn stepped(s: brex.settings.Settings, item: Item, step: i64) -> Option<brex
             .Always => if forward { .Never } else { .Automatic },
         }),
         .LastTab => .LastTab(match s.last_tab { .CloseSession => .KeepSession, .KeepSession => .CloseSession }),
+        .ShortcutKeys => .ShortcutKeys(match s.shortcut_keys {
+            .CtrlShift => if forward { .Alt } else { .SuperShift },
+            .Alt => if forward { .AltShift } else { .CtrlShift },
+            .AltShift => if forward { .CtrlAlt } else { .Alt },
+            .CtrlAlt => if forward { .Super } else { .AltShift },
+            .Super => if forward { .SuperShift } else { .CtrlAlt },
+            .SuperShift => if forward { .CtrlShift } else { .Super },
+        }),
     })
 }
 
@@ -625,7 +646,7 @@ priv fn draw_rows<Msg>(settings: brex.settings.Settings, panel: Panel, at: Place
             .Row(item) => v.row_ix(ix, brex.picker.row_line(sizes), { mut v =>
                 let style = if item == panel.chosen { st.chosen } else { st.plain }
                 v.row("brex_menu_row", brex.picker.row_box(sizes, style), { mut v =>
-                    draw_setting(settings, item, sizes, at, st, mut v)
+                    draw_setting(settings, item, item == panel.chosen, sizes, at, st, mut v)
                 })
             }),
         }
@@ -662,14 +683,37 @@ priv fn draw_fonts<Msg>(fonts: Fonts, font: Option<str>, at: Place, sizes: brex.
     }
 }
 
-/// A setting's name, and its value at the row's end.
-priv fn draw_setting<Msg>(s: brex.settings.Settings, item: Item, sizes: brex.look.Picker, at: Place,
-    st: brex.picker.Styles, mut v: ui.View<Msg>) {
+/// Whether the left and right arrows show on `item`.
+priv fn arrows(s: brex.settings.Settings, item: Item, chosen: bool) -> (bool, bool) {
+    if !chosen || item is .Font { return (false, false) }
+    if item is .FontSize {
+        return (s.font_size > brex.settings.FONT_MIN, s.font_size < brex.settings.FONT_MAX)
+    }
+    (true, true)
+}
+
+/// A setting's name, and its value at the row's end between arrows when it is chosen.
+priv fn draw_setting<Msg>(s: brex.settings.Settings, item: Item, chosen: bool, sizes: brex.look.Picker,
+    at: Place, st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    let (left, right) = arrows(s, item, chosen)
+    let slot_w = std.num.max(v.measure_text("$ARROW_LEFT ", st.font), v.measure_text(" $ARROW_RIGHT", st.font))
+    let text_room = std.num.max(0.0, at.value_w - slot_w * 2.0)
+
     // Either side of the room between them.
     let name_w = std.num.max(0.0, at.text_w - at.value_w - sizes.icon_gap * 2.0)
     v.text("brex_menu_name", brex.picker.fit_label(mut v, label(item), name_w, st.name_font), st.name)
     v.spacer("brex_menu_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
-    v.text("brex_menu_value", brex.picker.fit_label(mut v, value(s, item), at.value_w, st.font), st.text)
+    v.row("brex_menu_arrow_left", ui.Box { w: ui.Sizing.Fixed { pt: slot_w }, align: ui.Align.Center }, { mut v =>
+        if left { v.text("brex_menu_left", ARROW_LEFT, st.quiet) }
+    })
+    v.text("brex_menu_value", brex.picker.fit_label(mut v, value(s, item), text_room, st.font), st.text)
+    v.row("brex_menu_arrow_right", ui.Box {
+        w: ui.Sizing.Fixed { pt: slot_w },
+        align: ui.Align.Center,
+        justify: ui.Justify.End,
+    }, { mut v =>
+        if right { v.text("brex_menu_right", ARROW_RIGHT, st.quiet) }
+    })
 }
 
 /// The box of a line that is not a row, its text in line with the names.
@@ -763,7 +807,7 @@ priv fn values(m: Menu) -> Vec<str> {
     out
 }
 
-test "one list with four headings, and a value on every row" {
+test "one list with five headings, and a value on every row" {
     let text: Vec<str> = []
     for line in lines() {
         text.push(match line { .Heading(name) => name.clone(), .Row(item) => label(item) })
@@ -774,10 +818,11 @@ test "one list with four headings, and a value on every row" {
         "Appearance", "Colors", "Look", "Tab names",
         "Splits", "Highlight the focused split", "Dim the others", "Headers",
         "Closing", "Ask before closing", "Closing the last tab",
+        "Shortcuts", "Main keys",
     ]
     assert values(opened()) == [
         "System default", "13", "Omarchy theme", "Compact", "Program titles", "On", "On", "On", "When a program runs",
-        "Closes the session",
+        "Closes the session", "Ctrl+Shift",
     ]
 }
 
@@ -817,7 +862,7 @@ test "up and down stop at the first and last row" {
 
     for _ in 0..20 { let _ = pressed(mut m, [DOWN]) }
     let _ = pressed(mut m, [ENTER])
-    assert values(m)[9u64] == "Opens a new tab"
+    assert values(m)[10u64] == "Alt"
 }
 
 test "the font size goes by 1 from 6 to 72" {
@@ -944,7 +989,7 @@ test "in the smallest windows the list scrolls, keeping the chosen row in view" 
             m.settings.look.density = density
             m.open(window)
 
-            for row in 0..10u64 {
+            for row in 0..11u64 {
                 let .Some(at) = place_of(m) else { assert false; return }
                 assert at.panel.y >= 0.0 && at.panel.y + at.panel.h <= window.1
                 assert at.shown >= 1u64
@@ -983,7 +1028,7 @@ test "the wheel scrolls the list without choosing another row" {
     assert first_line(m) == 1u64
     for _ in 0..40 { let _ = m.feed(wheel(true)) }
     let .Some(at) = place_of(m) else { assert false; return }
-    assert first_line(m) + at.shown == 14u64
+    assert first_line(m) + at.shown == 16u64
     assert chosen_of(m) is .Font
 
     for _ in 0..40 { let _ = m.feed(wheel(false)) }
@@ -1019,8 +1064,16 @@ priv fn colors() -> brex.theme.Colors {
 
 priv struct Drawn {
     texts: Vec<str>,
+    xs: Vec<f32>,
     panel: Option<ui.Rect>,
     list: Option<ui.Rect>,
+}
+
+priv fn run_x(shown: Drawn, text: str) -> Option<f32> {
+    for i in 0u64..shown.texts.len() {
+        if shown.texts[i] == text { return .Some(shown.xs[i]) }
+    }
+    .None
 }
 
 priv fn drawn(m: Menu, window: (f32, f32)) -> Drawn needs { ui.WindowHost } {
@@ -1036,14 +1089,16 @@ priv fn drawn(m: Menu, window: (f32, f32)) -> Drawn needs { ui.WindowHost } {
     fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
     ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
     let texts: Vec<str> = []
+    let xs: Vec<f32> = []
     let bytes = scene.slab.v.decl.bytes.view_of()
     for run in fb.runs {
         let from = run.byte_off.to_u64()
         texts.push(std.text.from_utf8_lossy(bytes[from..from + run.byte_len.to_u64()]))
+        xs.push(std.simd.f32x4.to_array(run.rect)[0u64])
     }
 
     let panel = ui.Id.root().child("brex_menu").child("brex_menu_line").child("brex_menu_panel")
-    Drawn { texts, panel: scene.rect_of(panel), list: scene.rect_of(panel.child("brex_menu_list")) }
+    Drawn { texts, xs, panel: scene.rect_of(panel), list: scene.rect_of(panel.child("brex_menu_list")) }
 }
 
 test "the panel shows every heading, row and value, and where the file is, as placed" {
@@ -1071,6 +1126,12 @@ test "the panel shows every heading, row and value, and where the file is, as pl
             let .Some(list) = shown.list else { assert false; return }
             assert panel.x == at.panel.x && panel.y == at.panel.y && panel.w == at.panel.w && panel.h == at.panel.h
             assert list.y == at.list_top && list.h == at.shown.to_f32() * at.row_h
+
+            for _ in 0..20 { let _ = pressed(mut m, [DOWN]) }
+            let bottom = drawn(m, WINDOW)
+            for text in ["Shortcuts", "Main keys", "Ctrl+Shift"] {
+                assert bottom.texts.contains(text)
+            }
         }
     }
 }
@@ -1237,5 +1298,69 @@ test "the font list draws its field, what is typed, and the fonts" {
         let shown = drawn(m, WINDOW)
         for text in ["mono", "Alpha Mono", "Beta Mono"] { assert shown.texts.contains(text) }
         assert !shown.texts.contains("Gamma Code")
+    }
+}
+
+test "the chosen row shows arrows around its value without shifting it, except Font and font size limits" {
+    provide { ui.WindowHost } {
+        for density in [brex.look.Density.Compact, .Comfortable] {
+            let m = Menu.new()
+            m.settings.look.density = density
+            m.open(WINDOW)
+
+            // Font opens a list, so it has no arrows.
+            let on_font = drawn(m, WINDOW)
+            assert !on_font.texts.contains("‹") && !on_font.texts.contains("›")
+            let size_x = run_x(on_font, "13")
+
+            // Font size shows both arrows between its limits, and its value stays put.
+            let _ = pressed(mut m, [DOWN])
+            let mid = drawn(m, WINDOW)
+            assert mid.texts.contains("‹") && mid.texts.contains("›")
+            assert run_x(mid, "13") == size_x
+
+            // At the minimum only the right arrow shows, and at the maximum only the left.
+            m.settings.font_size = brex.settings.FONT_MIN
+            let low = drawn(m, WINDOW)
+            assert !low.texts.contains("‹") && low.texts.contains("›")
+
+            m.settings.font_size = brex.settings.FONT_MAX
+            let high = drawn(m, WINDOW)
+            assert high.texts.contains("‹") && !high.texts.contains("›")
+
+            // A long value still fits with its arrows in both looks.
+            m.settings.confirm_close = .Automatic
+            let _ = pressed(mut m, [DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN])
+            assert chosen_of(m) is .ConfirmClose
+            let confirm = drawn(m, WINDOW)
+            assert confirm.texts.contains("‹") && confirm.texts.contains("›")
+            assert confirm.texts.contains("When a program runs")
+        }
+    }
+}
+
+test "Main keys cycles through all modifiers and saves to the settings file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let current = loaded("")?
+        let m = opened()
+        m.follow(current)
+
+        let line = line_of(.ShortcutKeys)
+        assert !press_row(mut m, line, false)
+        assert chosen_of(m) is .ShortcutKeys
+        assert values(m)[10u64] == "Ctrl+Shift"
+
+        let _ = pressed(mut m, [RIGHT])
+        assert values(m)[10u64] == "Alt"
+        let _ = m.save(mut current)
+        assert current.settings.shortcut_keys is .Alt
+        assert std.sys.Fs.read_text(FILE)? == "shortcut_keys = \"alt\"\n"
+
+        let _ = pressed(mut m, [ENTER])
+        assert values(m)[10u64] == "Alt+Shift"
+        let _ = pressed(mut m, [LEFT, LEFT, LEFT])
+        assert values(m)[10u64] == "Super+Shift"
+        assert !press_row(mut m, line, true)
+        assert values(m)[10u64] == "Ctrl+Shift"
     }
 }

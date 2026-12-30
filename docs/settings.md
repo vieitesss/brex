@@ -8,10 +8,10 @@ in your Rex config:
 rex.bind("ctrl+space>o", "client.settings.open")
 ```
 
-Up and down move between the rows, left and right change a value, and Enter or a click on a value
-goes to the next one. Font opens a list of the installed monospace fonts: type to narrow it, and
-press Escape to go back. Each change shows at once and is saved to the settings file, whose path is
-the menu's last line.
+Up and down move between the rows, left and right change the chosen value shown between `‹` and `›`,
+and Enter or a click on a value goes to the next one. Font opens a list of the installed monospace
+fonts: type to narrow it, and press Escape to go back. Each change shows at once and is saved to the
+settings file, whose path is the menu's last line.
 
 brex reads `$XDG_CONFIG_HOME/brex/settings.toml`, or `~/.config/brex/settings.toml`. It works
 without the file and doesn't create it. Write one `key = value` a line, with `#` comments. A change
@@ -30,6 +30,7 @@ shows in every open brex window within about a second.
 | `animations` | `true` glides splits to their places as they open, close or zoom, slides tabs to theirs when their order or number changes or the bar scrolls to the active one, fades the highlight to the focused one, bounces the icon of a tab whose program waits for you or failed, scrolls a pane smoothly with the wheel or, on Wayland, a touchpad, where a flick keeps it moving, and glides a pane's cursor to its new cell; with `false` the cursor jumps there | `true` |
 | `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"automatic"` |
 | `last_tab` | `"close_session"` removes a session that runs out of tabs, `"keep_session"` gives it a new one | `"close_session"` |
+| `shortcut_keys` | `"ctrl+shift"`, `"alt"`, `"alt+shift"`, `"ctrl+alt"`, `"super"` or `"super+shift"`: the modifier for brex's main tab, split, session and zoom shortcuts | `"ctrl+shift"` |
 | `icons` | a folder of your own PNG icons for programs; a `~` at its start is your home; only the file sets it | `""` |
 
 `"automatic"` asks when a program other than the shell runs in what would close. The question names
@@ -65,5 +66,6 @@ These programs use another name:
 A program without a usable file keeps its drawn icon. brex reads each file once: to load a file you
 changed, restart brex.
 
-A tab name you give by hand is used whatever `tab_names` says. brex ignores a key it doesn't know.
+A tab name you give by hand is used whatever `tab_names` says. A desktop may keep Super keys for
+itself, as Omarchy does with Super+W. brex ignores a key it doesn't know.
 A bad value counts as that key's default, and brex names the line on stderr.
