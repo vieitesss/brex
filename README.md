@@ -174,7 +174,7 @@ mise run install                      # build this checkout and install it in ~/
 
 The commit hook checks the working tree, not only what is staged.
 
-brex uses a [fork of Blood](https://github.com/vieitesss/blood) (branch `linux-text-fixes-v0.0.25-ttc`) for
+brex uses a [fork of Blood](https://github.com/vieitesss/blood) (branch `brex-motion-touchpad`) for
 Linux text fixes: missing characters come from other installed fonts, fixed-width ones first for
 terminal text, right-to-left words keep their order, text draws at every size with bitmap fonts,
 emoji draw in color from a font such as Noto Color Emoji, and a font after the first in its collection
