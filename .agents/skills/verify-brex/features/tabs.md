@@ -10,6 +10,7 @@ the directory of the current one.
 - `tab-cwd` starts the new tab in the current directory.
 - `tab-switch` shows another tab.
 - `tab-close` closes the shown tab.
+- `tab-cross` closes any tab with a click on the cross it shows under the pointer.
 - `tab-start` opens the window on a named tab.
 - `tab-move` drags a tab to another place, which Rex keeps.
 - `tab-exit` moves to another tab when a tab's program ends.
@@ -93,6 +94,7 @@ animations are off.
 - Press ctrl+shift+t, or click `+`, for a new tab.
 - Click a tab, or use the keys the user bound for next, previous and numbered tabs.
 - Use the key the user bound to close a tab, or end its program.
+- Point at a tab and click the cross at its right end, before the room for the status mark.
 - Drag a tab along the bar. Escape, or letting go where it started, puts it back.
 - Run `brex -s NAME -w TAB`, with the tab's number or label.
 
@@ -109,6 +111,7 @@ Preconditions:
 - **Next and previous.** Run `$d key -M ctrl -k space -m ctrl .`, then `$d title`: `tab 2/3`. Run `$d key -M ctrl -k space -m ctrl ,`, then `$d title`: `tab 1/3`.
 - **Go to a number.** Run `$d key -M ctrl -M alt -k 2 -m alt -m ctrl`, then `$d title`: `tab 2/3`.
 - **Close.** Run `$d key -M ctrl -k space -m ctrl x`, then `$d title` and `$d view alpha`. Both show two tabs.
+- **Close by the cross.** With three tabs and the first shown, `$d pointer move 400 12; $d shot cross` shows a cross on the second tab only, and `$d pointer move 491 12` tints it. `$d click 491 12`, then `$d title`: `tab 1/2`. The cross is hidden while a tab is dragged, and letting go off it closes nothing.
 - **Program ends.** Run `$d key exit -k Return`, then `$d title`: `tab 1/1`.
 - **Start on a tab.** Press ctrl+shift+t once more, then run `$d close` and `$d open -s alpha -w 1`. The title says `tab 1/2`.
 - **Icons.** Run `$d key "exec -a claude sleep 60" -k Return` in one tab and `$d key "exec -a nvim sleep 60" -k Return` in another, then `$d shot icons`. The first has a red square with `*`, the second a blue one with `< >`, and a shell's is magenta with `>_`.

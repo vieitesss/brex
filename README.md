@@ -45,6 +45,9 @@ Open **brex** from your app launcher, or run it:
 | `brex -s work` | the session `work` |
 | `brex -s work -w notes` | its window `notes`, which brex shows as a tab |
 
+The tab under the pointer has a cross at its right end. Click it to close that tab, whether or not
+it is the one shown.
+
 Your Rex shortcuts work in brex too. It adds these, which your Rex config can change:
 
 | Keys | Do |
