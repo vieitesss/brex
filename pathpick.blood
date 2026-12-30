@@ -22,14 +22,6 @@ priv const MESSAGE_ROWS_DOWN: f32 = 2.0
 /// How strongly the chosen path's cells are covered; its text shows through.
 priv const HIGHLIGHT: f32 = 0.35
 
-/// The first character that is not a control character, and the two that bound the second set.
-priv const SPACE: u64 = 0x20u64
-priv const DELETE: u64 = 0x7Fu64
-priv const LAST_CONTROL: u64 = 0x9Fu64
-/// The characters a shell reads as more than a name, wherever they are. zsh reads `#` and `~`
-/// with its `EXTENDED_GLOB` option on.
-priv const SPECIAL: str = " |&;<>()$`\\\"'*?[]{}!^#~"
-
 /// An action of the menu.
 @derive(Copy, Eq)
 pub enum Action {
@@ -39,15 +31,24 @@ pub enum Action {
     InsertRelative,
 }
 
-/// The menu's rows, top to bottom.
-priv const ACTIONS: [Action; 3] = [.Copy, .Insert, .InsertRelative]
-
-priv fn key_of(action: Action) -> str {
-    match action { .Copy => "y", .Insert => "i", .InsertRelative => "I" }
+/// A row of the menu: what to type for its action, and what it says.
+priv struct Row {
+    action: Action,
+    key: str,
+    shift: bool,
+    name: str,
 }
 
-priv fn name_of(action: Action) -> str {
-    match action { .Copy => "Copy", .Insert => "Insert", .InsertRelative => "Insert relative" }
+/// The menu's rows, top to bottom.
+priv const ROWS: [Row; 3] = [
+    Row { action: .Copy, key: "y", shift: false, name: "Copy" },
+    Row { action: .Insert, key: "i", shift: false, name: "Insert" },
+    Row { action: .InsertRelative, key: "i", shift: true, name: "Insert relative" },
+]
+
+/// The key of `row` as the menu shows it.
+priv fn shown_key(row: Row) -> str {
+    if row.shift { std.text.ascii_upper_str(row.key) } else { row.key.clone() }
 }
 
 /// What an event asks for.
@@ -271,14 +272,10 @@ pub fn Paths.feed(mut p: Paths, event: ui.engine.HostEvent) -> Fed {
     if p.showing is .Menu { .. } {
         // Shift rather than the case typed tells the keys apart, so that Caps Lock changes nothing.
         let shift = (event.mods & brex.keys.BIT_SHIFT) != 0u32
-        let action: Action = if typed == "y" && !shift {
-            .Copy
-        } else if typed == "i" {
-            if shift { .InsertRelative } else { .Insert }
-        } else {
-            return .Stay
+        for row in ROWS {
+            if row.key == typed && row.shift == shift { return run(p, row.action) }
         }
-        return run(p, action)
+        return .Stay
     }
 
     type_letter(mut p, typed)
@@ -297,8 +294,8 @@ priv fn click(p: Paths, event: ui.engine.HostEvent) -> Fed {
     if !panel.rect.contains(x, y) { return .Cancel }
     if !(ui.engine.button_from_mods(event.mods) is .Left) { return .Stay }
 
-    for i in 0u64..ACTIONS.len() {
-        if row_rect(panel, i).contains(x, y) { return run(p, ACTIONS[i]) }
+    for i in 0u64..ROWS.len() {
+        if row_rect(panel, i).contains(x, y) { return run(p, ROWS[i].action) }
     }
     .Stay
 }
@@ -306,34 +303,6 @@ priv fn click(p: Paths, event: ui.engine.HostEvent) -> Fed {
 /// Where row `i` of the menu is.
 priv fn row_rect(panel: Panel, i: u64) -> ui.Rect {
     ui.Rect.new(panel.rect.x, panel.rows_top + i.to_f32() * panel.row_h, panel.rect.w, panel.row_h)
-}
-
-/// What to type for `path`: relative to `folder` when it is given, and quoted for the shell where
-/// it needs it. None for a path with a control character, which is never typed.
-pub fn typed_path(path: str, folder: Option<str>) -> Option<str> {
-    for c in path.chars() {
-        let code = c.to_u64()
-        if code < SPACE || code >= DELETE && code <= LAST_CONTROL { return .None }
-    }
-
-    let text = match folder {
-        .Some(base) => std.path.relative(base, path),
-        .None => path.clone(),
-    }
-    // A program would read the name as an option.
-    if text.starts_with("-") { text = "./$text" }
-
-    // zsh reads a word that starts with `=` as a command's path.
-    let special = text.starts_with("=")
-    for c in text.chars() {
-        for other in SPECIAL.chars() {
-            if c == other { special = true }
-        }
-    }
-    if !special { return .Some(text) }
-
-    let inside = text.replace("'", "'\\''")
-    .Some("'$inside'")
 }
 
 /// The label letter for a typed character, in either case.
@@ -467,15 +436,15 @@ priv fn place_menu<Msg>(mut v: ui.View<Msg>, title: str, rects: Vec<brex.termina
 
     let key_w: f32 = 0.0
     let name_w: f32 = 0.0
-    for action in ACTIONS {
-        key_w = std.num.max(key_w, v.measure_text(key_of(action), st.font))
-        name_w = std.num.max(name_w, v.measure_text(name_of(action), st.font))
+    for row in ROWS {
+        key_w = std.num.max(key_w, v.measure_text(shown_key(row), st.font))
+        name_w = std.num.max(name_w, v.measure_text(row.name, st.font))
     }
     let widest = std.num.max(v.measure_text(title, st.name_font), key_w + margin + name_w)
     let width = std.num.min(std.f32.ceil(widest) + chrome, window.0)
 
     // In a window too low for it, the lines close up.
-    let full = sizes.line_h + sizes.row_h * ACTIONS.len().to_f32()
+    let full = sizes.line_h + sizes.row_h * ROWS.len().to_f32()
     let squeeze = std.num.min(1.0, std.num.max(0.0, window.1 - chrome) / full)
     let line_h = sizes.line_h * squeeze
     let row_h = sizes.row_h * squeeze
@@ -507,7 +476,7 @@ priv fn draw_menu<Msg>(label: Label, colors: brex.theme.Colors, density: brex.lo
             v.row("brex_path_menu_title", menu_line(panel.line_h, panel.margin), { mut v =>
                 v.text("brex_path_menu_path", fit_middle(mut v, title, text_w, st.name_font), st.name)
             })
-            for i in 0u64..ACTIONS.len() {
+            for i in 0u64..ROWS.len() {
                 v.col_at("brex_path_menu_row", i, sized(inner_w, panel.row_h, plain), { mut v =>
                     v.row("brex_path_menu_line", menu_line(panel.row_h, panel.margin), { mut v =>
                         let key = ui.Box {
@@ -516,9 +485,9 @@ priv fn draw_menu<Msg>(label: Label, colors: brex.theme.Colors, density: brex.lo
                             align: ui.Align.Center,
                         }
                         v.row("brex_path_menu_key_box", key, { mut v =>
-                            v.text("brex_path_menu_key", key_of(ACTIONS[i]), st.quiet)
+                            v.text("brex_path_menu_key", shown_key(ROWS[i]), st.quiet)
                         })
-                        v.text("brex_path_menu_name", name_of(ACTIONS[i]), st.text)
+                        v.text("brex_path_menu_name", ROWS[i].name, st.text)
                     })
                 })
             }
@@ -648,31 +617,6 @@ test "past 676 paths, the lowest on screen get the labels" {
     assert labels.len() == 676u64
     assert labels[0u64].letters == "aa" && labels[0u64].rects[0u64].y == 699.0
     assert labels[675u64].letters == "mm" && labels[675u64].rects[0u64].y == 24.0
-}
-
-test "a path is quoted only for what a shell would read as more than its name" {
-    let plain = ["/p/a-b_c.d+e,f%g:h@i", "/p/c=d", "/p/ñ…"]
-    for path in plain { assert typed_path(path, .None) == .Some(path.clone()) }
-    for name in ["a b", "a;b", "a&b", "a|b", "a<b", "a>b", "a(b)", "a$$b", "a`b", "a\\b", "a\"b", "a*b", "a?b", "a[b]",
-        "a{b}", "a!b", "a^b", "a#b", "a~b"] {
-        assert typed_path("/p/$name", .None) == .Some("'/p/$name'")
-    }
-    // Only a relative path can have them at its start.
-    for name in ["~a", "#a", "=a"] { assert typed_path("/p/$name", .Some("/p")) == .Some("'$name'") }
-    assert typed_path("/p/it's", .None) == .Some("'/p/it'\\''s'")
-}
-
-test "a relative path climbs out of the folder, and never starts like an option" {
-    assert typed_path("/a/b/c", .Some("/a/d/e")) == .Some("../../b/c")
-    assert typed_path("/a/b", .Some("/a/b")) == .Some(".")
-    assert typed_path("/a/-rf", .Some("/a")) == .Some("./-rf")
-    assert typed_path("/a/- x", .Some("/a")) == .Some("'./- x'")
-}
-
-test "a path with a control character is never typed" {
-    for path in ["/p/a\nb", "/p/a\rb", "/p/a\tb", "/p/a\u{1b}b", "/p/a\u{7f}b", "/p/a\u{9b}b"] {
-        assert typed_path(path, .None) is .None
-    }
 }
 
 priv fn test_path(x: f32, y: f32) -> Vec<brex.terminal.Rect> {
