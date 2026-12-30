@@ -57,10 +57,33 @@ priv fn available_actions() -> Vec<str> {
     return names
 }
 
-priv fn keymap_request() -> brex.rex.KeymapRequest {
+/// The modifier combination for brex's main built-in shortcuts.
+@derive(Copy, Eq)
+pub enum ShortcutKeys {
+    CtrlShift,
+    Alt,
+    AltShift,
+    CtrlAlt,
+    Super,
+    SuperShift,
+}
+
+/// The prefix Rex uses for `keys`, without the trailing `+`.
+pub fn ShortcutKeys.prefix(keys: ShortcutKeys) -> str {
+    match keys {
+        .CtrlShift => "ctrl+shift",
+        .Alt => "alt",
+        .AltShift => "alt+shift",
+        .CtrlAlt => "ctrl+alt",
+        .Super => "super",
+        .SuperShift => "super+shift",
+    }
+}
+
+priv fn keymap_request(keys: ShortcutKeys) -> brex.rex.KeymapRequest {
     let layer = brex.rex.KeymapLayer {
         name: "brex",
-        bindings: default_bindings(),
+        bindings: default_bindings(keys),
     }
     return brex.rex.KeymapRequest {
         actions: client_actions(),
@@ -85,14 +108,15 @@ priv fn tab_goto_binding(index: u64) -> brex.rex.KeymapLayerBinding {
     brex.rex.KeymapLayerBinding { keys: ["alt+$index"], action: TAB_GOTO, args: .Some(args.finish()) }
 }
 
-priv fn default_bindings() -> Vec<brex.rex.KeymapLayerBinding> {
+priv fn default_bindings(keys: ShortcutKeys) -> Vec<brex.rex.KeymapLayerBinding> {
+    let p = keys.prefix()
     let bindings = [
-        binding("ctrl+shift+t", TAB_NEW),
-        binding("ctrl+shift+w", PANE_CLOSE),
-        binding("ctrl+shift+s", SESSION_PICK),
-        direction_binding("ctrl+shift+o", PANE_SPLIT, "right"),
-        direction_binding("ctrl+shift+e", PANE_SPLIT, "down"),
-        binding("ctrl+shift+enter", PANE_ZOOM),
+        binding("$p+t", TAB_NEW),
+        binding("$p+w", PANE_CLOSE),
+        binding("$p+s", SESSION_PICK),
+        direction_binding("$p+o", PANE_SPLIT, "right"),
+        direction_binding("$p+e", PANE_SPLIT, "down"),
+        binding("$p+enter", PANE_ZOOM),
         binding("ctrl+tab", TAB_NEXT),
         binding("ctrl+shift+tab", TAB_PREVIOUS),
     ]
@@ -119,19 +143,20 @@ pub struct Shortcuts {
     covered: brex.keys.Matcher, // the bindings that act while a panel has the keys
     hash: str,
     server_actions: Vec<brex.rex.KeymapActionInfo>,
+    main_keys: ShortcutKeys = .CtrlShift,
 }
 
 /// Asks Rex for the bindings and keeps the ones for the actions this module runs.
-pub fn Shortcuts.load(mut rex: brex.rex.Control) -> Shortcuts
+pub fn Shortcuts.load(mut rex: brex.rex.Control, keys: ShortcutKeys = .CtrlShift) -> Shortcuts
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    let .Some(loaded) = fetch(mut rex)? else { return from_bindings([]) }
+    let .Some(loaded) = fetch(mut rex, keys)? else { return from_bindings([]) }
     return loaded
 }
 
-priv fn fetch(mut rex: brex.rex.Control) -> Option<Shortcuts>
+priv fn fetch(mut rex: brex.rex.Control, keys: ShortcutKeys) -> Option<Shortcuts>
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
     let resolved = try {
-        rex.keymap(keymap_request())?
+        rex.keymap(keymap_request(keys))?
     } catch {
         brex.rex.Error.Refused { code, message } => {
             let detail = "${code}: ${message}".replace("\r", " ").replace("\n", " ")
@@ -141,11 +166,11 @@ priv fn fetch(mut rex: brex.rex.Control) -> Option<Shortcuts>
         e => fail e,
     }
     let brex.rex.Keymap { bindings, actions, hash } = move resolved
-    .Some(from_keymap(move bindings, move actions, hash))
+    .Some(from_keymap(move bindings, move actions, hash, keys))
 }
 
 priv fn from_keymap(move bindings: Vec<brex.rex.KeymapBinding>,
-    move actions: Vec<brex.rex.KeymapActionInfo>, hash: str) -> Shortcuts {
+    move actions: Vec<brex.rex.KeymapActionInfo>, hash: str, main_keys: ShortcutKeys) -> Shortcuts {
     let available = available_actions()
     for action in actions {
         available.push(action.name.clone())
@@ -166,6 +191,7 @@ priv fn from_keymap(move bindings: Vec<brex.rex.KeymapBinding>,
         covered: brex.keys.Matcher.new(move picked, covered_actions()),
         hash: hash.clone(),
         server_actions: move actions,
+        main_keys,
     }
 }
 
@@ -208,10 +234,11 @@ pub fn Shortcuts.same_hash(s: Shortcuts, hash: str) -> bool {
 }
 
 /// Fetches the keymap again and swaps it in, returning any half-typed keys the old one held.
-pub fn Shortcuts.reload(mut s: Shortcuts, mut rex: brex.rex.Control) -> Vec<ui.engine.HostEvent>
+pub fn Shortcuts.reload(mut s: Shortcuts, mut rex: brex.rex.Control,
+    keys: Option<ShortcutKeys> = .None) -> Vec<ui.engine.HostEvent>
     needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { brex.rex.Error } {
-    let .Some(fresh) = fetch(mut rex)? else { return [] }
-    let Shortcuts { matcher, covered, hash, server_actions } = move fresh
+    let .Some(fresh) = fetch(mut rex, keys ?? s.main_keys)? else { return [] }
+    let Shortcuts { matcher, covered, hash, server_actions, main_keys } = move fresh
 
     let released = s.matcher.take_held()
     let events: Vec<ui.engine.HostEvent> = []
@@ -222,6 +249,7 @@ pub fn Shortcuts.reload(mut s: Shortcuts, mut rex: brex.rex.Control) -> Vec<ui.e
     s.covered = covered
     s.hash = hash
     s.server_actions = server_actions
+    s.main_keys = main_keys
     events
 }
 
@@ -952,9 +980,9 @@ priv fn key_press(mods: u32, code: i32) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns: 0u64 }
 }
 
-priv fn shortcuts_from_defaults() -> brex.actions.Shortcuts {
+priv fn shortcuts_from_defaults(keys: brex.actions.ShortcutKeys = .CtrlShift) -> brex.actions.Shortcuts {
     let raw: Vec<brex.keys.Binding> = []
-    for item in brex.actions.default_bindings() {
+    for item in brex.actions.default_bindings(keys) {
         raw.push(brex.keys.Binding {
             keys: item.keys.clone(),
             action: item.action.clone(),
@@ -1011,6 +1039,43 @@ test "each new built-in shortcut fires its action with its args, and plain ctrl+
     assert_fires(mut s, cas, ui.engine.HOST_KEY_DOWN, "pane.resize", .Some("down"), .None)
 
     assert s.feed(key_press(ctrl.host_bits(), t.to_i32())) is .Forward { .. }
+}
+
+test "choosing another modifier moves only the main shortcuts in the keymap request" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([ok(1, "{\"bindings\":[]}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let _ = brex.actions.Shortcuts.load(mut c, .Alt)?
+        assert sent_at(server, "client.keymap", "{\"actions\":[{\"name\":\"client.tab.new\",\"kind\":\"client\",\"title\":\"New Tab\"},{\"name\":\"client.tab.next\",\"kind\":\"client\",\"title\":\"Next Tab\"},{\"name\":\"client.tab.previous\",\"kind\":\"client\",\"title\":\"Previous Tab\"},{\"name\":\"client.tab.goto\",\"kind\":\"client\",\"title\":\"Go to Tab\"},{\"name\":\"client.tab.close\",\"kind\":\"client\",\"title\":\"Close Tab\"},{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\"},{\"name\":\"pane.focus\",\"kind\":\"client\",\"title\":\"Focus Pane\"},{\"name\":\"pane.zoom\",\"kind\":\"client\",\"title\":\"Zoom Pane\"},{\"name\":\"pane.close\",\"kind\":\"client\",\"title\":\"Close Pane\"},{\"name\":\"pane.send_key\",\"kind\":\"client\",\"title\":\"Send Key\"},{\"name\":\"pane.resize\",\"kind\":\"client\",\"title\":\"Resize Pane\"},{\"name\":\"client.font.increase\",\"kind\":\"client\",\"title\":\"Increase Font Size\"},{\"name\":\"client.font.decrease\",\"kind\":\"client\",\"title\":\"Decrease Font Size\"},{\"name\":\"client.font.reset\",\"kind\":\"client\",\"title\":\"Reset Font Size\"},{\"name\":\"client.config.reload\",\"kind\":\"client\",\"title\":\"Reload Configuration\"},{\"name\":\"client.session.pick\",\"kind\":\"client\",\"title\":\"Switch Session\"},{\"name\":\"session.select\",\"kind\":\"client\",\"title\":\"Select Session\"},{\"name\":\"client.settings.open\",\"kind\":\"client\",\"title\":\"Settings\"},{\"name\":\"client.paths.pick\",\"kind\":\"client\",\"title\":\"Pick a Path\"}],\"server_actions\":\"all\",\"defaults\":[{\"name\":\"brex\",\"bindings\":[{\"keys\":[\"alt+t\"],\"action\":\"client.tab.new\"},{\"keys\":[\"alt+w\"],\"action\":\"pane.close\"},{\"keys\":[\"alt+s\"],\"action\":\"client.session.pick\"},{\"keys\":[\"alt+o\"],\"action\":\"pane.split\",\"args\":{\"direction\":\"right\"}},{\"keys\":[\"alt+e\"],\"action\":\"pane.split\",\"args\":{\"direction\":\"down\"}},{\"keys\":[\"alt+enter\"],\"action\":\"pane.zoom\"},{\"keys\":[\"ctrl+tab\"],\"action\":\"client.tab.next\"},{\"keys\":[\"ctrl+shift+tab\"],\"action\":\"client.tab.previous\"},{\"keys\":[\"alt+1\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":1}},{\"keys\":[\"alt+2\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":2}},{\"keys\":[\"alt+3\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":3}},{\"keys\":[\"alt+4\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":4}},{\"keys\":[\"alt+5\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":5}},{\"keys\":[\"alt+6\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":6}},{\"keys\":[\"alt+7\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":7}},{\"keys\":[\"alt+8\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":8}},{\"keys\":[\"alt+9\"],\"action\":\"client.tab.goto\",\"args\":{\"index\":9}},{\"keys\":[\"ctrl+alt+left\"],\"action\":\"pane.focus\",\"args\":{\"direction\":\"left\"}},{\"keys\":[\"ctrl+alt+right\"],\"action\":\"pane.focus\",\"args\":{\"direction\":\"right\"}},{\"keys\":[\"ctrl+alt+up\"],\"action\":\"pane.focus\",\"args\":{\"direction\":\"up\"}},{\"keys\":[\"ctrl+alt+down\"],\"action\":\"pane.focus\",\"args\":{\"direction\":\"down\"}},{\"keys\":[\"ctrl+alt+shift+left\"],\"action\":\"pane.resize\",\"args\":{\"direction\":\"left\"}},{\"keys\":[\"ctrl+alt+shift+right\"],\"action\":\"pane.resize\",\"args\":{\"direction\":\"right\"}},{\"keys\":[\"ctrl+alt+shift+up\"],\"action\":\"pane.resize\",\"args\":{\"direction\":\"up\"}},{\"keys\":[\"ctrl+alt+shift+down\"],\"action\":\"pane.resize\",\"args\":{\"direction\":\"down\"}},{\"keys\":[\"ctrl+=\"],\"action\":\"client.font.increase\"},{\"keys\":[\"ctrl++\"],\"action\":\"client.font.increase\"},{\"keys\":[\"ctrl+-\"],\"action\":\"client.font.decrease\"},{\"keys\":[\"ctrl+0\"],\"action\":\"client.font.reset\"},{\"keys\":[\"ctrl+,\"],\"action\":\"client.settings.open\"}]}]}")
+    }
+}
+
+test "reloading with new modifier replaces old shortcuts, and a refused reload keeps them" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let (c, server) = test_replies([
+            ok(1, "{\"bindings\":[{\"keys\":[\"ctrl+shift+t\"],\"action\":\"client.tab.new\"}]}"),
+            ok(2, "{\"bindings\":[{\"keys\":[\"alt+t\"],\"action\":\"client.tab.new\"}]}"),
+            failed(3, "invalid_config", "refused"),
+        ])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        let s = brex.actions.Shortcuts.load(mut c, .CtrlShift)?
+        let cs = brex.keys.Mods { super: false, shift: true, alt: false, ctrl: true }
+        let alt = brex.keys.Mods { super: false, shift: false, alt: true, ctrl: false }
+        let t: u8 = 't'
+
+        assert_fires(mut s, cs, t.to_i32(), "client.tab.new", .None, .None)
+
+        let _ = brex.actions.Shortcuts.reload(mut s, mut c, .Some(.Alt))?
+        assert s.feed(brex.keys.event_to_bindings(key_press(cs.host_bits(), t.to_i32()))) is .Forward { .. }
+        assert_fires(mut s, alt, t.to_i32(), "client.tab.new", .None, .None)
+
+        let _ = brex.actions.Shortcuts.reload(mut s, mut c, .Some(.Super))?
+        assert_fires(mut s, alt, t.to_i32(), "client.tab.new", .None, .None)
+    }
 }
 
 test "a refused keymap request prints one line and still opens with no shortcuts" {

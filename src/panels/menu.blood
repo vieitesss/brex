@@ -22,6 +22,7 @@ priv enum Item {
     SplitHeaders,
     ConfirmClose,
     LastTab,
+    ShortcutKeys,
 }
 
 /// One line of the list: a small heading, or a setting.
@@ -36,6 +37,7 @@ priv fn lines() -> Vec<Line> {
         .Heading("Appearance"), .Row(.Colors), .Row(.Look), .Row(.TabNames),
         .Heading("Splits"), .Row(.HighlightSplit), .Row(.DimSplits), .Row(.SplitHeaders),
         .Heading("Closing"), .Row(.ConfirmClose), .Row(.LastTab),
+        .Heading("Shortcuts"), .Row(.ShortcutKeys),
     ]
 }
 
@@ -51,6 +53,7 @@ priv fn label(item: Item) -> str {
         .SplitHeaders => "Headers",
         .ConfirmClose => "Ask before closing",
         .LastTab => "Closing the last tab",
+        .ShortcutKeys => "Main keys",
     }
 }
 
@@ -71,6 +74,14 @@ priv fn value(s: brex.settings.Settings, item: Item) -> str {
             .Always => "Always",
         },
         .LastTab => match s.last_tab { .CloseSession => "Closes the session", .KeepSession => "Opens a new tab" },
+        .ShortcutKeys => match s.shortcut_keys {
+            .CtrlShift => "Ctrl+Shift",
+            .Alt => "Alt",
+            .AltShift => "Alt+Shift",
+            .CtrlAlt => "Ctrl+Alt",
+            .Super => "Super",
+            .SuperShift => "Super+Shift",
+        },
     }
 }
 
@@ -100,6 +111,14 @@ priv fn stepped(s: brex.settings.Settings, item: Item, step: i64) -> Option<brex
             .Always => if forward { .Never } else { .Automatic },
         }),
         .LastTab => .LastTab(match s.last_tab { .CloseSession => .KeepSession, .KeepSession => .CloseSession }),
+        .ShortcutKeys => .ShortcutKeys(match s.shortcut_keys {
+            .CtrlShift => if forward { .Alt } else { .SuperShift },
+            .Alt => if forward { .AltShift } else { .CtrlShift },
+            .AltShift => if forward { .CtrlAlt } else { .Alt },
+            .CtrlAlt => if forward { .Super } else { .AltShift },
+            .Super => if forward { .SuperShift } else { .CtrlAlt },
+            .SuperShift => if forward { .CtrlShift } else { .Super },
+        }),
     })
 }
 
@@ -788,7 +807,7 @@ priv fn values(m: Menu) -> Vec<str> {
     out
 }
 
-test "one list with four headings, and a value on every row" {
+test "one list with five headings, and a value on every row" {
     let text: Vec<str> = []
     for line in lines() {
         text.push(match line { .Heading(name) => name.clone(), .Row(item) => label(item) })
@@ -799,10 +818,11 @@ test "one list with four headings, and a value on every row" {
         "Appearance", "Colors", "Look", "Tab names",
         "Splits", "Highlight the focused split", "Dim the others", "Headers",
         "Closing", "Ask before closing", "Closing the last tab",
+        "Shortcuts", "Main keys",
     ]
     assert values(opened()) == [
         "System default", "13", "Omarchy theme", "Compact", "Program titles", "On", "On", "On", "Never",
-        "Closes the session",
+        "Closes the session", "Ctrl+Shift",
     ]
 }
 
@@ -842,7 +862,7 @@ test "up and down stop at the first and last row" {
 
     for _ in 0..20 { let _ = pressed(mut m, [DOWN]) }
     let _ = pressed(mut m, [ENTER])
-    assert values(m)[9u64] == "Opens a new tab"
+    assert values(m)[10u64] == "Alt"
 }
 
 test "the font size goes by 1 from 6 to 72" {
@@ -969,7 +989,7 @@ test "in the smallest windows the list scrolls, keeping the chosen row in view" 
             m.settings.look.density = density
             m.open(window)
 
-            for row in 0..10u64 {
+            for row in 0..11u64 {
                 let .Some(at) = place_of(m) else { assert false; return }
                 assert at.panel.y >= 0.0 && at.panel.y + at.panel.h <= window.1
                 assert at.shown >= 1u64
@@ -1008,7 +1028,7 @@ test "the wheel scrolls the list without choosing another row" {
     assert first_line(m) == 1u64
     for _ in 0..40 { let _ = m.feed(wheel(true)) }
     let .Some(at) = place_of(m) else { assert false; return }
-    assert first_line(m) + at.shown == 14u64
+    assert first_line(m) + at.shown == 16u64
     assert chosen_of(m) is .Font
 
     for _ in 0..40 { let _ = m.feed(wheel(false)) }
@@ -1096,7 +1116,8 @@ test "the panel shows every heading, row and value, and where the file is, as pl
                 "Terminal", "Font", "System default", "Font size", "13", "Appearance", "Colors", "Omarchy theme",
                 "Look", "Tab names", "Program titles", "Splits", "Highlight the focused split",
                 "Dim the others", "Headers", "Closing", "Ask before closing", "Never",
-                "Closing the last tab", "Closes the session", "~/.config/brex/settings.toml",
+                "Closing the last tab", "Closes the session",
+                "~/.config/brex/settings.toml",
             ] {
                 assert shown.texts.contains(text)
             }
@@ -1106,6 +1127,12 @@ test "the panel shows every heading, row and value, and where the file is, as pl
             let .Some(list) = shown.list else { assert false; return }
             assert panel.x == at.panel.x && panel.y == at.panel.y && panel.w == at.panel.w && panel.h == at.panel.h
             assert list.y == at.list_top && list.h == at.shown.to_f32() * at.row_h
+
+            for _ in 0..20 { let _ = pressed(mut m, [DOWN]) }
+            let bottom = drawn(m, WINDOW)
+            for text in ["Shortcuts", "Main keys", "Ctrl+Shift"] {
+                assert bottom.texts.contains(text)
+            }
         }
     }
 }
@@ -1310,5 +1337,31 @@ test "the chosen row shows arrows around its value without shifting it, except F
             assert confirm.texts.contains("‹") && confirm.texts.contains("›")
             assert confirm.texts.contains("When a program runs")
         }
+    }
+}
+
+test "Main keys cycles through all modifiers and saves to the settings file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let current = loaded("")?
+        let m = opened()
+        m.follow(current)
+
+        let line = line_of(.ShortcutKeys)
+        assert !press_row(mut m, line, false)
+        assert chosen_of(m) is .ShortcutKeys
+        assert values(m)[10u64] == "Ctrl+Shift"
+
+        let _ = pressed(mut m, [RIGHT])
+        assert values(m)[10u64] == "Alt"
+        let _ = m.save(mut current)
+        assert current.settings.shortcut_keys is .Alt
+        assert std.sys.Fs.read_text(FILE)? == "shortcut_keys = \"alt\"\n"
+
+        let _ = pressed(mut m, [ENTER])
+        assert values(m)[10u64] == "Alt+Shift"
+        let _ = pressed(mut m, [LEFT, LEFT, LEFT])
+        assert values(m)[10u64] == "Super+Shift"
+        assert !press_row(mut m, line, true)
+        assert values(m)[10u64] == "Ctrl+Shift"
     }
 }

@@ -71,8 +71,10 @@ the window while it is floating.
 10 counted runs each after one warm-up, and prints median, min and max. It uses the run's private
 server and sway, leaves no window open, and takes under a minute.
 
-brex binds ctrl+shift+t, ctrl+shift+w, ctrl+shift+s, ctrl+, and the terminal font keys (ctrl+=,
-ctrl++, ctrl+-, ctrl+0). The other keys come from `scripts/init.lua`, a stand-in for the user's Rex config.
+brex binds ctrl+shift+t, ctrl+shift+w, ctrl+shift+s, ctrl+shift+o, ctrl+shift+e, ctrl+shift+enter
+(with the `shortcut_keys` modifier, ctrl+shift by default), ctrl+tab, ctrl+shift+tab, alt+1..9,
+ctrl+alt+arrows, ctrl+alt+shift+arrows, ctrl+, and the terminal font keys (ctrl+=, ctrl++, ctrl+-,
+ctrl+0). The other keys come from `scripts/init.lua`, a stand-in for the user's Rex config.
 For a new binding, edit the running copy at
 `/tmp/brex-verify-$UID/$RUN/home/.config/rex/init.lua` and press ctrl+space r.
 
