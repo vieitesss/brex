@@ -57,6 +57,17 @@ Your Rex shortcuts work in brex too. It adds these, which your Rex config can ch
 
 brex connects to `$REX_SERVER` when it is set to a Unix socket, and to your own Rex server otherwise.
 
+## Paths
+
+brex can label every path on screen that exists on disk, so you can choose one without the mouse.
+The action is `client.paths.pick` ("Pick a Path") and has no key until you bind it:
+
+```lua
+rex.bind("ctrl+space>f", "client.paths.pick")
+```
+
+Type a label to highlight its path. Escape, a click or the shortcut again cancels.
+
 ## Settings
 
 `ctrl+,` opens a menu with every setting over the session. Press it again or Escape, or click
