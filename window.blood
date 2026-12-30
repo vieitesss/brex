@@ -456,14 +456,111 @@ priv fn open_menu(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcut
     if live.overlay is .Some(_) { close_picker(mut live, mut shortcuts, mut scene, size) }
     // Unanswered, what would close stays.
     live.question = .None
-    shortcuts.clear_covered()
+    close_paths(mut live, mut shortcuts)
     live.menu.open(size)
 }
 
 priv fn close_menu(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts) {
     live.menu.close()
+    uncover(mut live, mut shortcuts)
+}
+
+/// Gives the keys and the drawing back to the blocks, once what covered them has gone.
+priv fn uncover(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts) {
     shortcuts.clear_covered()
     brex.contents.Contents.uncover(mut live.contents)
+}
+
+/// Takes the path labels, or their message, away and gives the keys back.
+priv fn close_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts) {
+    shortcuts.clear_covered()
+    drop_paths(mut live)
+}
+
+/// Takes the path labels, or their message, off the blocks.
+priv fn drop_paths(mut live: brex.live.Live) {
+    live.paths.close()
+    brex.contents.Contents.uncover(mut live.contents)
+}
+
+/// Labels the paths the blocks show, each looked up from its block's folder.
+priv fn open_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts, mut rex: brex.rex.Control, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    // The labels go where the blocks end up.
+    live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.end_animations(mut splits))
+    let screens = live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.screens(splits))
+    let folders: Vec<Option<str>> = []
+    for screen in screens {
+        folders.push(brex.actions.cwd_of(mut rex, live.state.session, live.state.view, screen.place.block)?)
+    }
+
+    live.paths.open(move screens, folders, now)
+    uncover(mut live, mut shortcuts)
+}
+
+/// Takes the path labels away once the blocks are no longer where they were placed.
+priv fn drop_moved_paths(mut live: brex.live.Live) {
+    if live.paths.moved(brex.splits.Splits.places(live.contents.splits)) { drop_paths(mut live) }
+}
+
+/// One event for what covers the blocks.
+@derive(Copy)
+priv enum Covered {
+    Quit,
+    Resized,
+    Event(brex.input.Event),
+}
+
+/// The next event for what covers the blocks, or none once the input runs out. A new app window
+/// size goes to the blocks at once; of the other events `Contents` takes only the focus.
+priv fn next_covered(mut live: brex.live.Live, mut win: ui.Window, mut input: Input,
+    mut scene: ui.Scene<Nothing>, now: u64) -> Option<Covered>
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let event = input.next() ?? return .None
+    if event.raw.kind == ui.engine.EV_QUIT { return .Some(.Quit) }
+
+    if event.decoded is .Size { .. } {
+        let size = input.size()
+        brex.contents.Contents.resize(mut live.contents, live.state.view, mut win, size, true, now)
+        resize_scene(mut scene, size.0, size.1)
+        return .Some(.Resized)
+    }
+
+    let _ = brex.contents.Contents.take(mut live.contents, mut win, event, true, now)
+    .Some(.Event(event))
+}
+
+/// Gives the input to the path labels, or the chosen path, until they are cancelled. Returns what
+/// that leads to, or none once the input runs out.
+priv fn paths_take(mut live: brex.live.Live, mut win: ui.Window, mut input: Input,
+    mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, now: u64) -> Option<SessionOutcome>
+    needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    while true {
+        drop_moved_paths(mut live)
+        if !live.paths.covers() { return .Some(.Continue) }
+
+        let event = match next_covered(mut live, mut win, mut input, mut scene, now) ?? return .None {
+            .Quit => return .Some(.Closed),
+            .Resized => continue,
+            .Event(event) => event,
+        }
+        let cancelled = match shortcuts.feed_covered(brex.keys.event_to_bindings(event.raw)) {
+            .Wait | .Swallow => false,
+            .Run { action, .. } => action == brex.actions.PATHS_PICK,
+            .Forward { events } => {
+                let cancel = false
+                for forwarded in events {
+                    if live.paths.feed(brex.keys.event_to_platform(forwarded)) { cancel = true }
+                }
+                cancel
+            }
+        }
+        if cancelled {
+            close_paths(mut live, mut shortcuts)
+            return .Some(.Continue)
+        }
+    }
+    .None
 }
 
 /// Gives one event to the open settings menu. Returns whether it closes it: by its shortcut, by
@@ -486,18 +583,15 @@ priv fn menu_event(mut menu: brex.menu.Menu, mut shortcuts: brex.actions.Shortcu
 priv fn menu_take(mut live: brex.live.Live, mut win: ui.Window, mut input: Input,
     mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, now: u64) -> Option<SessionOutcome>
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
-    while input.next() is .Some(event) {
-        if event.raw.kind == ui.engine.EV_QUIT { return .Some(.Closed) }
-        let size = input.size()
-        if event.decoded is .Size { .. } {
-            brex.contents.Contents.resize(mut live.contents, live.state.view, mut win, size, true, now)
-            resize_scene(mut scene, size.0, size.1)
-            live.menu.resize(size)
-            continue
+    while next_covered(mut live, mut win, mut input, mut scene, now) is .Some(next) {
+        let event = match next {
+            .Quit => return .Some(.Closed),
+            .Resized => {
+                live.menu.resize(input.size())
+                continue
+            }
+            .Event(event) => event,
         }
-
-        // Covered, `Contents` takes only the focus: every other event is the menu's.
-        let _ = brex.contents.Contents.take(mut live.contents, mut win, event, true, now)
         if menu_event(mut live.menu, mut shortcuts, event) {
             close_menu(mut live, mut shortcuts)
             return .Some(.Continue)
@@ -738,6 +832,7 @@ priv fn run_session(move state: brex.live.SessionState, mut win: ui.Window, mut 
     }
 
     let live = brex.live.Live.new(move state)
+    live.paths.home = (appearance.settings.home ?? "").clone()
     // Registered before the scene, so the scene closes first.
     defer live.close()
 
@@ -891,9 +986,30 @@ priv fn draw_menu(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
     true
 }
 
-/// Whether the settings menu or the question has the keys, over the blocks.
+/// Whether the settings menu, the question or the path labels have the keys, over the blocks.
 priv fn paneled(live: brex.live.Live) -> bool {
-    live.menu.is_open() || live.overlay is .None && live.question is .Some(_)
+    live.menu.is_open() || live.overlay is .None && live.question is .Some(_) || live.paths.covers()
+}
+
+/// Draws the session with the path labels over it, if a frame of the blocks is `due` or the labels
+/// or the colors changed. Returns whether it drew.
+priv fn draw_paths(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Scene<Nothing>,
+    colors: brex.theme.Colors, width: f32, due: bool) -> bool needs { ui.WindowHost } {
+    if !due && !live.paths.stale(colors.clone()) { return false }
+
+    draw_over_blocks(mut live, mut win, mut scene, colors.clone(), width)
+    live.paths.drawn(colors)
+    true
+}
+
+/// Draws the path labels, the chosen path or the message over the blocks.
+priv fn draw_over_blocks(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Scene<Nothing>,
+    colors: brex.theme.Colors, width: f32) needs { ui.WindowHost } {
+    let paths = std.mem.replace(mut live.paths, brex.pathpick.Paths.new())
+    brex.contents.Contents.draw_under(mut live.contents, colors.clone(), mut win, mut scene, { |mut v: ui.View<Nothing>|
+        brex.pathpick.draw(paths, colors.clone(), width, mut v)
+    })
+    live.paths = move paths
 }
 
 /// Draws the settings menu or the picker overlay when open, otherwise the terminal frame. Returns the wait inputs, or
@@ -904,6 +1020,8 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
     let now = std.sys.Clock.now()
     brex.contents.Contents.follow_popup(mut live.contents, live.state.view, window, now, std.sys.Clock.wall())
     brex.contents.Contents.load_pictures(mut live.contents, mut win)
+    if live.paths.expire(now) { brex.contents.Contents.uncover(mut live.contents) }
+    drop_moved_paths(mut live)
     // Here rather than with the other timers, which don't run under a panel or the picker.
     live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.animate(mut splits, now))
 
@@ -915,6 +1033,8 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
         let due = changed && now - drawn_at >= FRAME_NS
         let drew = if live.menu.is_open() {
             draw_menu(mut live, mut win, mut scene, colors, due)
+        } else if live.paths.covers() {
+            draw_paths(mut live, mut win, mut scene, colors, window.0, due)
         } else {
             draw_question(mut live, mut win, mut scene, colors, window, due)
         }
@@ -931,7 +1051,11 @@ priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Sc
         changed = false
         drawn_at = now
     } else if changed && now - drawn_at >= FRAME_NS {
-        brex.contents.Contents.draw(mut live.contents, colors, mut win, mut scene)
+        if live.paths.has_message() {
+            draw_over_blocks(mut live, mut win, mut scene, colors, window.0)
+        } else {
+            brex.contents.Contents.draw(mut live.contents, colors, mut win, mut scene)
+        }
         drawn_at = now
         changed = false
     }
@@ -946,8 +1070,9 @@ priv fn wait_ms(live: brex.live.Live, drained: bool, changed: bool, now: u64) ->
         else if changed { .Some(FRAME_NS / NS_PER_MS) }
         else if live.menu.wants_fonts() { .Some(FONT_POLL_MS) }
         else { .Some(MAX_WAIT_MS) }
-    brex.contents.Contents.wait_ms(live.contents, live.overlay is .Some(_),
+    let ms = brex.contents.Contents.wait_ms(live.contents, live.overlay is .Some(_),
         brex.terminal.LoopWait { drained, changed }, now, MAX_WAIT_MS, panel_ms)
+    std.num.min(ms, live.paths.wait_ms(now) ?? ms)
 }
 
 /// One pass of the session loop: run queued actions, follow the view, read output, draw, wait for
@@ -1174,6 +1299,8 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
             .Header(ask) => return Taken.Header(ask),
         }
         if quiet_swallows(mut i, event.raw, now) { continue }
+        let key = event.raw.kind == ui.engine.EV_KEY || event.raw.kind == ui.engine.EV_TEXT
+        if key && live.paths.has_message() { drop_paths(mut live) }
         match shortcuts.feed(brex.keys.event_to_bindings(event.raw)) {
             .Wait | .Swallow => {}
             .Forward { events } => {
@@ -1301,9 +1428,17 @@ priv fn apply_effect(
                 close_picker(mut live, mut shortcuts, mut scene, input.size())
             } else {
                 let picker = brex.session_picker.OpenPicker.over_session(mut rex, live.state.session, input.size().1)?
-                shortcuts.clear_covered()
+                close_paths(mut live, mut shortcuts)
                 picker.resize(mut scene, input.size())
                 live.overlay = .Some(move picker)
+            }
+            .Continue
+        }
+        .Paths => {
+            if live.paths.covers() {
+                close_paths(mut live, mut shortcuts)
+            } else if live.overlay is .None && !paneled(live) {
+                open_paths(mut live, mut shortcuts, mut rex, now)?
             }
             .Continue
         }
@@ -1320,6 +1455,7 @@ priv fn apply_effect(
         }
         .Close(target) => match brex.contents.Contents.question(live.contents, live.state.view, target.clone()) {
             .Some(question) => {
+                close_paths(mut live, mut shortcuts)
                 live.question = .Some(move question)
                 .Continue
             }
@@ -1427,20 +1563,17 @@ priv fn question_take(mut live: brex.live.Live, mut win: ui.Window, mut input: I
     let .Some(asked) = found else { return .None }
     let question = asked
 
-    while input.next() is .Some(event) {
-        if event.raw.kind == ui.engine.EV_QUIT { return .Some(.Closed) }
-        let size = input.size()
-        if event.decoded is .Size { .. } {
-            brex.contents.Contents.resize(mut live.contents, live.state.view, mut win, size, true, now)
-            resize_scene(mut scene, size.0, size.1)
-            question.dirty = true
-            continue
+    while next_covered(mut live, mut win, mut input, mut scene, now) is .Some(next) {
+        let event = match next {
+            .Quit => return .Some(.Closed),
+            .Resized => {
+                question.dirty = true
+                continue
+            }
+            .Event(event) => event,
         }
-
-        // Covered, `Contents` takes only the focus: every other event is the question's.
-        let _ = brex.contents.Contents.take(mut live.contents, mut win, event, true, now)
         let density = brex.contents.Contents.density(live.contents)
-        let choice = question.feed(event, density, size) ?? continue
+        let choice = question.feed(event, density, input.size()) ?? continue
 
         brex.contents.Contents.uncover(mut live.contents)
         return match choice {
@@ -1476,6 +1609,14 @@ fn drive_events(
 
         if live.menu.is_open() {
             match menu_take(mut live, mut win, mut input, mut shortcuts, mut scene, now) {
+                .None => return .Continue,
+                .Some(.Continue) => continue,
+                .Some(outcome) => return outcome,
+            }
+        }
+
+        if live.paths.covers() {
+            match paths_take(mut live, mut win, mut input, mut shortcuts, mut scene, now) {
                 .None => return .Continue,
                 .Some(.Continue) => continue,
                 .Some(outcome) => return outcome,
@@ -8556,6 +8697,571 @@ test "an icons folder named in the settings while a session is open gives its ta
         brex.contents.Contents.draw(mut contents, test_colors(), mut win, mut scene)
 
         assert image_rects(scene).len() == 1u64
+    }
+}
+
+priv fn paths_shortcuts() -> brex.actions.Shortcuts {
+    let bindings: Vec<brex.keys.Binding> = [
+        brex.keys.Binding { keys: ["ctrl+shift+f"], action: "client.paths.pick" },
+        brex.keys.Binding { keys: ["ctrl+,"], action: "client.settings.open" },
+        brex.keys.Binding { keys: ["ctrl+shift+s"], action: "client.session.pick" },
+    ]
+    brex.actions.Shortcuts.from_bindings(move bindings)
+}
+
+priv fn paths_files(files: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.Fs.make_dir_all("/q")?
+    for file in files {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+        std.sys.write_text(file, "")?
+    }
+}
+
+/// Rex's answer about the program of a block in `folder`.
+priv fn in_folder(id: u64, folder: str) -> str {
+    ok(id, "{\"foreground\":{\"cwd\":\"${folder}\"}}")
+}
+
+priv const RIG_W: f32 = 600.0
+priv const RIG_H: f32 = 300.0
+
+/// A session on screen that paths can be picked from, its two blocks having printed something.
+priv struct Rig {
+    win: ui.Window,
+    scene: ui.Scene<brex.window.Nothing>,
+    input: brex.window.Input,
+    shortcuts: brex.actions.Shortcuts,
+    live: brex.live.Live,
+    rex: brex.rex.Control,
+    server: std.os.Fd,
+    first: std.os.Fd,
+    second: std.os.Fd,
+}
+
+priv fn Rig.new(move view: SessionView, ids: (str, str), texts: (str, str), replies: Vec<str>) -> Rig
+    needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
+    let (rex, server) = test_replies(replies)?
+    errdefer {
+        rex.close()
+        std.sys.Net.close_quiet(move server)
+    }
+    let ((first, first_peer), (second, second_peer)) = pass_two_terminals(ids.0, ids.1)?
+    test_feed(mut first, texts.0)
+    test_feed(mut second, texts.1)
+
+    let win = ui.Window.open(RIG_W, RIG_H, "paths", .Dark, .Headless { scale: .Scale1x })
+    let scene = ui.Scene.open<brex.window.Nothing>(512u64, RIG_W, RIG_H)
+    let live = live_of_two(mut win, side_by_side(move view), move first, move second, (RIG_W, RIG_H))
+    live.paths.home = "/home/u"
+    Rig { win, scene, input: brex.window.Input.new((RIG_W, RIG_H)), shortcuts: paths_shortcuts(), live, rex, server,
+        first: first_peer, second: second_peer }
+}
+
+priv fn Rig.close(move r: Rig) needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
+    let Rig { win, scene, input: _, shortcuts: _, live, rex, server, first, second } = move r
+    live.close()
+    scene.close()
+    win.close()
+    rex.close()
+    std.sys.Net.close_quiet(move server)
+    std.sys.Net.close_quiet(move first)
+    std.sys.Net.close_quiet(move second)
+}
+
+/// Gives the window `events` and draws what follows.
+priv fn Rig.give(mut r: Rig, events: Vec<ui.engine.HostEvent>, ago: u64 = 0u64)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix }
+    fails { brex.rex.Error } {
+    r.input.script(events)
+    let _ = brex.window.drive_events(mut r.live, mut r.win, mut r.input, mut r.shortcuts, mut r.scene, mut r.rex,
+        std.sys.Clock.now() - ago, test_open)?
+    r.draw()
+}
+
+priv fn Rig.message(r: Rig) -> Option<ui.Rect> {
+    r.scene.rect_of(paths_id().child("brex_path_message_at").child("brex_path_message"))
+}
+
+priv fn typed_text(text: str) -> Vec<ui.engine.HostEvent> {
+    let events: Vec<ui.engine.HostEvent> = []
+    for c in text.chars() { events.push(text_host(c.to_u64().to_u8())) }
+    events
+}
+
+/// A block with each of `files` in a row of six.
+priv fn listing(count: u64) -> str {
+    let text = ""
+    for i in 0u64..count {
+        text.push("f${i / 10u64}${i % 10u64} ")
+        if i % 6u64 == 5u64 { text.push("\r\n") }
+    }
+    text
+}
+
+priv fn listed_files(count: u64) -> Vec<str> {
+    let files: Vec<str> = []
+    for i in 0u64..count { files.push("/p/f${i / 10u64}${i % 10u64}") }
+    files
+}
+
+priv fn Rig.press(mut r: Rig)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix }
+    fails { brex.rex.Error } {
+    r.give([ctrl_shift('f')])?
+}
+
+priv fn Rig.draw(mut r: Rig) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let drawn_at = 0u64
+    let _ = brex.window.draw_pass(mut r.live, mut r.win, mut r.scene, mut drawn_at, test_colors(), (RIG_W, RIG_H))
+}
+
+/// The keys held for, or sent to, the program of `block`.
+priv fn Rig.typed(r: Rig, block: str) -> str { test_splits_unsent(r.live.contents.splits, block) }
+
+/// Where the cell at `col` and `row` of `block` is drawn.
+priv fn Rig.cell(r: Rig, block: str, col: u64, row: u64) -> (f32, f32) {
+    let places = brex.splits.Splits.places(r.live.contents.splits)
+    for place in places {
+        if place.block != block { continue }
+        let cells = place.cells
+        return (place.area.x + cells.pad_x + col.to_f32() * cells.w, place.area.y + cells.pad_y + row.to_f32() * cells.h)
+    }
+    assert false
+    (0.0, 0.0)
+}
+
+/// A label as drawn: its letters and its box.
+priv struct Badge {
+    letters: str,
+    at: ui.Rect,
+}
+
+priv fn paths_id() -> ui.Id { ui.Id.root().child("brex_window").child("brex_paths") }
+
+/// The labels drawn, the lowest first.
+priv fn Rig.badges(r: Rig) -> Vec<Badge> {
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(r.scene.slab.v.decl, r.scene.slab.shown)
+    ui.engine.encode_gpu(r.scene.slab.v.decl, r.scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let bytes = r.scene.slab.v.decl.bytes.view_of()
+    let badges: Vec<Badge> = []
+    for i in 0u64..800u64 {
+        let id = paths_id().child("brex_path_label_at").index(i).index(i)
+        let at = r.scene.rect_of(id) ?? continue
+        let letters = ""
+        for run in fb.runs {
+            let spot: [f32; 4] = std.simd.f32x4.to_array(run.rect)
+            if spot[0u64] < at.x - 0.5 || spot[0u64] >= at.x + at.w - 0.5 { continue }
+            if spot[1u64] < at.y - 0.5 || spot[1u64] >= at.y + at.h - 0.5 { continue }
+            let from = run.byte_off.to_u64()
+            letters = std.text.from_utf8_lossy(bytes[from..from + run.byte_len.to_u64()])
+        }
+        badges.push(Badge { letters, at })
+    }
+    badges
+}
+
+priv fn letters_of(badges: Vec<Badge>) -> Vec<str> {
+    let letters: Vec<str> = []
+    for badge in badges { letters.push(badge.letters.clone()) }
+    letters
+}
+
+/// The highlighted boxes of the chosen path.
+priv fn Rig.marks(r: Rig) -> Vec<ui.Rect> {
+    let marks: Vec<ui.Rect> = []
+    for i in 0u64..16u64 {
+        let id = paths_id().child("brex_path_mark_at").index(i).child("brex_path_mark").index(i)
+        if r.scene.rect_of(id) is .Some(at) { marks.push(at) }
+    }
+    marks
+}
+
+priv fn close_to(a: f32, b: f32) -> bool { a - b < 0.5 && b - a < 0.5 }
+
+priv fn expect_at(at: ui.Rect, cell: (f32, f32)) {
+    assert close_to(at.x, cell.0)
+    assert close_to(at.y, cell.1)
+}
+
+/// Rex was asked what runs in `block`.
+priv fn expect_asked(server: std.os.Fd, block: str) needs { std.sys.Net } {
+    let asked = "{\"session_id\":\"s\",\"block_id\":\"${block}\",\"args\":{}}"
+    expect_sent(server, "com.superlogical.terminal.process", asked)
+}
+
+priv fn escape_key() -> ui.engine.HostEvent { named_key(ui.engine.HOST_KEY_ESCAPE) }
+
+test "the shortcut labels the paths of every block, looked up from each block's folder" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/one.txt", "/q/two.txt", "/home/u/n"])?
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            ("see one.txt ~/n\r\n", "\r\ntwo.txt one.txt\r\n"),
+            [in_folder(1, "/p"), in_folder(2, "/q")])?
+        defer r.close()
+
+        r.press()?
+
+        // Lowest first, home row letters, one each; `one.txt` is no path from the other folder.
+        let badges = r.badges()
+        dbg(r.live.paths.has_message())
+        dbg(r.rex.next_id)
+        for b in badges { dbg(b.letters.clone()); dbg(b.at.x); dbg(b.at.y) }
+        assert letters_of(badges) == ["a", "s", "d"]
+        expect_at(badges[0].at, r.cell("b2", 0, 1))
+        expect_at(badges[1].at, r.cell("b1", 4, 0))
+        expect_at(badges[2].at, r.cell("b1", 12, 0))
+        let (x0, _) = r.cell("b1", 0, 0)
+        let (x1, _) = r.cell("b1", 1, 0)
+        assert close_to(badges[0].at.w, x1 - x0)
+        expect_asked(r.server, "b1")
+        expect_asked(r.server, "b2")
+        assert r.typed("b1") == ""
+    }
+}
+
+test "a path gets a label only where it can be seen, not under a floating block" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt", "/p/b.txt", "/p/c.txt"])?
+        let r = Rig.new(floating_view(1u64, "b1"), ("b1", "f"),
+            ("a.txt\r\n\u{1b}[8;24Hb.txt", "c.txt"), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+
+        // The second path is where the floating block is.
+        let (x, y) = r.cell("b1", 23, 7)
+        let (fx, fy) = r.cell("f", 0, 0)
+        assert x > fx && y > fy
+
+        r.press()?
+
+        let badges = r.badges()
+        assert letters_of(badges) == ["a", "s"]
+        expect_at(badges[0].at, r.cell("f", 0, 0))
+        expect_at(badges[1].at, r.cell("b1", 0, 0))
+    }
+}
+
+test "a path under a header that lies over its block gets no label" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt", "/p/b.txt"])?
+        let r = Rig.new(test_view(1u64, "b1", brex.layout.TERMINAL, ["b1"]), ("b1", "b2"),
+            ("a.txt\r\n\r\n\r\n\r\nb.txt", ""), [in_folder(1, "/p")])?
+        defer r.close()
+        let (x, y) = r.cell("b1", 2, 0)
+
+        r.give([pointer_event(ui.engine.EV_MOVE, x, y)])?
+        r.press()?
+
+        let badges = r.badges()
+        assert letters_of(badges) == ["a"]
+        expect_at(badges[0].at, r.cell("b1", 0, 4))
+    }
+}
+
+test "scrolled up, the labels are on the paths in view" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/old.txt", "/p/new.txt"])?
+        let lines = "old.txt\r\n"
+        for _ in 0u64..40u64 { lines.push("\r\n") }
+        lines.push("\u{1b}[Hnew.txt")
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            (lines, ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+        let (x, y) = r.cell("b1", 0, 3)
+        r.give([pointer_event(ui.engine.EV_MOVE, x, y)])?
+        for _ in 0u64..20u64 { r.give([scroll_event(0, 640)])? }
+
+        r.press()?
+
+        let badges = r.badges()
+        assert letters_of(badges) == ["a"]
+        let row = r.live.contents.with_splits(|mut s: brex.splits.Splits|
+            test_splits_with_terminal(mut s, "b1", |mut t: brex.terminal.Terminal| test_row_text(t, 0)))
+        assert row is .Some(_)
+        let first = row ?? ""
+        assert first.starts_with("old.txt")
+        expect_at(badges[0].at, r.cell("b1", 0, 0))
+    }
+}
+
+test "a path that appears again has one label, lowest on screen, and another line is another path" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt"])?
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            ("a.txt a.txt:3\r\na.txt:3 ./a.txt", ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+
+        r.press()?
+
+        let badges = r.badges()
+        assert letters_of(badges) == ["a", "s"]
+        expect_at(badges[0].at, r.cell("b1", 0, 1))
+        expect_at(badges[1].at, r.cell("b1", 8, 1))
+    }
+}
+
+test "more than 26 paths get two letters; the first hides the others until Backspace, in either case" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let files = listed_files(30)
+        paths_files([])?
+        for file in files { std.sys.write_text(file, "")? }
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            (listing(30), ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+
+        r.press()?
+
+        let letters = letters_of(r.badges())
+        assert letters.len() == 30u64
+        assert letters.all { letter => letter.len() == 2u64 }
+        assert letters[0] == "aa" && letters[1] == "as" && letters[26] == "sa"
+
+        // A held key, a chord, another character and a letter that starts no label.
+        let held = text_host('s')
+        held.mods = ui.engine.MOD_REPEAT
+        let chord = text_host('s')
+        chord.mods = raw_ctrl()
+        r.give([held, chord, text_host('1'), text_host(' '), text_host('z'), named_key(ui.engine.HOST_KEY_ENTER)])?
+        assert r.badges().len() == 30u64
+
+        r.give([text_host('S')])?
+        assert letters_of(r.badges()) == ["sa", "ss", "sd", "sf"]
+
+        r.give([named_key(ui.engine.HOST_KEY_BACKSPACE)])?
+        assert r.badges().len() == 30u64
+
+        r.give(typed_text("sa"))?
+        assert r.badges().is_empty()
+        assert r.marks().len() == 1u64
+        assert r.typed("b1") == ""
+    }
+}
+
+test "the last letter highlights every cell of the path, and keys stay back until Escape" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/dir/file.txt"])?
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            ("see /p/dir/fi\r\nle.txt now", ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+        r.press()?
+
+        r.give([text_host('a')])?
+
+        assert r.badges().is_empty()
+        let marks = r.marks()
+        assert marks.len() == 2u64
+        expect_at(marks[0], r.cell("b1", 4, 0))
+        expect_at(marks[1], r.cell("b1", 0, 1))
+        let (x0, _) = r.cell("b1", 0, 0)
+        let (x1, _) = r.cell("b1", 1, 0)
+        assert close_to(marks[0].w, (x1 - x0) * 9.0)
+        assert close_to(marks[1].w, (x1 - x0) * 6.0)
+
+        r.give([text_host('a'), text_host('q'), named_key(ui.engine.HOST_KEY_ENTER)])?
+        assert r.marks().len() == 2u64
+        assert r.typed("b1") == ""
+
+        r.give([escape_key(), text_host('x')])?
+        assert r.marks().is_empty()
+        assert r.typed("b1") == "x"
+    }
+}
+
+test "Escape, the shortcut again and a click cancel the labels and the chosen path" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt"])?
+        for choose in [false, true] {
+            for how in 0u64..3u64 {
+                let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+                    ("a.txt", ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+                defer r.close()
+                let (x, y) = r.cell("b2", 3, 3)
+                r.press()?
+                if choose { r.give([text_host('a')])? }
+                assert r.badges().len() + r.marks().len() == 1u64
+
+                // A click on the other block is only a cancel: its focus stays where it was.
+                let cancel: Vec<ui.engine.HostEvent> = if how == 0u64 {
+                    [escape_key()]
+                } else if how == 1u64 {
+                    [ctrl_shift('f')]
+                } else {
+                    [pointer_event(ui.engine.EV_DOWN, x, y), pointer_event(ui.engine.EV_UP, x, y)]
+                }
+                r.give(cancel)?
+
+                assert r.badges().is_empty() && r.marks().is_empty()
+                assert r.typed("b1") == "" && r.typed("b2") == ""
+                r.give([text_host('z')])?
+                assert r.typed("b1") == "z"
+            }
+        }
+    }
+}
+
+test "while the labels show, no commit, paste key or wheel reaches a program" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt"])?
+        let lines = ""
+        for _ in 0u64..40u64 { lines.push("\r\n") }
+        lines.push("\u{1b}[Ha.txt")
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            (lines, ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+        let (x, y) = r.cell("b1", 0, 3)
+        r.give([pointer_event(ui.engine.EV_MOVE, x, y)])?
+        r.press()?
+        let commit = ui.engine.HostEvent { kind: ui.engine.EV_COMMIT, ..text_host('a') }
+
+        r.give([commit, ctrl_shift('v'), scroll_event(0, 640)])?
+
+        assert r.badges().len() == 1u64
+        assert r.typed("b1") == ""
+        let offset = r.live.contents.with_splits(|mut s: brex.splits.Splits|
+            test_splits_with_terminal(mut s, "b1", |mut t: brex.terminal.Terminal| test_viewport_offset(t)))
+        assert offset == .Some(0u64)
+    }
+}
+
+test "labels go when the window, the text size, the layout or the tab changes" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt"])?
+        for change in 0u64..4u64 {
+            let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+                ("a.txt", ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+            defer r.close()
+            r.press()?
+            assert r.badges().len() == 1u64
+
+            if change == 0u64 {
+                r.give([resize_event(RIG_W - 50.0, RIG_H)])?
+            } else if change == 1u64 {
+                assert brex.window.apply_effect(mut r.live, mut r.win, mut r.input, mut r.shortcuts, mut r.scene,
+                    mut r.rex, .Font(.Increase), 0u64, gone_open)? is .Continue
+                r.draw()
+            } else {
+                let next = if change == 2u64 {
+                    split_view(2u64, "b1", "vertical", ["b1", "b2"])
+                } else {
+                    test_view(2u64, "b3", brex.layout.TERMINAL, ["b3"])
+                }
+                let _ = brex.contents.Contents.follow(mut r.live.contents, next, mut r.win, (RIG_W, RIG_H), 0u64)
+                r.draw()
+            }
+
+            assert r.badges().is_empty()
+            assert !r.live.paths.covers()
+        }
+    }
+}
+
+test "under the labels the programs' output keeps arriving, a label stays put and an idle loop sleeps" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt"])?
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            ("a.txt", ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+        let poll = brex.rex.ControlPoll.open(r.rex)?
+        defer poll.close()
+        r.press()?
+        let before = r.badges()
+        let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT,
+            "snapshot\u{1b}_rex1;7;{\"type\":\"theme\"}\u{1b}\\\u{1b}[2J\u{1b}[Hhello\r\n\r\n", .None)
+        std.sys.Net.send(r.first, frame)?
+        let drawn_at = 0u64
+
+        let outcome = brex.window.session_pass(mut r.live, mut r.win, mut r.rex, mut poll, mut r.shortcuts,
+            mut r.scene, test_colors(), mut r.input, mut drawn_at, [], gone_open)?
+
+        assert outcome is .Continue
+        let row = r.live.contents.with_splits(|mut s: brex.splits.Splits|
+            test_splits_with_terminal(mut s, "b1", |mut t: brex.terminal.Terminal| test_row_text(t, 0)))
+        let shown = row ?? ""
+        assert shown.starts_with("hello")
+        assert drawn_at > 0u64
+        let after = r.badges()
+        assert letters_of(after) == ["a"]
+        assert after[0].at == before[0].at
+        assert brex.window.wait_ms(r.live, true, false, std.sys.Clock.now()) == brex.window.MAX_WAIT_MS
+        r.give([text_host('a')])?
+        expect_at(r.marks()[0], r.cell("b1", 0, 0))
+    }
+}
+
+test "a block whose folder Rex can't say still has its absolute and home paths labelled" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/one.txt", "/home/u/n"])?
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            ("one.txt /p/one.txt ~/n", "one.txt"),
+            [failed(1, "not_found", "no process"), ok(2, "{\"foreground\":{}}")])?
+        defer r.close()
+
+        r.press()?
+
+        let badges = r.badges()
+        assert badges.len() == 2u64
+        expect_at(badges[0].at, r.cell("b1", 8, 0))
+        expect_at(badges[1].at, r.cell("b1", 19, 0))
+    }
+}
+
+test "the labels never show with the menu, the question or the picker" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt"])?
+        let sessions = "{\"sessions\":[{\"session_id\":\"s\",\"label\":\"dev\"}]}"
+        for other in 0u64..3u64 {
+            let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+                ("a.txt", ""), [in_folder(1, "/p"), in_folder(2, "/p"), ok(3, sessions)])?
+            defer r.close()
+            brex.contents.Contents.set_confirm_close(mut r.live.contents, .Always)
+            let effect: brex.actions.Effect = if other == 0u64 {
+                .Settings
+            } else if other == 1u64 {
+                .Close(.Block("b1"))
+            } else {
+                .Pick
+            }
+            r.press()?
+
+            assert brex.window.apply_effect(mut r.live, mut r.win, mut r.input, mut r.shortcuts, mut r.scene,
+                mut r.rex, effect, 0u64, gone_open)? is .Continue
+
+            assert !r.live.paths.covers()
+            assert r.live.menu.is_open() || r.live.question is .Some(_) || r.live.overlay is .Some(_)
+
+            // With it over the session, the shortcut asks Rex for nothing and shows nothing.
+            let asked = r.rex.next_id
+            assert brex.window.apply_effect(mut r.live, mut r.win, mut r.input, mut r.shortcuts, mut r.scene,
+                mut r.rex, .Paths, 0u64, gone_open)? is .Continue
+            assert !r.live.paths.covers() && r.rex.next_id == asked
+        }
+    }
+}
+
+test "with no paths on screen a message shows for two seconds or until a key, which reaches the program" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files([])?
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            ("and/or nothing here", ""),
+            [in_folder(1, "/p"), in_folder(2, "/p"), ok(3, "{\"bytes_written\":1}"), in_folder(4, "/p"), in_folder(5, "/p")])?
+        defer r.close()
+
+        r.press()?
+
+        assert r.message() is .Some(_)
+        assert !r.live.paths.covers()
+        let wait = brex.window.wait_ms(r.live, true, false, std.sys.Clock.now())
+        assert wait > 0u64 && wait <= 2000u64
+
+        r.give([text_host('x')])?
+        assert r.message() is .None
+        assert r.typed("b1") == "x"
+
+        // Pressed two seconds ago, it has gone by the next pass.
+        r.give([ctrl_shift('f')], 2_000_000_000u64)?
+        assert r.message() is .None
+        assert !r.live.paths.has_message()
     }
 }
 

@@ -43,6 +43,7 @@ section may follow when something can't be driven. Keep implementation details o
 - [Closing](./closing.md): asking before a close, and what closing the last tab does.
 - [Settings menu](./settings-menu.md): every setting, changed at once.
 - [Terminal](./terminal.md): typing, scrolling, the scrollbar, copy and paste.
+- [Paths](./paths.md): label the paths on screen and choose one.
 - [Opening](./opening.md): the last session, flags, errors, and Rex not running.
 
 Not mapped yet: resizing the window, sending keys, `session.select`, and other clients calling
