@@ -10,6 +10,8 @@ pub const MAX_WAIT_MS: u64 = 1_000
 
 priv const FIRST: u64 = 65_536
 priv const NEAR_TOP: u64 = 5 // screens
+/// A touchpad moves the text 3 rows for every 40 points, as a wheel counts them.
+priv const FINGER_ROWS_PER_PT: f32 = 3.0 / 40.0
 priv const MAX_DROP_NS: u64 = 100_000_000
 priv const MAX_COMPOSED: u64 = 1_024
 priv const BLANK: u32 = 32u32
@@ -56,6 +58,9 @@ pub struct Terminal {
     priv pane: ui.terminal.PaneState,
     priv scroll: Scrollback,
     priv bar: brex.scrollbar.Scrollbar,
+    /// The view on its way to a row, while the wheel or a touchpad scrolls it smoothly.
+    priv glide: Option<brex.glide.Glide> = .None,
+    priv fingers: brex.glide.Fingers = brex.glide.fingers(),
     priv fit: Fit,
     priv ended: bool,
     priv rect: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
@@ -303,7 +308,7 @@ priv fn draw_terminal_parts<Msg>(t: Terminal, g: brex.scrollbar.Metrics, full: R
     v.stack("brex_pane", size) { mut v =>
         ui.terminal.view_pane(t.pane, mut v)
     }
-    brex.scrollbar.draw(t.bar, g, fg, mut v)
+    brex.scrollbar.draw(t.bar, g, fg, mut v, drawn_part(t))
 }
 
 /// Reads what the program printed, stopping to draw now and then, for at most `limit_ns`.
@@ -312,6 +317,7 @@ pub fn Terminal.read_output(mut t: Terminal, mut rex: brex.rex.Control, mut win:
     fails { brex.rex.Error } {
     let started = std.sys.Clock.now()
     let offset_before = t.pane.term.viewport_offset()
+    let rows_before = t.pane.term.scrollback_len()
     let ended = false
     let drained = if t.ended {
         true
@@ -323,6 +329,7 @@ pub fn Terminal.read_output(mut t: Terminal, mut rex: brex.rex.Control, mut win:
                     feed(mut t.pane, win, bytes, started)
                 }
                 .Some(.Resized { cols, rows }) => {
+                    t.stop_glide()
                     resize(mut t.pane, cols, rows)
                     t.fit.resized(t.pane.term.size())
                 }
@@ -336,6 +343,7 @@ pub fn Terminal.read_output(mut t: Terminal, mut rex: brex.rex.Control, mut win:
         }
     }
     t.bar.after_output(offset_before, t.pane.term.viewport_offset())
+    hold_text(mut t, offset_before, rows_before)
     if t.pane.term.is_alt_screen() {
         t.cancel_bar()
     }
@@ -468,7 +476,15 @@ pub fn Terminal.set_focus(mut t: Terminal, mut win: ui.Window, focused: bool, no
 }
 
 /// Feeds one host event to the pane in window points, converting it to local points.
-pub fn Terminal.feed_event(mut t: Terminal, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64) needs { ui.WindowHost } {
+pub fn Terminal.feed_event(mut t: Terminal, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64,
+    smooth: bool = false) needs { ui.WindowHost } {
+    // Whether the wheel moves the view smoothly here. Anything else gets it as line by line wheels do.
+    let wheel = event.kind == ui.engine.EV_SCROLL
+    let ours = wheel && smooth && scrolls_view(t, event.mods)
+    if ours && ui.engine.wheel_precise(event.mods) {
+        follow_fingers(mut t, event, now)
+        return
+    }
     let actions: Vec<ui.terminal.PaneAction> = []
     let context = ui.terminal.InputContext {
         overlay_open: !(t.pane.overlay is .None),
@@ -483,21 +499,144 @@ pub fn Terminal.feed_event(mut t: Terminal, mut win: ui.Window, event: ui.engine
             b: brex.input.fixed(local_y),
             ..event
         }
+    } else if wheel {
+        coarse(event)
     } else {
         event
     }
     if ui.terminal.translate_host_event(pane_event, t.pane.metrics, t.pane.term.size(), local_x, local_y, context, text, mut t.tracker) is .Some(what) {
         if (what is .Key(key) && !(key.action is .Release)) || what is .Commit { .. } || what is .PointerDown { .. } || what is .Paste(_) { t.used = true }
-        t.pane.handle_input(what, now, mut actions)
+        if ours && what is .Scroll { delta_lines, .. } {
+            notch(mut t, delta_lines, now)
+        } else {
+            if moves_on(what) { t.stop_glide() }
+            t.pane.handle_input(what, now, mut actions)
+        }
     }
 
     act(mut t, win, now, mut actions)
+}
+
+/// Whether the wheel moves the pane's own view by whole rows of history: not for a program that
+/// takes it or has the alternate screen, nor while a drag holds the pointer to whole rows.
+priv fn scrolls_view(t: Terminal, mods: u32) -> bool {
+    let shift = ui.terminal.mods_from_host_for(mods, ui.terminal.InputContext {}.platform).shift
+    let taken = !(t.pane.term.modes().mouse_tracking is vt.MouseTracking.None) && !shift
+    !taken && !t.pane.term.is_alt_screen() && t.pane.drag is .None && !t.bar.dragging()
+}
+
+/// A touchpad's scroll as a wheel's, so the pane counts its rows as it does for a wheel.
+priv fn coarse(event: ui.engine.HostEvent) -> ui.engine.HostEvent {
+    let fine = ui.engine.WHEEL_PRECISE | ui.engine.WHEEL_PHASE_MASK | ui.engine.WHEEL_MOMENTUM_MASK
+    ui.engine.HostEvent { mods: event.mods ^ (event.mods & fine), ..event }
+}
+
+/// Whether an input ends a movement under way: it may move the view, or select in it.
+priv fn moves_on(what: ui.terminal.PaneInput) -> bool {
+    match what {
+        .PointerMove { .. } | .PointerUp { .. } | .Focus(_) | .Resize { .. } => false,
+        .Key(key) => !(key.action is .Release),
+        _ => true,
+    }
+}
+
+/// Sends the view `rows` further back over a few frames.
+priv fn notch(mut t: Terminal, rows: i64, now: u64) {
+    let term = t.pane.term
+    t.glide = brex.glide.notch(t.glide, term.viewport_offset(), rows, term.scrollback_len(), now)
+}
+
+/// Moves the view with the fingers at once, and settles it when they lift.
+priv fn follow_fingers(mut t: Terminal, event: ui.engine.HostEvent, now: u64) {
+    let phase = ui.engine.wheel_phase(event.mods)
+    if phase is ui.ScrollPhase.Ended || phase is ui.ScrollPhase.Cancelled {
+        if t.glide is .Some(g) { t.glide = g.lift(t.fingers, event.t_ns, now) }
+        return
+    }
+    if event.b == 0 { return }
+
+    let rows = brex.input.points(event.b) * FINGER_ROWS_PER_PT
+    let term = t.pane.term
+    let g = brex.glide.drag(t.glide, mut t.fingers, term.viewport_offset(), rows.to_f64(), term.scrollback_len(), event.t_ns, now)
+    t.glide = .Some(g)
+    draw_at(mut t.pane, g.at)
+}
+
+/// How much of a row the view is drawn further back than the row it is on.
+priv fn drawn_part(t: Terminal) -> f64 {
+    if t.glide is .Some(g) { g.at - t.pane.term.viewport_offset().to_f64() } else { 0.0f64 }
+}
+
+/// Shows the pane's view at `at` rows above the live screen.
+priv fn draw_at(mut pane: ui.terminal.PaneState, at: f64) {
+    let (row, down) = brex.glide.place(at, pane.metrics.cell_h)
+    if row != pane.term.viewport_offset() { pane.hover = .None }
+    scroll_view(mut pane, row)
+    pane.set_content_shift(down)
+}
+
+/// Ends a movement with the view on `row`.
+priv fn rest_on(mut t: Terminal, row: u64) {
+    t.glide = .None
+    draw_at(mut t.pane, row.to_f64())
+}
+
+/// Ends a movement on the row nearest to what is drawn.
+pub fn Terminal.stop_glide(mut t: Terminal) {
+    if t.glide is .Some(g) { rest_on(mut t, g.nearest()) }
+}
+
+/// Ends a movement where it was going.
+pub fn Terminal.end_glide(mut t: Terminal) {
+    if t.glide is .Some(g) { rest_on(mut t, g.target()) }
+}
+
+/// Moves a movement on to `now`.
+pub fn Terminal.animate(mut t: Terminal, now: u64) {
+    let .Some(g) = t.glide else { return }
+    // Older lines still to come let a flick wait for them at the top.
+    let more = t.scroll.history is .Some(_) && near_top(t.pane)
+    let moving = g.advance(now, t.pane.term.scrollback_len(), more)
+    draw_at(mut t.pane, g.at)
+    t.glide = if moving { .Some(g) } else { .None }
+}
+
+/// How long the loop may wait before a movement's next step, while one is under way.
+pub fn Terminal.glide_wait_ms(t: Terminal, now: u64) -> Option<u64> {
+    match t.glide {
+        .Some(g) => .Some(g.wait_ms(now)),
+        .None => .None,
+    }
+}
+
+/// Keeps a movement on the same text after output, which left the view `offset_before` rows back
+/// of `rows_before`. Output that moves the view ends it.
+priv fn hold_text(mut t: Terminal, offset_before: u64, rows_before: u64) {
+    let .Some(g) = t.glide else { return }
+    let offset = t.pane.term.viewport_offset()
+    let rows = t.pane.term.scrollback_len()
+    let added = if offset_before == 0u64 { std.num.max(rows, rows_before) - rows_before }
+        else { std.num.max(offset, offset_before) - offset_before }
+    // Cleared history, a jump or another screen moved the view, and live output moves a view on
+    // its way there: it stays where that put it.
+    let moved = t.pane.term.is_alt_screen() || offset < offset_before || rows < rows_before
+        || (added > 0u64 && offset_before == 0u64 && g.heads_live())
+    if moved {
+        rest_on(mut t, offset)
+        return
+    }
+    if added == 0u64 { return }
+
+    g.follow(added)
+    t.glide = .Some(g)
+    draw_at(mut t.pane, g.at)
 }
 
 /// Gives the program `text` the way pasted text reaches it.
 pub fn Terminal.paste(mut t: Terminal, mut win: ui.Window, text: str, now: u64) needs { ui.WindowHost } {
     let actions: Vec<ui.terminal.PaneAction> = []
     t.used = true
+    t.stop_glide()
     t.pane.handle_input(.Paste(text.clone()), now, mut actions)
     act(mut t, win, now, mut actions)
 }
@@ -517,6 +656,8 @@ pub fn Terminal.cancel_bar(mut t: Terminal) {
 
 /// Gives one pointer event over the scrollbar its press, drag, or release in window points.
 pub fn Terminal.pointer_to_bar(mut t: Terminal, kind: u32, x: f32, y: f32) -> bool {
+    // A press goes by whole rows: what it selects or grabs is what is under the pointer.
+    if kind == ui.engine.EV_DOWN { t.stop_glide() }
     let g = bar_metrics(t)
     let (local_x, local_y) = local_point(t, x, y)
     bar_pointer(mut t, g, kind, local_x, local_y)
@@ -1093,6 +1234,27 @@ priv fn test_unsent_text(t: Terminal) -> str {
 }
 
 priv fn test_row_text(t: Terminal, row: u64) -> str { t.pane.term.row_text(row) }
+
+priv fn test_drawn(t: Terminal) -> f64 {
+    if t.glide is .Some(g) { g.at } else { t.pane.term.viewport_offset().to_f64() }
+}
+
+priv fn test_hovers_link(t: Terminal) -> bool { t.pane.hover is .Some(_) }
+
+priv fn test_scroll_back(mut t: Terminal, offset: u64) { scroll_view(mut t.pane, offset) }
+
+/// The text of the first row the view shows.
+priv fn test_row_shown(t: Terminal) -> str {
+    t.pane.term.scrollback_row_text(t.pane.term.scrollback_len() - t.pane.term.viewport_offset())
+}
+
+/// Shows output as reading the stream does.
+priv fn test_output(mut t: Terminal, text: str) {
+    let offset = t.pane.term.viewport_offset()
+    let rows = t.pane.term.scrollback_len()
+    t.pane.term.feed_str(text)
+    hold_text(mut t, offset, rows)
+}
 
 test "a font size change scales the cell metrics and keeps the style faces" {
     provide { ui.WindowHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live } {
@@ -2008,5 +2170,754 @@ test "a terminal fits and draws its bar in a rectangle away from the origin" {
         assert g.track_bottom() == rect.height - metrics.pad_y
         assert g.over(rect.width - 1.0, 10.0)
         assert !g.over(rect.x + rect.width - 1.0, 10.0)
+    }
+}
+
+priv const GLIDE_AT: u64 = 1_000_000_000
+priv const GLIDE_MS: u64 = 1_000_000
+/// A wheel event of 40 points: three rows.
+priv const NOTCH: i32 = 640
+
+/// A terminal with more history than a few notches reach, at the live screen.
+priv fn glide_terminal() -> brex.terminal.Terminal needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    let t = test_terminal("b", (10, 40))?
+    for n in 0..100 { test_feed(mut t, "line $n\r\n") }
+    t
+}
+
+priv fn glide_window() -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(300.0, 160.0, "glide-test", .Dark, .Headless { scale: .Scale1x })
+}
+
+priv fn wheel_event(b: i32, mods: u32 = 0u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods, a: 0, b, t_ns: 0u64 }
+}
+
+/// A touchpad's movement of `rows` rows back.
+priv fn finger_event(rows: f32) -> ui.engine.HostEvent {
+    wheel_event(brex.input.fixed(rows / brex.terminal.FINGER_ROWS_PER_PT), ui.engine.WHEEL_PRECISE)
+}
+
+priv fn lift_event() -> ui.engine.HostEvent {
+    wheel_event(0, ui.engine.WHEEL_PRECISE | (ui.engine.WHEEL_PHASE_ENDED << ui.engine.WHEEL_PHASE_SHIFT))
+}
+
+/// Scrolls with brex moving the view smoothly.
+priv fn glide_feed(mut t: brex.terminal.Terminal, mut win: ui.Window, event: ui.engine.HostEvent, now: u64)
+    needs { ui.WindowHost } {
+    t.feed_event(mut win, ui.engine.HostEvent { t_ns: now, ..event }, (10.0, 60.0), now, true)
+}
+
+priv fn drawn(t: brex.terminal.Terminal) -> f64 { brex.terminal.test_drawn(t) }
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.01 && b - a < 0.01 }
+
+test "a wheel notch moves three rows in 120 ms, fast at first, asking for frames only meanwhile" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+        assert t.glide_wait_ms(GLIDE_AT) is .None
+
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT)
+        assert drawn(t) == 0.0f64
+        assert t.glide_wait_ms(GLIDE_AT) == .Some(16u64)
+        brex.terminal.test_clear_redraw(mut t)
+
+        t.animate(GLIDE_AT + 60 * GLIDE_MS)
+        // Half the time, three quarters of the way.
+        assert near(drawn(t), 2.25f64)
+        assert brex.terminal.test_viewport_offset(t) == 2u64
+        assert t.needs_redraw()
+        assert t.glide_wait_ms(GLIDE_AT + 60 * GLIDE_MS) == .Some(16u64)
+
+        t.animate(GLIDE_AT + 120 * GLIDE_MS)
+        assert drawn(t) == 3.0f64 && brex.terminal.test_viewport_offset(t) == 3u64
+        assert t.glide_wait_ms(GLIDE_AT + 120 * GLIDE_MS) is .None
+        t.prepare_frame(mut win)
+        t.presented()
+        t.animate(GLIDE_AT + 200 * GLIDE_MS)
+        assert !t.needs_redraw()
+    }
+}
+
+test "notches that come midway go on from what is drawn and all add up" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT)
+        t.animate(GLIDE_AT + 40 * GLIDE_MS)
+        let midway = drawn(t)
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT + 40 * GLIDE_MS)
+        assert drawn(t) == midway
+        t.animate(GLIDE_AT + 80 * GLIDE_MS)
+        assert drawn(t) > midway
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT + 80 * GLIDE_MS)
+        t.animate(GLIDE_AT + 200 * GLIDE_MS)
+        assert drawn(t) == 9.0f64
+
+        // One back the other way, then past the live screen: it stops there.
+        glide_feed(mut t, mut win, wheel_event(0 - NOTCH), GLIDE_AT + 300 * GLIDE_MS)
+        t.animate(GLIDE_AT + 500 * GLIDE_MS)
+        assert drawn(t) == 6.0f64
+        for _ in 0..3 { glide_feed(mut t, mut win, wheel_event(0 - NOTCH), GLIDE_AT + 600 * GLIDE_MS) }
+        t.animate(GLIDE_AT + 800 * GLIDE_MS)
+        assert drawn(t) == 0.0f64
+    }
+}
+
+test "the text stops at the live screen and at the top of the history" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, wheel_event(0 - NOTCH), GLIDE_AT)
+        assert drawn(t) == 0.0f64 && t.glide_wait_ms(GLIDE_AT) is .None
+
+        for _ in 0..40 { glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT) }
+        t.animate(GLIDE_AT + 500 * GLIDE_MS)
+        assert drawn(t) == brex.terminal.test_scrollback_len(t).to_f64()
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT + 700 * GLIDE_MS)
+        assert t.glide_wait_ms(GLIDE_AT + 700 * GLIDE_MS) is .None
+    }
+}
+
+test "a touchpad moves the text by parts of a row at once, and lifting settles it on the nearest in 100 ms" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, finger_event(3.25), GLIDE_AT)
+        assert near(drawn(t), 3.25f64) && brex.terminal.test_viewport_offset(t) == 3u64
+        assert t.needs_redraw()
+        glide_feed(mut t, mut win, finger_event(0.5), GLIDE_AT + 10 * GLIDE_MS)
+        assert near(drawn(t), 3.75f64)
+
+        // The fingers rested before lifting.
+        glide_feed(mut t, mut win, lift_event(), GLIDE_AT + 70 * GLIDE_MS)
+        assert near(drawn(t), 3.75f64)
+        t.animate(GLIDE_AT + 120 * GLIDE_MS)
+        assert drawn(t) > 3.75f64 && drawn(t) < 4.0f64
+        t.animate(GLIDE_AT + 170 * GLIDE_MS)
+        assert drawn(t) == 4.0f64 && brex.terminal.test_viewport_offset(t) == 4u64
+        assert t.glide_wait_ms(GLIDE_AT + 170 * GLIDE_MS) is .None
+    }
+}
+
+test "fingers that stop moving for 100 ms settle the text too, and a notch then goes on from a whole row" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, finger_event(2.25), GLIDE_AT)
+        // No frames while the fingers rest: only the wake that settles.
+        assert t.glide_wait_ms(GLIDE_AT) == .Some(100u64)
+        t.prepare_frame(mut win)
+        t.presented()
+        t.animate(GLIDE_AT + 99 * GLIDE_MS)
+        assert !t.needs_redraw()
+
+        t.animate(GLIDE_AT + 100 * GLIDE_MS)
+        assert t.glide_wait_ms(GLIDE_AT + 100 * GLIDE_MS) == .Some(16u64)
+        t.animate(GLIDE_AT + 200 * GLIDE_MS)
+        assert drawn(t) == 2.0f64 && t.glide_wait_ms(GLIDE_AT + 200 * GLIDE_MS) is .None
+
+        // A notch midway under the fingers goes from what is drawn to a whole row.
+        glide_feed(mut t, mut win, finger_event(0.25), GLIDE_AT + 300 * GLIDE_MS)
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT + 310 * GLIDE_MS)
+        t.animate(GLIDE_AT + 600 * GLIDE_MS)
+        assert drawn(t) == 5.0f64
+    }
+}
+
+test "fingers move the text no further than the live screen and the top of the history" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, finger_event(-2.5), GLIDE_AT)
+        assert drawn(t) == 0.0f64
+        glide_feed(mut t, mut win, finger_event(500.0), GLIDE_AT)
+        assert drawn(t) == brex.terminal.test_scrollback_len(t).to_f64()
+    }
+}
+
+test "a program that takes the wheel and the alternate screen get what a wheel gave them, from a touchpad too" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+
+        for modes in ["\u{1b}[?1000h\u{1b}[?1006h", "\u{1b}[?1049h"] {
+            let plain = glide_terminal()?
+            defer plain.close()
+            test_feed(mut plain, modes)
+            let glided = glide_terminal()?
+            defer glided.close()
+            test_feed(mut glided, modes)
+
+            for _ in 0..4 {
+                plain.feed_event(mut win, wheel_event(NOTCH), (10.0, 60.0), GLIDE_AT)
+                glide_feed(mut glided, mut win, wheel_event(NOTCH, ui.engine.WHEEL_PRECISE), GLIDE_AT)
+            }
+            glide_feed(mut glided, mut win, lift_event(), GLIDE_AT)
+            assert !test_unsent_text(plain).is_empty()
+            assert test_unsent_text(glided) == test_unsent_text(plain)
+            assert glided.glide_wait_ms(GLIDE_AT) is .None
+        }
+    }
+}
+
+test "without animations the wheel and a touchpad move line by line at once" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        t.feed_event(mut win, wheel_event(NOTCH), (10.0, 60.0), GLIDE_AT)
+        assert brex.terminal.test_viewport_offset(t) == 3u64
+        t.feed_event(mut win, wheel_event(NOTCH, ui.engine.WHEEL_PRECISE), (10.0, 60.0), GLIDE_AT)
+        assert brex.terminal.test_viewport_offset(t) == 6u64
+        assert t.glide_wait_ms(GLIDE_AT) is .None
+    }
+}
+
+/// A terminal midway between rows 2 and 3 back, on its way to 3.
+priv fn midway_terminal(mut win: ui.Window) -> brex.terminal.Terminal
+    needs { std.sys.Unix, std.sys.Net, ui.WindowHost } fails { Error } {
+    let t = glide_terminal()?
+    glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT)
+    t.animate(GLIDE_AT + 60 * GLIDE_MS)
+    t
+}
+
+priv fn key_event(code: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: code, b: 0, t_ns: 0u64 }
+}
+
+test "typing and keys end a movement and act at once" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let typed = midway_terminal(mut win)?
+        defer typed.close()
+
+        glide_feed(mut typed, mut win, key_event(ui.engine.HOST_KEY_ENTER), GLIDE_AT + 70 * GLIDE_MS)
+        assert drawn(typed) == 0.0f64 && typed.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+        typed.animate(GLIDE_AT + 90 * GLIDE_MS)
+        assert drawn(typed) == 0.0f64
+
+        // Under the first row the view is at the live screen already, and goes back there whole.
+        let early = glide_terminal()?
+        defer early.close()
+        glide_feed(mut early, mut win, wheel_event(NOTCH), GLIDE_AT)
+        early.animate(GLIDE_AT + 16 * GLIDE_MS)
+        glide_feed(mut early, mut win, key_event(ui.engine.HOST_KEY_ENTER), GLIDE_AT + 20 * GLIDE_MS)
+        assert drawn(early) == 0.0f64 && early.glide_wait_ms(GLIDE_AT) is .None
+    }
+}
+
+test "typed text, search and jumping to a prompt end a movement too" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let chord = 3u32 // control and shift
+        let inputs = [
+            ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 120, t_ns: 0u64 },
+            ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: chord, a: 102, b: 0, t_ns: 0u64 },
+            ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: chord, a: ui.engine.HOST_KEY_UP, b: 0, t_ns: 0u64 },
+        ]
+        for input in inputs {
+            let t = midway_terminal(mut win)?
+            defer t.close()
+            glide_feed(mut t, mut win, input, GLIDE_AT + 70 * GLIDE_MS)
+            assert t.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+            assert drawn(t) == brex.terminal.test_viewport_offset(t).to_f64()
+        }
+    }
+}
+
+test "text pasted from brex ends a movement on the nearest row" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = midway_terminal(mut win)?
+        defer t.close()
+
+        t.paste(mut win, "/p/a.txt", GLIDE_AT + 70 * GLIDE_MS)
+        assert t.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+        t.animate(GLIDE_AT + 90 * GLIDE_MS)
+        assert drawn(t) == 2.0f64
+    }
+}
+
+test "a press ends a movement on the nearest row, so what is selected is under the pointer" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let pressed = midway_terminal(mut win)?
+        defer pressed.close()
+        // The same view reached line by line: 2.25 rows back is nearest to 2.
+        let whole = glide_terminal()?
+        defer whole.close()
+        brex.terminal.test_scroll_back(mut whole, 2u64)
+
+        for t_event in [(ui.engine.EV_DOWN, 10.0f32), (ui.engine.EV_MOVE, 60.0f32), (ui.engine.EV_UP, 60.0f32)] {
+            let (kind, x) = t_event
+            let event = ui.engine.HostEvent { kind, mods: 0u32, a: 0, b: 0, t_ns: GLIDE_AT + 70 * GLIDE_MS }
+            for t in [true, false] {
+                if t {
+                    let _ = pressed.pointer_to_bar(kind, x, 70.0)
+                    pressed.feed_event(mut win, event, (x, 70.0), GLIDE_AT + 70 * GLIDE_MS, true)
+                } else {
+                    whole.feed_event(mut win, event, (x, 70.0), GLIDE_AT + 70 * GLIDE_MS, true)
+                }
+            }
+        }
+        assert drawn(pressed) == 2.0f64 && pressed.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+        assert brex.terminal.test_has_selection(pressed)
+        assert brex.terminal.test_selection_points(pressed) == brex.terminal.test_selection_points(whole)
+    }
+}
+
+test "a press on the scrollbar ends a movement, and the bar follows the drawn position" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = midway_terminal(mut win)?
+        defer t.close()
+
+        assert near(brex.terminal.drawn_part(t), 0.25f64)
+        let g = test_bar_metrics(t)
+        assert t.pointer_to_bar(ui.engine.EV_DOWN, g.zone_left() + 1.0, test_placed(t).y + g.thumb_top() + 2.0)
+        assert drawn(t) == 2.0f64 && t.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+    }
+}
+
+test "scrolling while text is being selected moves whole rows at once" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, GLIDE_AT)
+        glide_feed(mut t, mut win, finger_event(3.25), GLIDE_AT + 10 * GLIDE_MS)
+        assert t.glide_wait_ms(GLIDE_AT + 10 * GLIDE_MS) is .None
+        assert drawn(t) == 3.0f64 && brex.terminal.drawn_part(t) == 0.0f64
+    }
+}
+
+test "text that moves from under the pointer leaves no link highlighted" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+        for _ in 0..10 { test_feed_shown(mut t, "https://example.com/a\r\n") }
+        let over = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        glide_feed(mut t, mut win, over, GLIDE_AT)
+        assert brex.terminal.test_hovers_link(t)
+
+        glide_feed(mut t, mut win, finger_event(1.25), GLIDE_AT + 10 * GLIDE_MS)
+        assert !brex.terminal.test_hovers_link(t)
+    }
+}
+
+test "output while scrolled back leaves the text where it is, and the movement goes on" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = midway_terminal(mut win)?
+        defer t.close()
+        let top = test_row_shown(t)
+
+        brex.terminal.test_output(mut t, "new a\r\nnew b\r\n")
+        assert near(drawn(t), 4.25f64) && test_row_shown(t) == top
+        t.animate(GLIDE_AT + 120 * GLIDE_MS)
+        assert drawn(t) == 5.0f64
+
+        // Under the first row, where the pane still follows the output by itself.
+        let early = glide_terminal()?
+        defer early.close()
+        glide_feed(mut early, mut win, wheel_event(NOTCH), GLIDE_AT)
+        brex.terminal.test_output(mut early, "new a\r\n")
+        early.animate(GLIDE_AT + 120 * GLIDE_MS)
+        assert drawn(early) == 4.0f64
+    }
+}
+
+test "output at the live screen, cleared history and a new size end a movement" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+
+        // On the way down to the live screen, output moves the view there at once.
+        let down = glide_terminal()?
+        defer down.close()
+        glide_feed(mut down, mut win, wheel_event(NOTCH), GLIDE_AT)
+        down.animate(GLIDE_AT + 16 * GLIDE_MS)
+        glide_feed(mut down, mut win, wheel_event(0 - NOTCH), GLIDE_AT + 16 * GLIDE_MS)
+        brex.terminal.test_output(mut down, "new\r\n")
+        assert drawn(down) == 0.0f64 && down.glide_wait_ms(GLIDE_AT) is .None
+
+        for output in ["\u{1b}[3J", "\u{1b}[?1049h"] {
+            let t = midway_terminal(mut win)?
+            defer t.close()
+            brex.terminal.test_output(mut t, output)
+            assert drawn(t) == 0.0f64 && t.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+        }
+
+    }
+}
+
+/// Sends what Rex's stream would, after the marker that starts its output, and has the terminal
+/// read it.
+priv fn stream_in(mut t: brex.terminal.Terminal, peer: std.os.Fd, mut c: Control, mut win: ui.Window, data: str)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let marked = "\u{1b}_rex1;7;{\"type\":\"theme\"}\u{1b}\\$data"
+    std.sys.Net.send(peer, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, marked, .None)) catch { e => fail .Io(e) }
+    let _ = t.read_output(mut c, mut win, 1_000_000_000u64)?
+}
+
+test "reading the stream keeps a movement on its text, and a new size from Rex ends it" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Clock.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let (t, peer) = test_terminal_pair("b", (10, 40))?
+        defer t.close()
+        defer std.sys.Net.close_quiet(move peer)
+        for n in 0..100 { test_feed(mut t, "line $n\r\n") }
+        let (c, server) = test_replies([])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT)
+        t.animate(GLIDE_AT + 60 * GLIDE_MS)
+        stream_in(mut t, peer, mut c, mut win, "new a\r\n")?
+        assert near(drawn(t), 3.25f64)
+
+        stream_in(mut t, peer, mut c, mut win, "\u{1b}_rex1;7;{\"type\":\"resize\",\"cols\":30,\"rows\":10}\u{1b}\\")?
+        assert t.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+        assert drawn(t) == brex.terminal.test_viewport_offset(t).to_f64()
+    }
+}
+
+test "older lines that arrive midway don't move the text" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = midway_terminal(mut win)?
+        defer t.close()
+        brex.terminal.test_open_older(mut t)
+        brex.terminal.test_set_history(mut t, .Some(History { id: 7, total: 200, start: 100, anchor: "a" }))
+        let top = test_row_shown(t)
+        let had = brex.terminal.test_scrollback_len(t)
+
+        let (c, server) = test_replies([ok(1, "{\"data\":\"old a\\r\\nold b\\r\\n\",\"eof\":true}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        assert brex.terminal.load_older(mut t, mut c, .None)?
+        assert brex.terminal.test_scrollback_len(t) == had + 2u64
+        assert near(drawn(t), 2.25f64) && test_row_shown(t) == top
+
+        t.animate(GLIDE_AT + 120 * GLIDE_MS)
+        assert drawn(t) == 3.0f64
+    }
+}
+
+priv fn test_row_shown(t: brex.terminal.Terminal) -> str { brex.terminal.test_row_shown(t) }
+
+/// How far down the terminal's frame draws the row reading `text`.
+priv fn drawn_y(mut t: brex.terminal.Terminal, mut win: ui.Window, text: str) -> Option<f32>
+    needs { ui.WindowHost } {
+    let scene = ui.Scene.open<Nothing>(512u64, 300.0, 160.0)
+    defer scene.close()
+    t.prepare_frame(mut win)
+    let rect = test_placed(t)
+    let _ = scene.step_host_text_with(GlideApp {}, mut win, win.host_text(), {
+        |_app: GlideApp, mut v: ui.View<Nothing>| { brex.terminal.Terminal.draw_named(t, 0u64, rect, rect, mut v) }
+    })
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    t.presented()
+
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    for run in fb.runs {
+        let from = run.byte_off.to_u64()
+        let to = from + run.byte_len.to_u64()
+        if std.text.from_utf8_lossy(bytes[from..to]).starts_with(text) {
+            return .Some(std.simd.f32x4.to_array(run.rect)[1u64])
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct GlideApp {}
+
+test "a part of a row is drawn lower by that part of its height" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = glide_terminal()?
+        defer t.close()
+        let cell_h = brex.terminal.test_metrics(t).cell_h
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT)
+        t.animate(GLIDE_AT + 120 * GLIDE_MS)
+        let whole = drawn_y(mut t, mut win, "line 90") ?? -1.0
+        assert whole >= 0.0
+
+        glide_feed(mut t, mut win, wheel_event(NOTCH), GLIDE_AT + 200 * GLIDE_MS)
+        t.animate(GLIDE_AT + 216 * GLIDE_MS)
+        let part = (drawn(t) - 3.0f64).to_f32()
+        assert part > 0.5 && part < 1.0
+        let lower = drawn_y(mut t, mut win, "line 90") ?? -1.0
+        assert lower - whole > cell_h * part - 1.0 && lower - whole < cell_h * part + 1.0
+    }
+}
+
+test "a touchpad moves the text three rows for every 40 points" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, wheel_event(brex.input.fixed(30.0), ui.engine.WHEEL_PRECISE), GLIDE_AT)
+        assert near(drawn(t), 2.25f64)
+    }
+}
+
+/// Moves the fingers `rows` every 8 ms from `from`, five times, and lifts them 8 ms later. That is
+/// 125 times `rows` in rows a second. Returns when they lifted.
+priv fn flick(mut t: brex.terminal.Terminal, mut win: ui.Window, rows: f32, from: u64) -> u64
+    needs { ui.WindowHost } {
+    for n in 0..5 { glide_feed(mut t, mut win, finger_event(rows), from + n * 8 * GLIDE_MS) }
+    let lifted = from + 40 * GLIDE_MS
+    glide_feed(mut t, mut win, lift_event(), lifted)
+    lifted
+}
+
+/// Draws every frame a movement asks for from `now`, and returns the last step it took, in points.
+priv fn run_out(mut t: brex.terminal.Terminal, now: u64) -> f64 {
+    let at = now
+    let last = 0.0f64
+    while t.glide_wait_ms(at) is .Some(wait) {
+        let before = drawn(t)
+        at += std.num.max(wait, 1u64) * GLIDE_MS
+        t.animate(at)
+        last = (drawn(t) - before) * brex.terminal.test_metrics(t).cell_h.to_f64()
+        assert at < now + 10_000 * GLIDE_MS
+    }
+    last
+}
+
+test "a flick goes on at the speed of the fingers, slows down and ends on a whole line" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = glide_terminal()?
+        defer t.close()
+
+        // 0.4 rows every 8 ms is 50 rows a second, from 2 rows back.
+        let lifted = flick(mut t, mut win, 0.4, GLIDE_AT)
+        let from = drawn(t)
+        assert near(from, 2.0f64)
+        assert t.glide_wait_ms(lifted) == .Some(16u64)
+
+        t.animate(lifted + 16 * GLIDE_MS)
+        let speed = (drawn(t) - from) / 0.016
+        assert speed > 46.0 && speed < 50.5
+
+        // After one time constant it has gone 63% of the 16 rows.
+        t.animate(lifted + 325 * GLIDE_MS)
+        assert drawn(t) > 11.8 && drawn(t) < 12.4
+
+        let step = run_out(mut t, lifted + 325 * GLIDE_MS)
+        assert drawn(t) == 18.0f64 && brex.terminal.test_viewport_offset(t) == 18u64
+        assert step >= -1.0 && step <= 1.0
+    }
+}
+
+test "fingers that rested before lifting, or moved slowly, only settle the text on a row" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+
+        // 50 rows a second, then 50 ms of rest.
+        let rested = glide_terminal()?
+        defer rested.close()
+        for n in 0..5 { glide_feed(mut rested, mut win, finger_event(0.4), GLIDE_AT + n * 8 * GLIDE_MS) }
+        glide_feed(mut rested, mut win, lift_event(), GLIDE_AT + 82 * GLIDE_MS)
+        let _ = run_out(mut rested, GLIDE_AT + 82 * GLIDE_MS)
+        assert drawn(rested) == 2.0f64
+
+        // 3.75 rows a second.
+        let slow = glide_terminal()?
+        defer slow.close()
+        let lifted = flick(mut slow, mut win, 0.03, GLIDE_AT)
+        let _ = run_out(mut slow, lifted)
+        assert drawn(slow) == 0.0f64
+
+        // Line by line, as without animations, nothing goes on either.
+        let plain = glide_terminal()?
+        defer plain.close()
+        for n in 0..5 { plain.feed_event(mut win, finger_event(0.4), (10.0, 60.0), GLIDE_AT + n * 8 * GLIDE_MS) }
+        plain.feed_event(mut win, lift_event(), (10.0, 60.0), GLIDE_AT + 40 * GLIDE_MS)
+        assert plain.glide_wait_ms(GLIDE_AT + 40 * GLIDE_MS) is .None
+    }
+}
+
+test "a movement under the fingers takes a flick over, and a flick the same way adds its speed" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+
+        let again = glide_terminal()?
+        defer again.close()
+        let first = flick(mut again, mut win, 0.1, GLIDE_AT)
+        again.animate(first + 100 * GLIDE_MS)
+        let midway = drawn(again)
+        glide_feed(mut again, mut win, finger_event(0.1), first + 100 * GLIDE_MS)
+        assert near(drawn(again), midway + 0.1f64)
+        assert again.glide_wait_ms(first + 100 * GLIDE_MS) == .Some(100u64)
+
+        // 12.5 rows a second, of which 100 ms leave 9.2, and 12.5 more.
+        let second = flick(mut again, mut win, 0.1, first + 100 * GLIDE_MS)
+        let from = drawn(again)
+        let _ = run_out(mut again, second)
+        assert drawn(again) > from + 6.0 && drawn(again) < from + 8.0
+
+        // The other way, only its own 12.5: about 4 rows back down.
+        let back = glide_terminal()?
+        defer back.close()
+        let start = flick(mut back, mut win, 0.4, GLIDE_AT)
+        back.animate(start + 100 * GLIDE_MS)
+        let turned = flick(mut back, mut win, -0.1, start + 100 * GLIDE_MS)
+        let at = drawn(back)
+        let _ = run_out(mut back, turned)
+        assert drawn(back) > at - 4.6 && drawn(back) < at - 3.4
+    }
+}
+
+test "a flick stops at the top of the history and at the live screen, and asks for no more frames" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = glide_terminal()?
+        defer t.close()
+
+        let up = flick(mut t, mut win, 3.0, GLIDE_AT)
+        let _ = run_out(mut t, up)
+        assert drawn(t) == brex.terminal.test_scrollback_len(t).to_f64()
+        assert t.glide_wait_ms(up + 5_000 * GLIDE_MS) is .None
+
+        let down = flick(mut t, mut win, -3.0, up + 6_000 * GLIDE_MS)
+        let _ = run_out(mut t, down)
+        assert drawn(t) == 0.0f64 && t.glide_wait_ms(down + 5_000 * GLIDE_MS) is .None
+    }
+}
+
+/// A terminal 100 ms into a flick from 2 rows back towards 18, between two rows.
+priv fn flung_terminal(mut win: ui.Window) -> brex.terminal.Terminal
+    needs { std.sys.Unix, std.sys.Net, ui.WindowHost } fails { Error } {
+    let t = glide_terminal()?
+    let lifted = flick(mut t, mut win, 0.4, GLIDE_AT)
+    t.animate(lifted + 100 * GLIDE_MS)
+    t
+}
+
+priv fn nearest_row(at: f64) -> f64 { (at + 0.5).to_u64().to_f64() }
+
+test "a key, a notch and ending animations cut a flick on the nearest row" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let at = GLIDE_AT + 141 * GLIDE_MS
+
+        let keyed = flung_terminal(mut win)?
+        defer keyed.close()
+        let row = nearest_row(drawn(keyed))
+        assert drawn(keyed) != row
+        glide_feed(mut keyed, mut win, key_event(ui.engine.HOST_KEY_ENTER), at)
+        assert keyed.glide_wait_ms(at) is .None
+
+        let ended = flung_terminal(mut win)?
+        defer ended.close()
+        ended.end_glide()
+        assert drawn(ended) == row && ended.glide_wait_ms(at) is .None
+
+        let notched = flung_terminal(mut win)?
+        defer notched.close()
+        glide_feed(mut notched, mut win, wheel_event(NOTCH), at)
+        let _ = run_out(mut notched, at)
+        assert drawn(notched) == row + 3.0f64
+    }
+}
+
+test "output keeps a flick on its text, and at the live screen ends one on its way there" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = flung_terminal(mut win)?
+        defer t.close()
+        let at = drawn(t)
+        let top = test_row_shown(t)
+
+        brex.terminal.test_output(mut t, "new a\r\nnew b\r\n")
+        assert near(drawn(t), at + 2.0f64) && test_row_shown(t) == top
+        let _ = run_out(mut t, GLIDE_AT + 140 * GLIDE_MS)
+        assert drawn(t) == 20.0f64
+
+        let down = glide_terminal()?
+        defer down.close()
+        brex.terminal.test_scroll_back(mut down, 1u64)
+        let _ = flick(mut down, mut win, -0.09, GLIDE_AT)
+        assert drawn(down) < 1.0f64 && down.glide_wait_ms(GLIDE_AT) is .Some(_)
+        brex.terminal.test_scroll_back(mut down, 0u64)
+        brex.terminal.test_output(mut down, "new\r\n")
+        assert drawn(down) == 0.0f64 && down.glide_wait_ms(GLIDE_AT) is .None
+    }
+}
+
+test "a long flick waits at the top for older lines, and goes on into them with no jump" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = glide_terminal()?
+        defer t.close()
+        brex.terminal.test_open_older(mut t)
+        brex.terminal.test_set_history(mut t, .Some(History { id: 7, total: 200, start: 14, anchor: "a" }))
+        let had = brex.terminal.test_scrollback_len(t).to_f64()
+
+        // 375 rows a second, further than the pane has.
+        let lifted = flick(mut t, mut win, 3.0, GLIDE_AT)
+        for n in 1..21 { t.animate(lifted + n * 16 * GLIDE_MS) }
+        assert drawn(t) == had && t.glide_wait_ms(lifted + 320 * GLIDE_MS) == .Some(16u64)
+
+        let (c, server) = test_replies([ok(1, "{\"data\":\"old a\\r\\nold b\\r\\n\",\"eof\":true}")])?
+        defer std.sys.Net.close_quiet(move server)
+        defer c.close()
+        brex.terminal.load_pass(mut t, mut c)?
+        assert drawn(t) == had
+
+        t.animate(lifted + 336 * GLIDE_MS)
+        assert drawn(t) == had + 2.0f64
+        let _ = run_out(mut t, lifted + 336 * GLIDE_MS)
+        assert drawn(t) == had + 2.0f64
     }
 }

@@ -1,0 +1,284 @@
+/// A pane's view on its way. Places are rows above the live screen, and may fall between two.
+namespace brex.glide
+
+priv const NOTCH_NS: u64 = 120_000_000
+priv const SETTLE_NS: u64 = 100_000_000
+/// Fingers that have not moved the view for this long have left it.
+priv const STILL_NS: u64 = 100_000_000
+/// The speed of lifting fingers is that of their movements within this, by event time.
+priv const WINDOW_NS: u64 = 80_000_000
+/// Fingers that rested this long had stopped.
+priv const REST_NS: u64 = 50_000_000
+/// A touchpad reports no faster: movements handled together did not come closer.
+priv const REPORT_NS: u64 = 8_000_000
+/// Rows a second under which lifting only settles the view, and over which a flick never goes.
+priv const FLICK_SPEED: f64 = 4.0
+priv const MOST_SPEED: f64 = 400.0
+/// The time constant, in seconds, with which a flick slows down.
+priv const SLOWING_S: f64 = 0.325
+priv const NS_PER_S: f64 = 1_000_000_000.0
+/// Rows from its end at which a flick is on it: too few to show.
+priv const ARRIVED_ROWS: f64 = 0.02
+
+/// The fingers' latest movements, each an event time and the rows it moved.
+pub struct Fingers {
+    priv moves: Vec<(u64, f64)> = [],
+}
+
+@derive(Copy)
+priv enum Way {
+    /// On its way to a whole row.
+    Easing { time: brex.motion.Timeline, from: f64, to: u64 },
+    /// Under the fingers, which last moved it at `moved`. `carried` is the speed of the flick
+    /// they took over.
+    Held { moved: u64, carried: f64 },
+    /// Flicked: `left` rows short of the whole row `to`, and that much over `slowing` rows a
+    /// second.
+    Flung { to: f64, left: f64, slowing: f64, stepped: u64 },
+}
+
+@derive(Copy)
+pub struct Glide {
+    /// Where the view is drawn.
+    pub at: f64,
+    priv way: Way,
+}
+
+/// `rows` more wheel rows back, from what is drawn, or none when there is nowhere to go. `row` is
+/// the pane's own place and `top` as far back as it goes.
+pub fn notch(was: Option<Glide>, row: u64, rows: i64, top: u64, now: u64) -> Option<Glide> {
+    let at = if was is .Some(g) { g.at } else { row.to_f64() }
+    let meant = match was {
+        .Some(g) => Glide.target(g),
+        .None => row,
+    }
+    let to = std.num.clamp(meant.to_i64() + rows, 0i64, top.to_i64()).to_u64()
+    if to.to_f64() == at { return .None }
+    .Some(eased(at, to, now, NOTCH_NS))
+}
+
+/// No movements yet, for a pane to keep its fingers in.
+pub fn fingers() -> Fingers { Fingers {} }
+
+/// The view under fingers that moved it `rows` further back, or a part of one, at event `time`.
+/// `fingers` keeps their movements while they stay on.
+pub fn drag(was: Option<Glide>, mut fingers: Fingers, row: u64, rows: f64, top: u64, time: u64, now: u64) -> Glide {
+    let from = if was is .Some(g) { g.at } else { row.to_f64() }
+    let at = std.num.clamp(from + rows, 0.0f64, top.to_f64())
+
+    let held = false
+    let carried = 0.0f64
+    if was is .Some(g) {
+        if g.way is .Held { carried: speed, .. } {
+            held = true
+            if !fingers.rested(time) { carried = speed }
+        } else if g.way is .Flung { left, slowing, stepped, .. } {
+            carried = left * decay(now - stepped, slowing) / slowing
+        }
+    }
+    if !held { fingers.moves.clear() }
+    fingers.push(time, rows)
+
+    Glide { at, way: .Held { moved: now, carried } }
+}
+
+/// Keeps the movements within `WINDOW_NS` of the latest one.
+priv fn Fingers.push(mut f: Fingers, time: u64, rows: f64) {
+    f.moves.push((time, rows))
+    f.moves.retain({ |m| m.0 + WINDOW_NS >= time })
+}
+
+/// Whether the fingers had stopped by `time`.
+priv fn Fingers.rested(f: Fingers, time: u64) -> bool {
+    !f.moves.is_empty() && time >= f.moves[f.moves.len() - 1u64].0 + REST_NS
+}
+
+/// Rows a second the fingers were going when they lifted at `time`.
+priv fn Fingers.speed(f: Fingers, time: u64) -> f64 {
+    if f.moves.len() < 2u64 || f.rested(time) { return 0.0f64 }
+
+    // The first one kept is where the measure starts, not a part of it.
+    let moved = 0.0f64
+    for i in 1u64..f.moves.len() { moved += f.moves[i].1 }
+    let span = f.moves[f.moves.len() - 1u64].0 - f.moves[0u64].0
+    moved / std.num.max(span, (f.moves.len() - 1u64) * REPORT_NS).to_f64() * NS_PER_S
+}
+
+/// What is left of a flick's way after `passed` more nanoseconds.
+priv fn decay(passed: u64, slowing: f64) -> f64 {
+    std.f64.exp(0.0 - passed.to_f64() / NS_PER_S / slowing)
+}
+
+priv fn eased(from: f64, to: u64, now: u64, length: u64) -> Glide {
+    Glide { at: from, way: .Easing { time: brex.motion.timeline(now, length), from, to } }
+}
+
+/// The whole row the view ends on. A flick cut short ends where it is.
+pub fn Glide.target(g: Glide) -> u64 {
+    match g.way {
+        .Easing { to, .. } => to,
+        .Held { .. } | .Flung { .. } => Glide.nearest(g),
+    }
+}
+
+/// The whole row nearest to what is drawn.
+pub fn Glide.nearest(g: Glide) -> u64 { (g.at + 0.5).to_u64() }
+
+/// Whether the view is on its way to the live screen.
+pub fn Glide.heads_live(g: Glide) -> bool {
+    match g.way {
+        .Flung { left, .. } => left < 0.0,
+        .Easing { .. } | .Held { .. } => Glide.target(g) == 0u64,
+    }
+}
+
+/// The fingers lifted at event `time`: a flick goes on, and anything slower settles on the
+/// nearest row. None when the view is on it.
+pub fn Glide.lift(g: Glide, fingers: Fingers, time: u64, now: u64) -> Option<Glide> {
+    if g.way is .Flung { .. } { return .Some(g) }
+    if g.way is .Held { carried, .. } {
+        let speed = fingers.speed(time)
+        if std.f64.abs(speed) >= FLICK_SPEED && (speed > 0.0 || g.at > 0.0) {
+            let total = if speed * carried > 0.0 { speed + carried } else { speed }
+            return .Some(flung(g.at, std.num.clamp(total, 0.0 - MOST_SPEED, MOST_SPEED), now))
+        }
+    }
+    Glide.settle(g, now)
+}
+
+/// Goes on from `at` at `speed`, to the whole row nearest to where slowing down would leave it.
+priv fn flung(at: f64, speed: f64, now: u64) -> Glide {
+    let to = std.f64.floor(at + speed * SLOWING_S + 0.5)
+    let left = to - at
+    Glide { at, way: .Flung { to, left, slowing: left / speed, stepped: now } }
+}
+
+priv fn Glide.settle(g: Glide, now: u64) -> Option<Glide> {
+    let to = Glide.nearest(g)
+    if to.to_f64() == g.at { return .None }
+    .Some(eased(g.at, to, now, SETTLE_NS))
+}
+
+/// Moves on to `now`. False once the view rests. `top` is as far back as the pane goes now, and
+/// `more` whether older lines are still to come above it.
+pub fn Glide.advance(mut g: Glide, now: u64, top: u64, more: bool) -> bool {
+    match g.way {
+        .Easing { time, from, to } => {
+            // A frame is due when the timeline steps, which is when its progress changes.
+            let due = false
+            if brex.motion.advance(mut due, time, now) is .Some(next) {
+                g.at = from + (to.to_f64() - from) * brex.motion.progress(next).to_f64()
+                g.way = .Easing { time: next, from, to }
+                return true
+            }
+            g.at = to.to_f64()
+            false
+        }
+        .Held { moved, .. } => {
+            if now < moved + STILL_NS { return true }
+            let .Some(settle) = Glide.settle(g, now) else { return false }
+            g.way = settle.way
+            true
+        }
+        .Flung { .. } => Glide.coast(mut g, now, top, more),
+    }
+}
+
+/// Moves a flick on to `now`, false once it has stopped.
+priv fn Glide.coast(mut g: Glide, now: u64, top: u64, more: bool) -> bool {
+    let .Flung { to, left, slowing, stepped } = g.way else { return false }
+    if now < stepped + brex.motion.FRAME_NS { return true }
+
+    let left = left * decay(now - stepped, slowing)
+    let at = to - left
+    if std.f64.abs(left) < ARRIVED_ROWS || at <= 0.0 {
+        g.at = std.num.clamp(to, 0.0f64, top.to_f64())
+        return false
+    }
+    if at < top.to_f64() {
+        g.at = at
+        g.way = .Flung { to, left, slowing, stepped: now }
+        return true
+    }
+
+    g.at = top.to_f64()
+    if !more { return false }
+    // Waits for the older lines with the way it has still to go.
+    let to = g.at + std.f64.floor(left + 0.5)
+    g.way = .Flung { to, left: to - g.at, slowing, stepped: now }
+    true
+}
+
+/// How long the loop may wait before the view moves again by itself.
+pub fn Glide.wait_ms(g: Glide, now: u64) -> u64 {
+    match g.way {
+        .Easing { time, .. } => brex.motion.next_frame_ms(time, now),
+        .Held { moved, .. } => brex.tabbar.ms_until(moved + STILL_NS, now),
+        .Flung { stepped, .. } => brex.tabbar.ms_until(stepped + brex.motion.FRAME_NS, now),
+    }
+}
+
+/// Carries the movement `rows` further back, with the text printed below it.
+pub fn Glide.follow(mut g: Glide, rows: u64) {
+    g.at += rows.to_f64()
+    if g.way is .Easing { time, from, to } {
+        g.way = .Easing { time, from: from + rows.to_f64(), to: to + rows }
+    } else if g.way is .Flung { to, left, slowing, stepped } {
+        g.way = .Flung { to: to + rows.to_f64(), left, slowing, stepped }
+    }
+}
+
+/// How the pane shows `at`: the row its view is on, and the whole points its lines are drawn below.
+pub fn place(at: f64, cell_h: f32) -> (u64, f32) {
+    let row = at.to_u64()
+    let down = std.f32.floor((at - row.to_f64()).to_f32() * cell_h + 0.5)
+    if down >= cell_h { (row + 1u64, 0.0) } else { (row, down) }
+}
+
+priv const MS: u64 = 1_000_000
+
+/// Fingers moving `rows` every 8 ms of event time, five times, far from both ends, all handled at
+/// the same moment.
+priv fn moved_fingers(mut fingers: brex.glide.Fingers, was: Option<brex.glide.Glide>, rows: f64, from: u64) -> brex.glide.Glide {
+    let g = brex.glide.drag(was, mut fingers, 1_000, rows, 10_000, from, 0)
+    for n in 1..5 { g = brex.glide.drag(.Some(g), mut fingers, 1_000, rows, 10_000, from + n * 8 * brex.glide.MS, 0) }
+    g
+}
+
+/// Where a flick ends, run frame by frame.
+priv fn end_of(flick: brex.glide.Glide) -> f64 {
+    let g = flick
+    let now = 0u64
+    while g.advance(now, 10_000, false) { now += brex.motion.FRAME_NS }
+    g.at
+}
+
+test "the speed of a flick is by event time, and no flick goes over 400 rows a second" {
+    // 50 rows a second, whenever it was handled.
+    let fingers = brex.glide.fingers()
+    let g = brex.glide.moved_fingers(mut fingers, .None, 0.4, 0)
+    assert g.at > 1_001.99 && g.at < 1_002.01
+    let .Some(flicked) = g.lift(fingers, 40 * brex.glide.MS, 0) else { assert false; return }
+    assert brex.glide.end_of(flicked) == 1_018.0f64
+
+    // 625 rows a second goes as 400 would, 130 rows further; so does a second one on top.
+    let fast = brex.glide.moved_fingers(mut fingers, .None, 5.0, 0)
+    let .Some(first) = fast.lift(fingers, 40 * brex.glide.MS, 0) else { assert false; return }
+    assert brex.glide.end_of(first) == 1_155.0f64
+    let again = brex.glide.moved_fingers(mut fingers, .Some(first), 5.0, 100 * brex.glide.MS)
+    let at = again.at
+    let .Some(second) = again.lift(fingers, 140 * brex.glide.MS, 0) else { assert false; return }
+    assert brex.glide.end_of(second) == std.f64.floor(at + 130.5)
+}
+
+test "fingers that rested midway carry no speed over from the flick they took" {
+    let fingers = brex.glide.fingers()
+    let first = brex.glide.moved_fingers(mut fingers, .None, 0.4, 0)
+    let flicked = first.lift(fingers, 40 * brex.glide.MS, 0)
+    // Taken over, held, and only then flicked the same way: 50 rows a second of its own.
+    let held = brex.glide.drag(flicked, mut fingers, 1_000, 0.4, 10_000, 100 * brex.glide.MS, 0)
+    let g = brex.glide.moved_fingers(mut fingers, .Some(held), 0.4, 200 * brex.glide.MS)
+    let at = g.at
+    let .Some(again) = g.lift(fingers, 240 * brex.glide.MS, 0) else { assert false; return }
+    assert brex.glide.end_of(again) == std.f64.floor(at + 16.75)
+}

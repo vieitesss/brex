@@ -120,7 +120,7 @@ shows in every open brex window within about a second.
 | `highlight_split` | `true` draws an accent border on the focused split | `true` |
 | `dim_splits` | `true` dims the other splits | `true` |
 | `split_headers` | `true` shows headers beside other splits, and on hover | `true` |
-| `animations` | `true` glides splits to their places as they open, close or zoom, slides tabs to theirs when their order or number changes or the bar scrolls to the active one, fades the highlight to the focused one, and bounces the icon of a tab whose program waits for you or failed | `true` |
+| `animations` | `true` glides splits to their places as they open, close or zoom, slides tabs to theirs when their order or number changes or the bar scrolls to the active one, fades the highlight to the focused one, bounces the icon of a tab whose program waits for you or failed, and scrolls a pane smoothly with the wheel or, on Wayland, a touchpad, where a flick keeps it moving | `true` |
 | `confirm_close` | `"never"`, `"automatic"` or `"always"`: whether brex asks before it closes a split or a tab | `"never"` |
 | `last_tab` | `"close_session"` removes a session that runs out of tabs, `"keep_session"` gives it a new one | `"close_session"` |
 | `icons` | a folder of your own PNG icons for programs; a `~` at its start is your home; only the file sets it | `""` |
@@ -174,7 +174,7 @@ mise run install                      # build this checkout and install it in ~/
 
 The commit hook checks the working tree, not only what is staged.
 
-brex uses a [fork of Blood](https://github.com/vieitesss/blood) (branch `linux-text-fixes-v0.0.25-ttc`) for
+brex uses a [fork of Blood](https://github.com/vieitesss/blood) (branch `brex-motion-touchpad`) for
 Linux text fixes: missing characters come from other installed fonts, fixed-width ones first for
 terminal text, right-to-left words keep their order, text draws at every size with bitmap fonts,
 emoji draw in color from a font such as Noto Color Emoji, and a font after the first in its collection
