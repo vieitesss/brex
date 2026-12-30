@@ -772,68 +772,80 @@ priv fn feed_press(mut m: Menu, mut panel: Panel, x: f32, y: f32) -> bool {
     panel.message = ""
     m.dirty = true
 
-    if panel.fonts is .Some(fonts) {
-        if y < at.font_list_top { return false }
-        let row = ((y - at.font_list_top) / at.font_row_h).to_u64()
-        if row >= at.font_shown { return false }
-        let ix = fonts.first + row
-        if ix < names(fonts).len() { take_font(mut m, mut panel, ix) }
+    if panel.fonts is .Some(_) {
+        press_font_list(mut m, mut panel, at, y)
         return false
     }
-
-    // Sidebar or top narrow tabs.
     if at.nav.contains(x, y) {
-        let all = pages()
-        for i in 0u64..all.len() {
-            if i < at.nav_items.len() && at.nav_items[i].contains(x, y) {
-                select_page(mut panel, all[i])
-                panel.focus = .Rows
-                break
-            }
-        }
-        reveal_chosen(m.settings, mut panel)
+        press_nav_bar(mut m, mut panel, at, x, y)
         return false
     }
+    press_content_row(mut m, mut panel, at, x, y)
+    false
+}
 
-    // Content viewport.
+priv fn press_font_list(mut m: Menu, mut panel: Panel, at: Place, y: f32) {
+    let .Some(fonts) = panel.fonts else { return }
+    if y < at.font_list_top { return }
+    let row = ((y - at.font_list_top) / at.font_row_h).to_u64()
+    if row >= at.font_shown { return }
+    let ix = fonts.first + row
+    if ix < names(fonts).len() { take_font(mut m, mut panel, ix) }
+}
+
+priv fn press_nav_bar(mut m: Menu, mut panel: Panel, at: Place, x: f32, y: f32) {
+    let all = pages()
+    for i in 0u64..all.len() {
+        if i < at.nav_items.len() && at.nav_items[i].contains(x, y) {
+            select_page(mut panel, all[i])
+            panel.focus = .Rows
+            break
+        }
+    }
+    reveal_chosen(m.settings, mut panel)
+}
+
+priv fn press_content_row(mut m: Menu, mut panel: Panel, at: Place, x: f32, y: f32) {
     if y < at.view_y || y >= at.view_y + at.view_h || x < at.content_x || x >= at.content_x + at.content_w {
-        return false
+        return
     }
     let rel_y = y - at.view_y + panel.scroll
-    let entries = page_entries(m.settings, panel.page)
     let cur_y = 0.0
-    for entry in entries {
+    for entry in page_entries(m.settings, panel.page) {
         let h = entry_h(entry, m.settings.look.density, m.settings.font_size)
         if rel_y >= cur_y && rel_y < cur_y + h {
             if entry is .Row(item) {
-                panel.chosen = item
-                panel.focus = .Rows
-                let ctrl_right = at.control_left + at.control_w
-                if is_switch(item) {
-                    if x >= ctrl_right - SWITCH_W && x < ctrl_right {
-                        change(mut m, item, 1i64)
-                    }
-                } else if item is .Font {
-                    if x >= at.control_left && x < ctrl_right {
-                        activate(mut m, mut panel, item)
-                    }
-                } else if x >= at.control_left && x < ctrl_right {
-                    let (left, right) = arrows(m.settings, item)
-                    if x < at.control_left + ARROW_HIT_W {
-                        if left { change(mut m, item, -1i64) }
-                    } else if x >= ctrl_right - ARROW_HIT_W {
-                        if right { change(mut m, item, 1i64) }
-                    } else {
-                        activate(mut m, mut panel, item)
-                    }
-                }
-                reveal_chosen(m.settings, mut panel)
+                press_row_control(mut m, mut panel, at, item, x)
             }
-            return false
+            return
         }
         cur_y += h
     }
-    false
+}
+
+priv fn press_row_control(mut m: Menu, mut panel: Panel, at: Place, item: Item, x: f32) {
+    panel.chosen = item
+    panel.focus = .Rows
+    let ctrl_right = at.control_left + at.control_w
+    if is_switch(item) {
+        if x >= ctrl_right - SWITCH_W && x < ctrl_right {
+            change(mut m, item, 1i64)
+        }
+    } else if item is .Font {
+        if x >= at.control_left && x < ctrl_right {
+            activate(mut m, mut panel, item)
+        }
+    } else if x >= at.control_left && x < ctrl_right {
+        let (left, right) = arrows(m.settings, item)
+        if x < at.control_left + ARROW_HIT_W {
+            if left { change(mut m, item, -1i64) }
+        } else if x >= ctrl_right - ARROW_HIT_W {
+            if right { change(mut m, item, 1i64) }
+        } else {
+            activate(mut m, mut panel, item)
+        }
+    }
+    reveal_chosen(m.settings, mut panel)
 }
 
 /// Goes to the next value of `item`, opening the list for the font.
@@ -1058,46 +1070,77 @@ priv struct Place {
     font_shown: u64,
 }
 
-priv fn place(s: brex.settings.Settings, panel: Panel) -> Place {
-    let density = s.look.density
-    let sizes = brex.look.picker(density)
-    let window = panel.window
+@derive(Copy)
+priv struct FontListPlace {
+    top: f32,
+    height: f32,
+    row_h: f32,
+    total: u64,
+    capacity: u64,
+    shown: u64,
+}
 
+priv fn place_panel_rect(density: brex.look.Density, sizes: brex.look.Picker, window: (f32, f32)) -> ui.Rect {
     let width = std.num.max(0.0, std.num.min(PANEL_W_MAX, window.0 - brex.picker.SIDE_GAP * 2.0))
-    let narrow = width < NARROW_W
     let x = std.num.max(0.0, std.f32.trunc((window.0 - width) / 2.0))
 
     let max_h = std.num.max(0.0, std.num.min(PANEL_H_MAX, window.1 - brex.picker.SIDE_GAP * 2.0))
     let below_bar = brex.look.sizes(density).bar_h + sizes.drop
     let y = std.num.max(0.0, std.num.min(below_bar, window.1 - max_h))
     let height = std.num.min(max_h, window.1 - y)
-    let panel_rect = ui.Rect.new(x, y, width, height)
+    ui.Rect.new(x, y, width, height)
+}
 
-    let inner_x = x + brex.look.BORDER
-    let inner_y = y + brex.look.BORDER
-    let inner_w = std.num.max(0.0, width - brex.look.BORDER * 2.0)
-    let inner_h = std.num.max(0.0, height - brex.look.BORDER * 2.0)
-
-    let msg_h = if panel.message.is_empty() { 0.0 } else { sizes.line_h }
-    let foot_total_h = msg_h + brex.look.BORDER + FOOT_H
-    let body_h = std.num.max(0.0, inner_h - foot_total_h)
-
-    let (nav, content_x, content_w, content_y, content_area_h) = if narrow {
+priv fn place_body_region(inner_x: f32, inner_y: f32, inner_w: f32, body_h: f32, narrow: bool)
+    -> (ui.Rect, f32, f32, f32, f32) {
+    if narrow {
         let nav_h = std.num.min(TAB_BAR_H, body_h)
         let nav = ui.Rect.new(inner_x, inner_y, inner_w, nav_h)
         let after_nav = nav_h + brex.look.BORDER
-        (nav, inner_x, inner_w, inner_y + after_nav, std.num.max(0.0, body_h - after_nav))
-    } else {
-        let sb_w = std.num.min(SIDEBAR_W, inner_w)
-        let nav = ui.Rect.new(inner_x, inner_y, sb_w, body_h)
-        let cx = inner_x + sb_w + brex.look.BORDER
-        let cw = std.num.max(0.0, inner_w - sb_w - brex.look.BORDER)
-        (nav, cx, cw, inner_y, body_h)
+        return (nav, inner_x, inner_w, inner_y + after_nav, std.num.max(0.0, body_h - after_nav))
     }
+    let sb_w = std.num.min(SIDEBAR_W, inner_w)
+    let nav = ui.Rect.new(inner_x, inner_y, sb_w, body_h)
+    let cx = inner_x + sb_w + brex.look.BORDER
+    let cw = std.num.max(0.0, inner_w - sb_w - brex.look.BORDER)
+    (nav, cx, cw, inner_y, body_h)
+}
+
+priv fn place_font_list(panel: Panel, sizes: brex.look.Picker, inner_y: f32, body_h: f32) -> FontListPlace {
+    let head_h = sizes.field_margin + sizes.field_h + sizes.field_gap
+    let total = match panel.fonts {
+        .Some(fonts) => names(fonts).len() + if fonts.families is .None { 1u64 } else { 0u64 },
+        .None => 0u64,
+    }
+    let avail = std.num.max(0.0, body_h - head_h)
+    let capacity = std.num.max(1u64, (avail / sizes.row_h).to_u64())
+    FontListPlace {
+        top: inner_y + head_h,
+        height: avail,
+        row_h: sizes.row_h,
+        total,
+        capacity,
+        shown: std.num.min(total, capacity),
+    }
+}
+
+priv fn place(s: brex.settings.Settings, panel: Panel) -> Place {
+    let density = s.look.density
+    let sizes = brex.look.picker(density)
+    let panel_rect = place_panel_rect(density, sizes, panel.window)
+    let narrow = panel_rect.w < NARROW_W
+
+    let inner_x = panel_rect.x + brex.look.BORDER
+    let inner_y = panel_rect.y + brex.look.BORDER
+    let inner_w = std.num.max(0.0, panel_rect.w - brex.look.BORDER * 2.0)
+    let inner_h = std.num.max(0.0, panel_rect.h - brex.look.BORDER * 2.0)
+
+    let msg_h = if panel.message.is_empty() { 0.0 } else { sizes.line_h }
+    let body_h = std.num.max(0.0, inner_h - (msg_h + brex.look.BORDER + FOOT_H))
+    let (nav, content_x, content_w, content_y, content_area_h) = place_body_region(inner_x, inner_y, inner_w, body_h, narrow)
     let nav_items = place_nav_items(nav, narrow, pages().len())
 
-    let entries = page_entries(s, panel.page)
-    let content_h = entries_total_h(entries, density, s.font_size)
+    let content_h = entries_total_h(page_entries(s, panel.page), density, s.font_size)
     let pad_x = std.num.min(CONTENT_PAD_X, content_w * CONTENT_PAD_SHARE)
     let text_w = std.num.max(0.0, content_w - pad_x * 2.0 - brex.look.BORDER * 2.0 - ROW_PAD_X * 2.0)
     let control_w = std.num.min(CONTROL_W_MAX, text_w * CONTROL_SHARE)
@@ -1106,17 +1149,7 @@ priv fn place(s: brex.settings.Settings, panel: Panel) -> Place {
     let head_chrome = std.num.min(CONTENT_PAD_Y + TITLE_H, content_area_h)
     let view_y = content_y + head_chrome
     let view_h = std.num.max(0.0, content_area_h - head_chrome - std.num.min(CONTENT_PAD_Y, std.num.max(0.0, content_area_h - head_chrome)))
-
-    // Font list overlay uses the whole body area.
-    let font_head_h = sizes.field_margin + sizes.field_h + sizes.field_gap
-    let font_total = match panel.fonts {
-        .Some(fonts) => names(fonts).len() + if fonts.families is .None { 1u64 } else { 0u64 },
-        .None => 0u64,
-    }
-    let font_list_top = inner_y + font_head_h
-    let font_avail = std.num.max(0.0, body_h - font_head_h)
-    let font_capacity = std.num.max(1u64, (font_avail / sizes.row_h).to_u64())
-    let font_shown = std.num.min(font_total, font_capacity)
+    let fl = place_font_list(panel, sizes, inner_y, body_h)
 
     Place {
         panel: panel_rect,
@@ -1130,12 +1163,12 @@ priv fn place(s: brex.settings.Settings, panel: Panel) -> Place {
         content_h,
         control_left,
         control_w,
-        font_list_top,
-        font_list_h: font_avail,
-        font_row_h: sizes.row_h,
-        font_total,
-        font_capacity,
-        font_shown,
+        font_list_top: fl.top,
+        font_list_h: fl.height,
+        font_row_h: fl.row_h,
+        font_total: fl.total,
+        font_capacity: fl.capacity,
+        font_shown: fl.shown,
     }
 }
 
@@ -1350,102 +1383,125 @@ priv fn draw_content<Msg>(m: Menu, panel: Panel, at: Place, p: brex.picker.Palet
 
 priv fn draw_entry<Msg>(m: Menu, panel: Panel, entry: Entry, ix: u64, h: f32, group_w: f32, at: Place,
     p: brex.picker.Palette, st: brex.picker.Styles, mut v: ui.View<Msg>) {
-    let line_bg = v.style(ui.Style.plain().with_bg(p.line))
-    let field_bg = v.style(ui.Style.plain().with_bg(p.field))
     let inner_w = std.num.max(0.0, group_w - brex.look.BORDER * 2.0)
-
     match entry {
-        .Heading(name) => v.row_ix(ix, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h }, align: ui.Align.Center }, { mut v =>
-            let hfont = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, brex.tabbar.NAME_FACE)
-            let hstyle = v.style(ui.Style.plain().with_color(p.quiet).with_font(hfont))
-            v.text("brex_menu_heading", name, hstyle)
-        }),
-        .Line => v.row_ix(ix, ui.Box { style: line_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h } }, { _ => }),
+        .Heading(name) => draw_heading(name, ix, h, p, mut v),
+        .Line => {
+            let line_bg = v.style(ui.Style.plain().with_bg(p.line))
+            v.row_ix(ix, ui.Box { style: line_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h } }, { _ => })
+        }
         .Gap(_) => v.spacer("brex_menu_gap", ui.Sizing.Fill, ui.Sizing.Fixed { pt: h }),
-        .Note(text) => v.row_ix(ix, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h }, align: ui.Align.Center }, { mut v =>
-            let nfont = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, ui.FACE_REGULAR)
-            let nstyle = v.style(ui.Style.plain().with_color(p.quiet).with_font(nfont))
-            v.text("brex_menu_note", brex.picker.fit_label(mut v, text, group_w, nfont), nstyle)
-        }),
-        .Preview => v.row_ix(ix, ui.Box { style: field_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h } }, { mut v =>
-            draw_hairline_v(p.line, h, mut v)
-            let pfont = ui.Font.sized(m.settings.font_size, m.font_face)
-            let pstyle = v.style(ui.Style.plain().with_color(p.fg).with_font(pfont))
-            let cfont = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, ui.FACE_REGULAR)
-            let cstyle = v.style(ui.Style.plain().with_color(p.quiet).with_font(cfont))
-            let caption = "On branch main · ${m.settings.font.clone() ?? SYSTEM_FONT} · ${brex.settings.size_text(m.settings.font_size)} pt"
-            v.col("brex_menu_preview", ui.Box {
-                w: ui.Sizing.Fixed { pt: inner_w },
-                h: ui.Sizing.Fixed { pt: h },
-                pad: ui.Insets.xy(ROW_PAD_X, PREVIEW_PAD_Y),
+        .Note(text) => draw_note(text, ix, h, group_w, p, mut v),
+        .Preview => draw_preview(m, ix, h, inner_w, p, mut v),
+        .Shortcut(row) => draw_shortcut_row(row, ix, h, inner_w, p, st, mut v),
+        .Row(item) => draw_setting_row(m, panel, item, ix, h, inner_w, at, p, st, mut v),
+    }
+}
+
+priv fn draw_heading<Msg>(name: str, ix: u64, h: f32, p: brex.picker.Palette, mut v: ui.View<Msg>) {
+    v.row_ix(ix, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h }, align: ui.Align.Center }, { mut v =>
+        let hfont = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, brex.tabbar.NAME_FACE)
+        let hstyle = v.style(ui.Style.plain().with_color(p.quiet).with_font(hfont))
+        v.text("brex_menu_heading", name, hstyle)
+    })
+}
+
+priv fn draw_note<Msg>(text: str, ix: u64, h: f32, group_w: f32, p: brex.picker.Palette, mut v: ui.View<Msg>) {
+    v.row_ix(ix, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h }, align: ui.Align.Center }, { mut v =>
+        let nfont = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, ui.FACE_REGULAR)
+        let nstyle = v.style(ui.Style.plain().with_color(p.quiet).with_font(nfont))
+        v.text("brex_menu_note", brex.picker.fit_label(mut v, text, group_w, nfont), nstyle)
+    })
+}
+
+priv fn draw_preview<Msg>(m: Menu, ix: u64, h: f32, inner_w: f32, p: brex.picker.Palette, mut v: ui.View<Msg>) {
+    let field_bg = v.style(ui.Style.plain().with_bg(p.field))
+    v.row_ix(ix, ui.Box { style: field_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h } }, { mut v =>
+        draw_hairline_v(p.line, h, mut v)
+        let pfont = ui.Font.sized(m.settings.font_size, m.font_face)
+        let pstyle = v.style(ui.Style.plain().with_color(p.fg).with_font(pfont))
+        let cfont = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, ui.FACE_REGULAR)
+        let cstyle = v.style(ui.Style.plain().with_color(p.quiet).with_font(cfont))
+        let caption = "On branch main · ${m.settings.font.clone() ?? SYSTEM_FONT} · ${brex.settings.size_text(m.settings.font_size)} pt"
+        v.col("brex_menu_preview", ui.Box {
+            w: ui.Sizing.Fixed { pt: inner_w },
+            h: ui.Sizing.Fixed { pt: h },
+            pad: ui.Insets.xy(ROW_PAD_X, PREVIEW_PAD_Y),
+            justify: ui.Justify.Center,
+        }, { mut v =>
+            v.text("brex_menu_preview_line", brex.picker.fit_label(mut v, PREVIEW_CMD, inner_w - ROW_PAD_X * 2.0, pfont), pstyle)
+            v.spacer("brex_menu_preview_gap", ui.Sizing.Fill, ui.Sizing.Fixed { pt: PREVIEW_GAP })
+            v.text("brex_menu_preview_cap", brex.picker.fit_label(mut v, caption, inner_w - ROW_PAD_X * 2.0, cfont), cstyle)
+        })
+        draw_hairline_v(p.line, h, mut v)
+    })
+}
+
+priv fn draw_shortcut_row<Msg>(row: ShortcutRow, ix: u64, h: f32, inner_w: f32, p: brex.picker.Palette,
+    st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    let field_bg = v.style(ui.Style.plain().with_bg(p.field))
+    v.row_ix(ix, ui.Box { style: field_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h } }, { mut v =>
+        draw_hairline_v(p.line, h, mut v)
+        let cap_font = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, ui.FACE_MONO)
+        let cap_w = v.measure_text(row.keys, cap_font) + CAP_PAD_X * 2.0 + brex.look.BORDER * 2.0
+        let name_room = std.num.max(0.0, inner_w - ROW_PAD_X * 2.0 - cap_w - SHORTCUT_GAP)
+        let cap_style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.line), border_w: brex.look.BORDER, ..ui.Style.plain() })
+        let cap_text_style = v.style(ui.Style.plain().with_color(p.fg).with_font(cap_font))
+
+        v.row("brex_menu_shortcut", ui.Box {
+            w: ui.Sizing.Fixed { pt: inner_w },
+            h: ui.Sizing.Fixed { pt: h },
+            align: ui.Align.Center,
+            pad: ui.Insets.xy(ROW_PAD_X, 0.0),
+        }, { mut v =>
+            v.text("brex_menu_shortcut_name", brex.picker.fit_label(mut v, row.label, name_room, st.font), st.text)
+            v.spacer("brex_menu_shortcut_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
+            v.row("brex_menu_keycap", ui.Box {
+                style: cap_style,
+                w: ui.Sizing.Fixed { pt: cap_w },
+                h: ui.Sizing.Fixed { pt: CAP_H },
+                align: ui.Align.Center,
                 justify: ui.Justify.Center,
             }, { mut v =>
-                v.text("brex_menu_preview_line", brex.picker.fit_label(mut v, PREVIEW_CMD, inner_w - ROW_PAD_X * 2.0, pfont), pstyle)
-                v.spacer("brex_menu_preview_gap", ui.Sizing.Fill, ui.Sizing.Fixed { pt: PREVIEW_GAP })
-                v.text("brex_menu_preview_cap", brex.picker.fit_label(mut v, caption, inner_w - ROW_PAD_X * 2.0, cfont), cstyle)
+                v.text("brex_menu_keycap_text", row.keys, cap_text_style)
             })
-            draw_hairline_v(p.line, h, mut v)
-        }),
-        .Shortcut(row) => v.row_ix(ix, ui.Box { style: field_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h } }, { mut v =>
-            draw_hairline_v(p.line, h, mut v)
-            let cap_font = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, ui.FACE_MONO)
-            let cap_text_w = v.measure_text(row.keys, cap_font)
-            let cap_w = cap_text_w + CAP_PAD_X * 2.0 + brex.look.BORDER * 2.0
-            let name_room = std.num.max(0.0, inner_w - ROW_PAD_X * 2.0 - cap_w - SHORTCUT_GAP)
-            let cap_style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.line), border_w: brex.look.BORDER, ..ui.Style.plain() })
-            let cap_text_style = v.style(ui.Style.plain().with_color(p.fg).with_font(cap_font))
+        })
+        draw_hairline_v(p.line, h, mut v)
+    })
+}
 
-            v.row("brex_menu_shortcut", ui.Box {
-                w: ui.Sizing.Fixed { pt: inner_w },
-                h: ui.Sizing.Fixed { pt: h },
-                align: ui.Align.Center,
-                pad: ui.Insets.xy(ROW_PAD_X, 0.0),
-            }, { mut v =>
-                v.text("brex_menu_shortcut_name", brex.picker.fit_label(mut v, row.label, name_room, st.font), st.text)
-                v.spacer("brex_menu_shortcut_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
-                v.row("brex_menu_keycap", ui.Box {
-                    style: cap_style,
-                    w: ui.Sizing.Fixed { pt: cap_w },
-                    h: ui.Sizing.Fixed { pt: CAP_H },
-                    align: ui.Align.Center,
-                    justify: ui.Justify.Center,
-                }, { mut v =>
-                    v.text("brex_menu_keycap_text", row.keys, cap_text_style)
-                })
-            })
-            draw_hairline_v(p.line, h, mut v)
-        }),
-        .Row(item) => {
-            let chosen = panel.focus is .Rows && item == panel.chosen
-            let bg_style = if chosen { st.chosen } else { field_bg }
-            let row_pad = if chosen { ui.Insets.xy(brex.look.BORDER, 0.0) } else { ui.Insets.all(0.0) }
-            v.row_ix(ix, ui.Box { style: bg_style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h }, pad: row_pad }, { mut v =>
-                if !chosen { draw_hairline_v(p.line, h, mut v) }
-                let desc = description(item)
-                let ctrl_room = if is_switch(item) { SWITCH_W } else { at.control_w }
-                let name_room = std.num.max(0.0, inner_w - ROW_PAD_X * 2.0 - ctrl_room - ROW_CONTROL_GAP)
-                let desc_font = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, ui.FACE_REGULAR)
-                let desc_style = v.style(ui.Style.plain().with_color(p.quiet).with_font(desc_font))
+priv fn draw_setting_row<Msg>(m: Menu, panel: Panel, item: Item, ix: u64, h: f32, inner_w: f32, at: Place,
+    p: brex.picker.Palette, st: brex.picker.Styles, mut v: ui.View<Msg>) {
+    let field_bg = v.style(ui.Style.plain().with_bg(p.field))
+    let chosen = panel.focus is .Rows && item == panel.chosen
+    let bg_style = if chosen { st.chosen } else { field_bg }
+    let row_pad = if chosen { ui.Insets.xy(brex.look.BORDER, 0.0) } else { ui.Insets.all(0.0) }
 
-                v.row("brex_menu_row", ui.Box {
-                    w: ui.Sizing.Fixed { pt: inner_w },
-                    h: ui.Sizing.Fixed { pt: h },
-                    align: ui.Align.Center,
-                    pad: ui.Insets.xy(ROW_PAD_X, 0.0),
-                }, { mut v =>
-                    v.col("brex_menu_label_col", ui.Box { w: ui.Sizing.Fixed { pt: name_room }, justify: ui.Justify.Center }, { mut v =>
-                        v.text("brex_menu_name", brex.picker.fit_label(mut v, label(item), name_room, st.name_font), st.name)
-                        if desc is .Some(d) {
-                            v.text("brex_menu_desc", brex.picker.fit_label(mut v, d, name_room, desc_font), desc_style)
-                        }
-                    })
-                    v.spacer("brex_menu_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
-                    draw_control(m.settings, item, chosen, m.settings.look.density, ctrl_room, p, st, mut v)
-                })
-                if !chosen { draw_hairline_v(p.line, h, mut v) }
+    v.row_ix(ix, ui.Box { style: bg_style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: h }, pad: row_pad }, { mut v =>
+        if !chosen { draw_hairline_v(p.line, h, mut v) }
+        let desc = description(item)
+        let ctrl_room = if is_switch(item) { SWITCH_W } else { at.control_w }
+        let name_room = std.num.max(0.0, inner_w - ROW_PAD_X * 2.0 - ctrl_room - ROW_CONTROL_GAP)
+        let desc_font = ui.Font.sized(brex.terminal.FONT_SIZE * SMALL_SCALE, ui.FACE_REGULAR)
+        let desc_style = v.style(ui.Style.plain().with_color(p.quiet).with_font(desc_font))
+
+        v.row("brex_menu_row", ui.Box {
+            w: ui.Sizing.Fixed { pt: inner_w },
+            h: ui.Sizing.Fixed { pt: h },
+            align: ui.Align.Center,
+            pad: ui.Insets.xy(ROW_PAD_X, 0.0),
+        }, { mut v =>
+            v.col("brex_menu_label_col", ui.Box { w: ui.Sizing.Fixed { pt: name_room }, justify: ui.Justify.Center }, { mut v =>
+                v.text("brex_menu_name", brex.picker.fit_label(mut v, label(item), name_room, st.name_font), st.name)
+                if desc is .Some(d) {
+                    v.text("brex_menu_desc", brex.picker.fit_label(mut v, d, name_room, desc_font), desc_style)
+                }
             })
-        }
-    }
+            v.spacer("brex_menu_room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 0.0 })
+            draw_control(m.settings, item, chosen, m.settings.look.density, ctrl_room, p, st, mut v)
+        })
+        if !chosen { draw_hairline_v(p.line, h, mut v) }
+    })
 }
 
 /// Whether the left and right arrows show on a stepper control.
