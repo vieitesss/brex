@@ -706,6 +706,15 @@ priv fn hold_text(mut t: Terminal, offset_before: u64, rows_before: u64) {
     draw_at(mut t.pane, g.at)
 }
 
+/// Gives the program `text` the way pasted text reaches it.
+pub fn Terminal.paste(mut t: Terminal, mut win: ui.Window, text: str, now: u64) needs { ui.WindowHost } {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.used = true
+    t.stop_glide()
+    t.pane.handle_input(.Paste(text.clone()), now, mut actions)
+    act(mut t, win, now, mut actions)
+}
+
 /// Runs the pane's timers after a batch of input events.
 pub fn Terminal.tick(mut t: Terminal, mut win: ui.Window, now: u64) needs { ui.WindowHost } {
     let actions: Vec<ui.terminal.PaneAction> = []
@@ -1318,6 +1327,8 @@ priv fn test_row_text(t: Terminal, row: u64) -> str { t.pane.term.row_text(row) 
 priv fn test_drawn(t: Terminal) -> f64 {
     if t.glide is .Some(g) { g.at } else { t.pane.term.viewport_offset().to_f64() }
 }
+
+priv fn test_hovers_link(t: Terminal) -> bool { t.pane.hover is .Some(_) }
 
 priv fn test_scroll_back(mut t: Terminal, offset: u64) { scroll_view(mut t.pane, offset) }
 
@@ -2527,6 +2538,20 @@ test "typed text, search and jumping to a prompt end a movement too" {
     }
 }
 
+test "text pasted from brex ends a movement on the nearest row" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = midway_terminal(mut win)?
+        defer t.close()
+
+        t.paste(mut win, "/p/a.txt", GLIDE_AT + 70 * GLIDE_MS)
+        assert t.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+        t.animate(GLIDE_AT + 90 * GLIDE_MS)
+        assert drawn(t) == 2.0f64
+    }
+}
+
 test "a press ends a movement on the nearest row, so what is selected is under the pointer" {
     provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
         let win = glide_window()
@@ -2567,6 +2592,36 @@ test "a press on the scrollbar ends a movement, and the bar follows the drawn po
         let g = test_bar_metrics(t)
         assert t.pointer_to_bar(ui.engine.EV_DOWN, g.zone_left() + 1.0, test_placed(t).y + g.thumb_top() + 2.0)
         assert drawn(t) == 2.0f64 && t.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) is .None
+    }
+}
+
+test "scrolling while text is being selected moves whole rows at once" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+
+        glide_feed(mut t, mut win, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, GLIDE_AT)
+        glide_feed(mut t, mut win, finger_event(3.25), GLIDE_AT + 10 * GLIDE_MS)
+        assert t.glide_wait_ms(GLIDE_AT + 10 * GLIDE_MS) is .None
+        assert drawn(t) == 3.0f64 && brex.terminal.drawn_part(t) == 0.0f64
+    }
+}
+
+test "text that moves from under the pointer leaves no link highlighted" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let t = glide_terminal()?
+        defer t.close()
+        let win = glide_window()
+        defer win.close()
+        for _ in 0..10 { test_feed_shown(mut t, "https://example.com/a\r\n") }
+        let over = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        glide_feed(mut t, mut win, over, GLIDE_AT)
+        assert brex.terminal.test_hovers_link(t)
+
+        glide_feed(mut t, mut win, finger_event(1.25), GLIDE_AT + 10 * GLIDE_MS)
+        assert !brex.terminal.test_hovers_link(t)
     }
 }
 

@@ -1,0 +1,63 @@
+/// What to type in a shell for a path.
+namespace brex.shellpath
+
+/// The first character that is not a control character, and the two that bound the second set.
+priv const SPACE: u64 = 0x20u64
+priv const DELETE: u64 = 0x7Fu64
+priv const LAST_CONTROL: u64 = 0x9Fu64
+/// The characters a shell reads as more than a name, wherever they are. zsh reads `#` and `~`
+/// with its `EXTENDED_GLOB` option on.
+priv const SPECIAL: str = " |&;<>()$`\\\"'*?[]{}!^#~"
+
+/// What to type for `path`: relative to `folder` when it is given, and quoted for the shell where
+/// it needs it. None for a path with a control character, which is never typed.
+pub fn typed_path(path: str, folder: Option<str>) -> Option<str> {
+    for c in path.chars() {
+        let code = c.to_u64()
+        if code < SPACE || code >= DELETE && code <= LAST_CONTROL { return .None }
+    }
+
+    let text = match folder {
+        .Some(base) => std.path.relative(base, path),
+        .None => path.clone(),
+    }
+    // A program would read the name as an option.
+    if text.starts_with("-") { text = "./$text" }
+
+    // zsh reads a word that starts with `=` as a command's path.
+    let special = text.starts_with("=")
+    for c in text.chars() {
+        for other in SPECIAL.chars() {
+            if c == other { special = true }
+        }
+    }
+    if !special { return .Some(text) }
+
+    let inside = text.replace("'", "'\\''")
+    .Some("'$inside'")
+}
+
+test "a path is quoted only for what a shell would read as more than its name" {
+    let plain = ["/p/a-b_c.d+e,f%g:h@i", "/p/c=d", "/p/ñ…"]
+    for path in plain { assert typed_path(path, .None) == .Some(path.clone()) }
+    for name in ["a b", "a;b", "a&b", "a|b", "a<b", "a>b", "a(b)", "a$$b", "a`b", "a\\b", "a\"b", "a*b", "a?b", "a[b]",
+        "a{b}", "a!b", "a^b", "a#b", "a~b"] {
+        assert typed_path("/p/$name", .None) == .Some("'/p/$name'")
+    }
+    // Only a relative path can have them at its start.
+    for name in ["~a", "#a", "=a"] { assert typed_path("/p/$name", .Some("/p")) == .Some("'$name'") }
+    assert typed_path("/p/it's", .None) == .Some("'/p/it'\\''s'")
+}
+
+test "a relative path climbs out of the folder, and never starts like an option" {
+    assert typed_path("/a/b/c", .Some("/a/d/e")) == .Some("../../b/c")
+    assert typed_path("/a/b", .Some("/a/b")) == .Some(".")
+    assert typed_path("/a/-rf", .Some("/a")) == .Some("./-rf")
+    assert typed_path("/a/- x", .Some("/a")) == .Some("'./- x'")
+}
+
+test "a path with a control character is never typed" {
+    for path in ["/p/a\nb", "/p/a\rb", "/p/a\tb", "/p/a\u{1b}b", "/p/a\u{7f}b", "/p/a\u{9b}b"] {
+        assert typed_path(path, .None) is .None
+    }
+}
