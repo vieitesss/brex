@@ -46,6 +46,7 @@ priv const SWITCH_H: f32 = 16.0
 priv const SWITCH_THUMB: f32 = 12.0
 priv const SWITCH_PAD: f32 = 1.0
 priv const CAP_PAD_X: f32 = 6.0
+priv const ARROW_HIT_W: f32 = 24.0
 priv const CAP_H: f32 = 20.0
 priv const DESC_SCALE: f32 = 0.85
 priv const CAPTION_SCALE: f32 = 0.85
@@ -810,8 +811,24 @@ priv fn feed_press(mut m: Menu, mut panel: Panel, x: f32, y: f32) -> bool {
             if entry is .Row(item) {
                 panel.chosen = item
                 panel.focus = .Rows
-                if x >= at.control_left && x < at.control_left + at.control_w {
-                    activate(mut m, mut panel, item)
+                let ctrl_right = at.control_left + at.control_w
+                if is_switch(item) {
+                    if x >= ctrl_right - SWITCH_W && x < ctrl_right {
+                        change(mut m, item, 1i64)
+                    }
+                } else if item is .Font {
+                    if x >= at.control_left && x < ctrl_right {
+                        activate(mut m, mut panel, item)
+                    }
+                } else if x >= at.control_left && x < ctrl_right {
+                    let (left, right) = arrows(m.settings, item)
+                    if x < at.control_left + ARROW_HIT_W {
+                        if left { change(mut m, item, -1i64) }
+                    } else if x >= ctrl_right - ARROW_HIT_W {
+                        if right { change(mut m, item, 1i64) }
+                    } else {
+                        activate(mut m, mut panel, item)
+                    }
                 }
                 reveal_chosen(m.settings, mut panel)
             }
@@ -1037,6 +1054,7 @@ priv struct Place {
     control_w: f32,
     /// Font list overlay geometry (when open).
     font_list_top: f32,
+    font_list_h: f32,
     font_row_h: f32,
     font_total: u64,
     font_capacity: u64,
@@ -1115,6 +1133,7 @@ priv fn place(s: brex.settings.Settings, panel: Panel) -> Place {
         control_left,
         control_w,
         font_list_top,
+        font_list_h: font_avail,
         font_row_h: sizes.row_h,
         font_total,
         font_capacity,
@@ -1387,7 +1406,7 @@ priv fn draw_entry<Msg>(m: Menu, panel: Panel, entry: Entry, ix: u64, h: f32, gr
                 if !chosen { v.row("brex_menu_lborder", ui.Box { style: side_border, w: ui.Sizing.Fixed { pt: brex.look.BORDER }, h: ui.Sizing.Fixed { pt: h } }, { _ => }) }
                 let row_w = if chosen { group_w } else { inner_w }
                 let desc = description(item)
-                let ctrl_room = at.control_w
+                let ctrl_room = if is_switch(item) { SWITCH_W } else { at.control_w }
                 let name_room = std.num.max(0.0, row_w - ROW_PAD_X * 2.0 - ctrl_room - 10.0)
                 let desc_font = ui.Font.sized(brex.terminal.FONT_SIZE * DESC_SCALE, ui.FACE_REGULAR)
                 let desc_style = v.style(ui.Style.plain().with_color(p.quiet).with_font(desc_font))
@@ -1449,7 +1468,7 @@ priv fn draw_control<Msg>(s: brex.settings.Settings, item: Item, chosen: bool, d
     }
 
     let (left, right) = arrows(s, item)
-    let slot_w = std.num.max(v.measure_text("$ARROW_LEFT ", st.font), v.measure_text(" $ARROW_RIGHT", st.font))
+    let slot_w = ARROW_HIT_W - CAP_PAD_X
     let text_room = std.num.max(0.0, ctrl_w - CAP_PAD_X * 2.0 - slot_w * 2.0)
 
     v.row("brex_menu_stepper", ui.Box {
@@ -1500,7 +1519,7 @@ priv fn draw_switch<Msg>(on: bool, p: brex.picker.Palette, mut v: ui.View<Msg>) 
 priv fn draw_fonts_list<Msg>(fonts: Fonts, font: Option<str>, density: brex.look.Density, at: Place,
     inner_w: f32, p: brex.picker.Palette, st: brex.picker.Styles, mut v: ui.View<Msg>) {
     let sizes = brex.look.picker(density)
-    let list_h = at.font_shown.to_f32() * at.font_row_h
+    let list_h = at.font_list_h
     let list_style = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
     let shown = names(fonts)
     let used = (font.clone() ?? SYSTEM_FONT).lower()
@@ -1732,7 +1751,14 @@ priv fn row_center_y(m: Menu, target: Item) -> Option<f32> {
 priv fn press_item(mut m: Menu, item: Item, on_control: bool) -> bool {
     let .Some(at) = place_of(m) else { assert false; return false }
     let .Some(y) = row_center_y(m, item) else { assert false; return false }
-    let x = if on_control { at.control_left + at.control_w / 2.0 } else { at.control_left - 20.0 }
+    let ctrl_right = at.control_left + at.control_w
+    let x = if !on_control {
+        at.control_left - 20.0
+    } else if is_switch(item) {
+        ctrl_right - SWITCH_W / 2.0
+    } else {
+        at.control_left + at.control_w / 2.0
+    }
     m.feed(down_at(x, y))
 }
 
@@ -1765,6 +1791,7 @@ priv struct Drawn {
     ys: Vec<f32>,
     hs: Vec<f32>,
     panel: Option<ui.Rect>,
+    footer: Option<ui.Rect>,
 }
 
 priv fn run_x(shown: Drawn, text: str) -> Option<f32> {
@@ -1807,8 +1834,9 @@ priv fn drawn(m: Menu, window: (f32, f32)) -> Drawn needs { ui.WindowHost } {
         hs.push(rect[3u64])
     }
 
+    let footer = ui.Id.root().child("brex_menu").child("brex_menu_line").child("brex_menu_panel").child("brex_menu_file")
     let panel = ui.Id.root().child("brex_menu").child("brex_menu_line").child("brex_menu_panel")
-    Drawn { texts, xs, ys, hs, panel: scene.rect_of(panel) }
+    Drawn { texts, xs, ys, hs, panel: scene.rect_of(panel), footer: scene.rect_of(footer) }
 }
 
 priv fn typed(mut m: Menu, text: str) {
@@ -2007,6 +2035,63 @@ test "a change that can't be saved is said in the message line, and the setting 
 test "Escape closes the panel" {
     let m = opened()
     assert pressed(mut m, [ESCAPE])
+}
+
+test "clicking stepper arrows steps backward and forward, hidden arrows do nothing, and switches flip" {
+    let m = opened()
+    go_to_page(mut m, .Terminal)
+    let .Some(at) = place_of(m) else { assert false; return }
+    let .Some(y) = row_center_y(m, .FontSize) else { assert false; return }
+
+    // Left arrow steps back.
+    assert !m.feed(down_at(at.control_left + 8.0, y))
+    assert value(m.settings, .FontSize) == "12 pt"
+
+    // Middle steps forward.
+    assert !m.feed(down_at(at.control_left + at.control_w / 2.0, y))
+    assert value(m.settings, .FontSize) == "13 pt"
+
+    // Right arrow steps forward.
+    assert !m.feed(down_at(at.control_left + at.control_w - 8.0, y))
+    assert value(m.settings, .FontSize) == "14 pt"
+
+    // Hidden left arrow at FONT_MIN does nothing.
+    m.settings.font_size = brex.settings.FONT_MIN
+    assert !m.feed(down_at(at.control_left + 8.0, y))
+    assert value(m.settings, .FontSize) == "6 pt"
+
+    // Hidden right arrow at FONT_MAX does nothing.
+    m.settings.font_size = brex.settings.FONT_MAX
+    assert !m.feed(down_at(at.control_left + at.control_w - 8.0, y))
+    assert value(m.settings, .FontSize) == "72 pt"
+
+    // Click on the switch itself flips it.
+    go_to_page(mut m, .Interface)
+    let .Some(iat) = place_of(m) else { assert false; return }
+    let .Some(sy) = row_center_y(m, .HighlightSplit) else { assert false; return }
+    assert !m.feed(down_at(iat.control_left + iat.control_w - 8.0, sy))
+    assert value(m.settings, .HighlightSplit) == "Off"
+}
+
+test "the font list keeps the footer at the bottom even when few fonts match" {
+    provide { ui.WindowHost } {
+        let m = opened()
+        choosing_a_font(mut m)
+        typed(mut m, "zzzznoexist")
+        let shown = drawn(m, WINDOW)
+        let .Some(panel) = shown.panel else { assert false; return }
+        let .Some(footer) = shown.footer else { assert false; return }
+        assert footer.y + footer.h == panel.y + panel.h - brex.look.BORDER
+    }
+}
+
+test "switch rows keep only the room the switch needs in a narrow window" {
+    provide { ui.WindowHost } {
+        let m = Menu.new()
+        m.open(NARROW_WINDOW)
+        let shown = drawn(m, NARROW_WINDOW)
+        assert shown.texts.contains("Highlight active pane edges")
+    }
 }
 
 test "a click on sidebar pages, row names and controls works, and outside closes" {
