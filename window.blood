@@ -484,8 +484,11 @@ priv fn close_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortc
 priv fn open_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts, mut rex: brex.rex.Control,
     home: Option<str>, now: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
-    // The labels go where the blocks end up.
-    live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.end_animations(mut splits))
+    // The labels go where the blocks end up, over the text nearest to what is drawn.
+    live.contents.with_splits(|mut splits: brex.splits.Splits| {
+        brex.splits.Splits.stop_glides(mut splits)
+        brex.splits.Splits.end_animations(mut splits)
+    })
     let screens = live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.screens(splits))
     let folders: Vec<Option<str>> = []
     for screen in screens {
@@ -8971,7 +8974,8 @@ test "scrolled up, the labels are on the paths in view" {
         defer r.close()
         let (x, y) = r.cell("b1", 0, 3)
         r.give([pointer_event(ui.engine.EV_MOVE, x, y)])?
-        for _ in 0u64..20u64 { r.give([scroll_event(0, 640)])? }
+        for _ in 0u64..20u64 { r.give([scroll_event(0, 640)], 1_000_000_000u64)? }
+        r.draw()
 
         r.press()?
 
@@ -9102,6 +9106,34 @@ test "Escape, the shortcut again and a click cancel the labels and the chosen pa
                 assert r.typed("b1") == "z"
             }
         }
+    }
+}
+
+test "the shortcut pressed midway through a wheel's movement labels the paths where they come to rest" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/new.txt"])?
+        let lines = ""
+        for _ in 0u64..40u64 { lines.push("\r\n") }
+        lines.push("\u{1b}[Hnew.txt")
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            (lines, ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+        let over = r.cell("b1", 0, 3)
+
+        // 60 of its 120 ms in, a notch of three rows is 2.25 rows back.
+        r.give([pointer_event(ui.engine.EV_MOVE, over.0, over.1)])?
+        brex.contents.Contents.feed(mut r.live.contents, mut r.win, scroll_event(0, 640), 1_000_000_000u64)
+        r.live.contents.with_splits(|mut s: brex.splits.Splits| brex.splits.Splits.animate(mut s, 1_060_000_000u64))
+        r.press()?
+
+        let badges = r.badges()
+        assert letters_of(badges) == ["a"]
+        expect_at(badges[0].at, r.cell("b1", 0, 2))
+        let rest = r.live.contents.with_splits(|mut s: brex.splits.Splits| (
+            brex.splits.Splits.animation_wait_ms(s, 1_060_000_000u64),
+            test_splits_with_terminal(mut s, "b1", |mut t: brex.terminal.Terminal| test_viewport_offset(t)),
+        ))
+        assert rest == (.None, .Some(2u64))
     }
 }
 
