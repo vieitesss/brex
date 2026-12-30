@@ -10,7 +10,8 @@ a menu beside it.
   gets none. Labels are one letter up to 26 paths, otherwise two.
 - `paths-menu` opens under the chosen path, above it when there is no room below, always inside the
   window. It shows the path with its `:line`, cut in the middle when wider than the window, and a
-  row per action, with `⏎` on the one Enter runs. Keys other than the actions and Enter stay back.
+  row per action, with the word `Enter` on the one Enter runs. Keys other than the actions and Enter
+  stay back.
 - `paths-edit` is `e`, and Enter on a file: a new active tab runs `nvim` on the path, at its line,
   in the file's folder or the folder itself. Quitting nvim closes the tab.
 - `paths-shell` is `s`, and Enter on a folder: a new active tab with a shell in that folder, or in

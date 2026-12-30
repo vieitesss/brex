@@ -475,12 +475,12 @@ priv fn uncover(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts)
 /// Does what the menu of `path` was asked, or says why it can't. Says to reread the view after a
 /// new tab.
 priv fn run_path_action(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex.rex.Control,
-    action: brex.pathpick.Action, path: str, line: Option<u64>, folder: bool, now: u64) -> brex.actions.Effect
+    action: brex.pathpick.Action, path: str, line: Option<u64>, now: u64) -> brex.actions.Effect
     needs { ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     match action {
         .Copy => { let _ = win.clipboard_write(path) }
         .Insert | .InsertRelative => insert_path(mut live, mut win, mut rex, action is .InsertRelative, path, now)?,
-        .Edit | .Open | .ShellHere => return start_on_path(mut live, mut rex, action, path, line, folder, now)?,
+        .Start(start) => return start_on_path(mut live, mut rex, start, path, line, now)?,
     }
     .None
 }
@@ -505,27 +505,26 @@ priv fn insert_path(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex.
 }
 
 /// Edits `path`, opens it, or opens a shell by it, unless it has gone since its label was drawn.
-priv fn start_on_path(mut live: brex.live.Live, mut rex: brex.rex.Control, action: brex.pathpick.Action,
-    path: str, line: Option<u64>, folder: bool, now: u64) -> brex.actions.Effect
+priv fn start_on_path(mut live: brex.live.Live, mut rex: brex.rex.Control, start: brex.pathpick.Start,
+    path: str, line: Option<u64>, now: u64) -> brex.actions.Effect
     needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     let name = file_name(path)
-    let there = try {
-        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-        true
+    // What it is now, which may not be what it was when its label was drawn.
+    let folder = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .Dir
     } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !there {
-        live.paths.say("${name} is no longer there", now)
-        return .None
+        std.sys.IoError { .. } => {
+            live.paths.say("${name} is no longer there", now)
+            return .None
+        }
     }
 
-    if action is .Open {
+    if start is .Open {
         live.to_open.push(path.clone())
         return .None
     }
     let dir = if folder { path.clone() } else { "${std.path.parent_view(path) ?? "/"}" }
-    let layout = if action is .Edit {
+    let layout = if start is .Edit {
         brex.actions.edit_layout(dir, path, line)
     } else {
         brex.actions.shell_layout(.Some(dir))
@@ -637,9 +636,9 @@ priv fn paths_take(mut live: brex.live.Live, mut win: ui.Window, mut input: Inpu
                 close_paths(mut live, mut shortcuts)
                 return .Some(.Continue)
             }
-            .Run { action, path, line, folder } => {
+            .Run { action, path, line } => {
                 close_paths(mut live, mut shortcuts)
-                let effect = run_path_action(mut live, mut win, mut rex, action, path, line, folder, now)?
+                let effect = run_path_action(mut live, mut win, mut rex, action, path, line, now)?
                 // The new tab is followed before the next key, which goes to it.
                 if effect is .View { return .Some(live.reread_view(mut win, mut rex, input, open)?) }
                 return .Some(.Continue)
@@ -974,7 +973,7 @@ priv fn run_session(move state: brex.live.SessionState, mut win: ui.Window, mut 
         match session_pass(mut live, mut win, mut rex, mut poll, mut shortcuts, mut scene, colors, mut input, mut drawn_at, move batch,
             { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> brex.live.Attempt =>
                 brex.live.attempt_open(path, session, mut win, mut rex, block, faces, colors, size_pt) },
-            appearance.settings.home.clone())? {
+            appearance.settings.home.clone(), viewers.wait_ms(std.sys.Clock.now()))? {
             .Continue => {}
             outcome => break outcome,
         }
@@ -1160,7 +1159,6 @@ priv fn tend_viewers(mut live: brex.live.Live, mut viewers: brex.viewers.Viewers
     for path in std.mem.replace(mut live.to_open, []) {
         if !viewers.open(path, now) { failed = .Some(path.clone()) }
     }
-    live.viewer_poll_ms = viewers.wait_ms(now)
 
     let .Some(path) = failed else { return }
     if live.paths.covers() { return }
@@ -1169,7 +1167,8 @@ priv fn tend_viewers(mut live: brex.live.Live, mut viewers: brex.viewers.Viewers
 }
 
 /// How long the next pass waits for input.
-priv fn wait_ms(live: brex.live.Live, drained: bool, changed: bool, now: u64) -> u64 {
+priv fn wait_ms(live: brex.live.Live, drained: bool, changed: bool, now: u64,
+    viewer_ms: Option<u64> = .None) -> u64 {
     // Under the menu or the question only output, and the fonts being read, ask for another pass.
     let panel_ms: Option<u64> = if !paneled(live) { .None }
         else if !drained { .Some(0u64) }
@@ -1179,7 +1178,7 @@ priv fn wait_ms(live: brex.live.Live, drained: bool, changed: bool, now: u64) ->
     let ms = brex.contents.Contents.wait_ms(live.contents, live.overlay is .Some(_),
         brex.terminal.LoopWait { drained, changed }, now, MAX_WAIT_MS, panel_ms)
     let ms = std.num.min(ms, live.paths.wait_ms(now) ?? ms)
-    std.num.min(ms, live.viewer_poll_ms ?? ms)
+    std.num.min(ms, viewer_ms ?? ms)
 }
 
 /// One pass of the session loop: run queued actions, follow the view, read output, draw, wait for
@@ -1189,7 +1188,7 @@ priv fn session_pass(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex
     mut scene: ui.Scene<Nothing>, colors: brex.theme.Colors, mut input: Input,
     mut drawn_at: u64, move pending: Vec<brex.rex.ClientAction>,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt,
-    home: Option<str> = .None) -> SessionOutcome
+    home: Option<str> = .None, viewer_ms: Option<u64> = .None) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     if !pending.is_empty() {
@@ -1224,7 +1223,7 @@ priv fn session_pass(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex
     }
 
     // 4. Wait for keys, the mouse, more output, or the cursor's next blink.
-    input.poll(win, wait_ms(live, output.drained, drawn.changed, drawn.now))
+    input.poll(win, wait_ms(live, output.drained, drawn.changed, drawn.now, viewer_ms))
     live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.begin_events(mut splits))
     match drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, std.sys.Clock.now(), open, home)? {
         .Continue => {}
@@ -9510,7 +9509,7 @@ test "the last letter opens a menu under the path, with its path and line, and a
         assert r.marks().len() == 1u64
         let menu = r.menu() ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
         expect_at(menu, r.cell("b1", 4, 1))
-        assert r.rows() == ["e Edit ⏎", "o Open", "s Shell here", "y Copy", "i Insert", "I Insert relative"]
+        assert r.rows() == ["e Edit Enter", "o Open", "s Shell here", "y Copy", "i Insert", "I Insert relative"]
     }
 }
 
@@ -9616,8 +9615,8 @@ test "Caps Lock changes no action, and every other key stays back and does nothi
         // With Caps Lock on, a key types the other case.
         for (event, action) in [(caps_and_shift('Y', false), brex.pathpick.Action.Copy),
             (caps_and_shift('I', false), .Insert), (caps_and_shift('i', true), .InsertRelative),
-            (caps_and_shift('E', false), .Edit), (caps_and_shift('O', false), .Open),
-            (caps_and_shift('S', false), .ShellHere)] {
+            (caps_and_shift('E', false), .Start(.Edit)), (caps_and_shift('O', false), .Start(.Open)),
+            (caps_and_shift('S', false), .Start(.ShellHere))] {
             match r.live.paths.feed(event) {
                 .Run { action: asked, .. } => assert asked == action,
                 _ => assert false,
@@ -9833,7 +9832,7 @@ test "e edits a folder, in that folder" {
         let r = menu_rig(("/p/sub", ""), tab_replies())?
         defer r.close()
         r.open_menu()?
-        assert r.rows() == ["e Edit", "o Open", "s Shell here ⏎", "y Copy", "i Insert", "I Insert relative"]
+        assert r.rows() == ["e Edit", "o Open", "s Shell here Enter", "y Copy", "i Insert", "I Insert relative"]
 
         r.give([text_host('e')])?
 
@@ -9902,6 +9901,44 @@ test "a path that has gone since its label says so, and Rex is asked nothing" {
     }
 }
 
+test "Edit and Shell here go by whether the path is a folder now, not when it was labelled" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let edit = "\"command\":[\"nvim\",\"--\",\"/p/m\"]"
+        let cases: [(bool, u8, str); 4] = [(true, 's', "\"cwd\":\"/p\""), (true, 'e', "\"cwd\":\"/p\",${edit}"),
+            (false, 's', "\"cwd\":\"/p/m\""), (false, 'e', "\"cwd\":\"/p/m\",${edit}")]
+        for (was_folder, key, tab) in move cases {
+            paths_files([])?
+            if was_folder { std.sys.Fs.make_dir_all("/p/m")? } else { std.sys.write_text("/p/m", "")? }
+            let r = menu_rig(("/p/m", ""), tab_replies())?
+            defer r.close()
+            r.open_menu()?
+            std.sys.Fs.remove("/p/m")?
+            if was_folder { std.sys.write_text("/p/m", "")? } else { std.sys.Fs.make_dir_all("/p/m")? }
+
+            r.give([text_host(key)])?
+
+            expect_asked(r.server, "b1")
+            expect_asked(r.server, "b2")
+            expect_sent(r.server, "session.new_window", new_tab(tab))
+            std.sys.Fs.remove("/p/m")?
+        }
+    }
+}
+
+test "a held Enter runs nothing from the menu" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt"])?
+        let r = menu_rig(("a.txt", ""), [])?
+        defer r.close()
+        r.open_menu()?
+
+        let held = named_key(ui.engine.HOST_KEY_ENTER)
+        held.mods = ui.engine.MOD_REPEAT
+
+        assert r.live.paths.feed(held) is .Stay
+    }
+}
+
 test "a tab Rex refuses says why, and the keys stay with the block they were in" {
     provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         paths_files(["/p/a.txt"])?
@@ -9933,6 +9970,21 @@ priv fn read_when_there(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fa
     }
     assert false
     ""
+}
+
+/// Whether the process still runs a program: it has not ended, reaped or not.
+priv fn still_runs(pid: u64) -> bool needs { std.sys.Fs } {
+    try {
+        !std.sys.Fs.read_text("/proc/${pid}/cmdline")?.is_empty()
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false,
+    }
+}
+
+priv fn wait_until_ended(pid: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while still_runs(pid) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(5)) }
+    assert !still_runs(pid)
 }
 
 /// Picks `o` for the file `name` in `dir`, shown in the focused block.
@@ -10014,8 +10066,10 @@ test "brex waits for no app: not one that fails late, nor one still running when
         let seen = temp.join("seen")?
         let pid = temp.join("pid")?
         let go = temp.join("go")?
-        // Fails once `go` is there; the second one only notes its process and stays.
-        test_fake_program(program, opener(seen, "echo $$$$ >'${pid}.new'\nmv '${pid}.new' '${pid}'\nwhile [ ! -e '${go}' ]; do sleep 0.01; done\nexit 1"))?
+        // Notes its process, and fails once `go` is there. It ends too once its folder is gone, or
+        // after some seconds, so that a test that stops early leaves none behind.
+        let waits = "n=0\nwhile [ ! -e '${go}' ] && [ -d '${temp.path()}' ] && [ $$n -lt 500 ]\ndo sleep 0.01; n=$$((n + 1)); done"
+        test_fake_program(program, opener(seen, "echo $$$$ >'${pid}.new'\nmv '${pid}.new' '${pid}'\n${waits}\nexit 1"))?
 
         let started = std.sys.Clock.now()
         let late = brex.viewers.Viewers.new(program)
@@ -10042,9 +10096,9 @@ test "brex waits for no app: not one that fails late, nor one still running when
         let running = std.num.parse_u64(read_when_there(pid)?.trim()) ?? 0u64
         assert running != 0u64
 
-        // Signal 0 only asks whether it is there.
-        std.sys.Process.kill(running, 0i32)?
+        assert still_runs(running)
         std.sys.write_text(go, "")?
+        wait_until_ended(running)
     }
 }
 

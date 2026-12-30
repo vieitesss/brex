@@ -82,7 +82,7 @@ Type a label to highlight its path and open a menu beside it. Press a key, or cl
 | `i` | inserts the absolute path into the focused split |
 | `Shift+I` | inserts it relative to the folder the focused split's program is in |
 
-Enter edits a file and opens a shell in a folder, and the menu marks that row with `⏎`.
+Enter edits a file and opens a shell in a folder, and the menu writes `Enter` on that row.
 
 Copying and inserting leave out the line number. Inserting works like a paste and never presses
 Enter, and quotes the path only when a shell needs it. Your splits stay as they are, whatever you
