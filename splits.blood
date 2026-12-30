@@ -221,6 +221,8 @@ priv fn level(fade: Option<Fade>, shown: brex.layout.ShownBlock) -> f32 {
 
 /// Moves the fade and the movement on to `now`, asking for a frame when one is due.
 pub fn Splits.animate(mut s: Splits, now: u64) needs { std.sys.Net, std.sys.Random } {
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.animate(mut t, now))
+
     if std.mem.replace(mut s.fade, .None) is .Some(fade) {
         if brex.motion.advance(mut s.dirty, fade.time, now) is .Some(time) { s.fade = .Some(Fade { time, ..move fade }) }
     }
@@ -236,6 +238,7 @@ pub fn Splits.animate(mut s: Splits, now: u64) needs { std.sys.Net, std.sys.Rand
 
 /// Shows the final state of a fade and of a movement at once.
 pub fn Splits.end_animations(mut s: Splits) needs { std.sys.Net, std.sys.Random } {
+    each_live(mut s, |mut t: brex.terminal.Terminal| brex.terminal.Terminal.end_glide(mut t))
     if s.fade is .None && s.motion is .None { return }
     s.fade = .None
     replace_motion(mut s, .None)
@@ -244,10 +247,17 @@ pub fn Splits.end_animations(mut s: Splits) needs { std.sys.Net, std.sys.Random 
 
 /// How long the loop may wait before the next frame of an animation, while one runs.
 pub fn Splits.animation_wait_ms(s: Splits, now: u64) -> Option<u64> {
-    let fade: Option<u64> = if s.fade is .Some(running) { .Some(brex.motion.next_frame_ms(running.time, now)) } else { .None }
-    let .Some(motion) = s.motion else { return fade }
-    let wait = brex.motion.next_frame_ms(motion.time, now)
-    .Some(std.num.min(wait, fade ?? wait))
+    let shortest: Option<u64> = if s.fade is .Some(running) { .Some(brex.motion.next_frame_ms(running.time, now)) } else { .None }
+    if s.motion is .Some(motion) {
+        let wait = brex.motion.next_frame_ms(motion.time, now)
+        shortest = .Some(std.num.min(wait, shortest ?? wait))
+    }
+    for i in 0u64..s.slots.len_linear() {
+        if s.slots[i].content is .Terminal(.Some(t)) && brex.terminal.Terminal.glide_wait_ms(t, now) is .Some(wait) {
+            shortest = .Some(std.num.min(wait, shortest ?? wait))
+        }
+    }
+    shortest
 }
 
 /// Starts, keeps or ends the movement for the blocks `next` shows. Returns whether the blocks no
@@ -379,10 +389,11 @@ pub fn Splits.unfocused_block_at(s: Splits, x: f32, y: f32) -> Option<str> {
 }
 
 /// Feeds one host event to the focused terminal, or to the block under a pointer event.
-pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
+pub fn Splits.feed_event(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64,
+    smooth: bool = false)
     needs { ui.WindowHost } {
     if is_pointer_event(event.kind) {
-        route_pointer(mut s, mut win, event, pointer, now)
+        route_pointer(mut s, mut win, event, pointer, now, smooth)
         return
     }
 
@@ -1007,7 +1018,8 @@ priv fn push_fd(mut fds: Vec<i32>, fd: i32) {
     if !fds.contains(fd) { fds.push(fd) }
 }
 
-priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64)
+priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEvent, pointer: (f32, f32), now: u64,
+    smooth: bool)
     needs { ui.WindowHost } {
     let (px, py) = pointer
     if event.kind == ui.engine.EV_DOWN {
@@ -1017,7 +1029,7 @@ priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEv
                 brex.splits.Splits.capture_pointer(mut s, block)
                 s.pointer_button = ui.engine.button_from_mods(event.mods)
                 clear_other_hover(mut s, ix)
-                send_pointer(mut s, ix, mut win, event, pointer, now)
+                send_pointer(mut s, ix, mut win, event, pointer, now, smooth)
             }
             .None => {
                 s.pointer_block = .None
@@ -1032,7 +1044,7 @@ priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEv
         match move held {
             .Some(block) => {
                 match slot_index(s.slots, block) {
-                    .Some(ix) => send_pointer(mut s, ix, mut win, event, pointer, now),
+                    .Some(ix) => send_pointer(mut s, ix, mut win, event, pointer, now, smooth),
                     .None => {}
                 }
                 if event.kind == ui.engine.EV_MOVE { s.pointer_block = .Some(move block) }
@@ -1045,7 +1057,7 @@ priv fn route_pointer(mut s: Splits, mut win: ui.Window, event: ui.engine.HostEv
     match pointer_block_index(s, px, py) {
         .Some(ix) => {
             clear_other_hover(mut s, ix)
-            send_pointer(mut s, ix, mut win, event, pointer, now)
+            send_pointer(mut s, ix, mut win, event, pointer, now, smooth)
         }
         .None => clear_other_hover(mut s, s.slots.len_linear()),
     }
@@ -1059,11 +1071,11 @@ priv fn pointer_block_index(s: Splits, x: f32, y: f32) -> Option<u64> {
 }
 
 priv fn send_pointer(mut s: Splits, ix: u64, mut win: ui.Window, event: ui.engine.HostEvent,
-    pointer: (f32, f32), now: u64) needs { ui.WindowHost } {
+    pointer: (f32, f32), now: u64, smooth: bool) needs { ui.WindowHost } {
     let (px, py) = pointer
     let _ = with_slot(mut s, ix, |mut t: brex.terminal.Terminal| {
         let took = brex.terminal.Terminal.pointer_to_bar(mut t, event.kind, px, py)
-        if !took { brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now) }
+        if !took { brex.terminal.Terminal.feed_event(mut t, mut win, event, pointer, now, smooth) }
     })
 }
 
@@ -3725,6 +3737,35 @@ test "a new theme or look in the middle of a zoom closes the splits the zoom hid
             // Its stream was counted out when the zoom hid it.
             assert s.streams_version() == streams
         }
+    }
+}
+
+test "a wheel over a block glides it while the block is shown, and ending animations puts it where it was going" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = ui.Window.open(300.0, 160.0, "splits-glide", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+        let s = brex.splits.Splits.new()
+        defer s.close()
+        let rect = test_splits_rect(0.0, 24.0, 300.0, 136.0)
+        let shown = test_splits_shown([test_splits_block("a", "a", true, true, rect)])
+        let _ = s.update(mut win, shown, 0u64)
+        let (t, peer) = test_terminal_pair("a", (4, 12))?
+        defer std.sys.Net.close_quiet(move peer)
+        for n in 0..30 { test_feed(mut t, "line $n\r\n") }
+        s.add(mut win, move t, 0u64)
+
+        // Animations off: three rows at once, and nothing to wait for.
+        s.feed_event(mut win, test_splits_scroll_event(0, -640), (20.0, 60.0), 0u64)
+        assert s.animation_wait_ms(0u64) is .None
+        s.feed_event(mut win, test_splits_scroll_event(0, 640), (20.0, 60.0), 0u64, true)
+        assert s.animation_wait_ms(0u64) == .Some(16u64)
+        s.end_animations()
+        assert s.animation_wait_ms(0u64) is .None
+
+        // A block no longer shown asks for no frames.
+        s.feed_event(mut win, test_splits_scroll_event(0, 640), (20.0, 60.0), 0u64, true)
+        let _ = s.update(mut win, test_splits_shown([]), 0u64)
+        assert s.animation_wait_ms(0u64) is .None
     }
 }
 
