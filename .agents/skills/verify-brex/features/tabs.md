@@ -37,7 +37,7 @@ most ten times a second.
 ## How icons work
 
 The icon is of the program running in the tab's focused block, also when a label or a title names
-the tab. `icons.blood` has the table of names. Each kind has one of the theme's 16 colors:
+the tab. `src/look/icons.blood` has the table of names. Each kind has one of the theme's 16 colors:
 
 | Kind | Icon | Color slot |
 |---|---|---|
