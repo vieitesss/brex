@@ -1,17 +1,31 @@
 # Settings
 
-`ctrl+,` opens a menu with every setting over the session. Press it again or Escape, or click
-outside the panel, to close it. To open it with other keys, bind the action `client.settings.open`
-in your Rex config:
+`ctrl+,` opens the settings panel over the session. Press it again or Escape, or click outside the
+panel, to close it. To open it with other keys, bind the action `client.settings.open` in your Rex
+config:
 
 ```lua
 rex.bind("ctrl+space>o", "client.settings.open")
 ```
 
-Up and down move between the rows, left and right change the chosen value shown between `‹` and `›`,
-and Enter or a click on a value goes to the next one. Font opens a list of the installed monospace
-fonts: type to narrow it, and press Escape to go back. Each change shows at once and is saved to the
-settings file, whose path is the menu's last line.
+The panel has a sidebar of four pages (tabs across the top in a narrow window):
+
+- **Interface** — Panes (Pane style, Highlight active pane edges, Dim inactive panes, Pane headers),
+  Closing (Confirm before closing, Closing last tab) and Animation (Animations).
+- **Themes** — Colors (Omarchy theme or brex's own).
+- **Terminal** — Typography (a live preview in the chosen font and size, Terminal font, Font size)
+  and Titles (Tab names).
+- **Shortcuts** — Main keys, followed by a read-only list of brex's default built-in shortcuts
+  derived from the bindings brex sends to Rex. Your Rex config can change them.
+
+It opens on Interface, on the first row. `Tab` and `Shift+Tab` move between the sidebar and the
+rows. In the sidebar, up and down change the page and Enter enters its rows. In the rows, up and
+down move, left and right change a value (`‹ value ›` for sizes and lists, with the arrow hidden at
+a limit; switches for on/off), and Enter goes to the next value or opens the list of installed
+monospace fonts on Terminal font. In the font list, type to narrow it, Enter or a click chooses a
+font, and Escape goes back without choosing. A click works on every page and control. A page that
+doesn't fit scrolls to keep the chosen row in view. Each change shows at once and is saved to the
+settings file, whose path is shown at the bottom.
 
 brex reads `$XDG_CONFIG_HOME/brex/settings.toml`, or `~/.config/brex/settings.toml`. It works
 without the file and doesn't create it. Write one `key = value` a line, with `#` comments. A change
