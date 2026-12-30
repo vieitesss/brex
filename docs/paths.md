@@ -10,6 +10,8 @@ rex.bind("ctrl+space>f", "client.paths.pick")
 brex finds absolute, `~/` and relative paths, with spaces or split over two lines, and takes the
 `:12` after a file as its line. A relative path starts from the folder of the split it appears in.
 
+![Letters over the start of each path in two terminals](assets/paths.png)
+
 Type a label to highlight its path and open a menu beside it. Press a key, or click its row:
 
 | Key | What it does |

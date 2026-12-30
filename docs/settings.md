@@ -8,6 +8,8 @@ config:
 rex.bind("ctrl+space>o", "client.settings.open")
 ```
 
+![The settings panel over a session, on its Interface page](assets/settings.png)
+
 The panel has a sidebar of four pages (tabs across the top in a narrow window):
 
 - **Interface** — Panes (Pane style, Highlight active pane edges, Dim inactive panes, Pane headers),
