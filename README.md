@@ -32,7 +32,7 @@ To install to another directory or choose a specific release, set `BREX_PREFIX` 
 on `sh`:
 
 ```sh
-curl -fsSL https://github.com/vieitesss/brex/releases/latest/download/install.sh | BREX_PREFIX=/opt/brex BREX_VERSION=v0.2.0 sh
+curl -fsSL https://github.com/vieitesss/brex/releases/latest/download/install.sh | BREX_PREFIX=/opt/brex BREX_VERSION=v0.3.0 sh
 ```
 
 ## Use
