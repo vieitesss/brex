@@ -58,7 +58,7 @@ Preconditions:
 - With one block, and for a zoomed one, there is no border or padding, and a single block gives no
   room to its header. Otherwise, in the Compact
   density (the default) neighbours share one 1-point line and the blocks reach the window's edges;
-  in Comfortable (`DEFAULT` in `look.blood`, a rebuild) there are 4 points between and around them.
+  in Comfortable (`DEFAULT` in `src/look/look.blood`, a rebuild) there are 4 points between and around them.
   A press on a border or gap reaches no block.
 - The accent is Omarchy's theme's: without a `colors.toml` under the private home
   (`/tmp/brex-verify-$UID/$RUN/home/.local/state/omarchy/current/theme/`, read when the window

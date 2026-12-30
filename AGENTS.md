@@ -1,7 +1,7 @@
 On the Raspberry Pi (arm64), read `docs/raspberry-pi.md` before running
 anything. Without its setup, brex opens no window and 3 tests fail.
 
-This is a Blood package (`package.blood` + `.blood` files).
+This is a Blood package (`package.blood` + the `.blood` files in `src/`).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib
 signatures, and `blood guide list` for all topics. After edits run `mise run
 check`, which typechecks, lints, checks for unused code and tests; lint must
@@ -20,7 +20,7 @@ symbol's or test's source, as in `blood show Splits.draw` or
 these don't show.
 
 Tests build sessions, layouts and Rex's replies with the helpers in
-`rex.blood` (`test_session`, `test_view`, `test_layers_view`, `test_split`,
-`test_reply`), and colors with `test_colors` in `theme.blood`.
+`src/rex/rex.blood` (`test_session`, `test_view`, `test_layers_view`, `test_split`,
+`test_reply`), and colors with `test_colors` in `src/look/theme.blood`.
 
 Before reporting a change, check its diff against `CODING_STANDARDS.md`.
