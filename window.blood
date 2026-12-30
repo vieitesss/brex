@@ -456,6 +456,7 @@ priv fn open_menu(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcut
     if live.overlay is .Some(_) { close_picker(mut live, mut shortcuts, mut scene, size) }
     // Unanswered, what would close stays.
     live.question = .None
+    shortcuts.clear_covered()
     close_paths(mut live, mut shortcuts)
     live.menu.open(size)
 }
@@ -471,20 +472,17 @@ priv fn uncover(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts)
     brex.contents.Contents.uncover(mut live.contents)
 }
 
-/// Takes the path labels, or their message, away and gives the keys back.
+/// Takes the path labels, the chosen path or their message away, if one shows, and gives the keys
+/// back.
 priv fn close_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts) {
-    shortcuts.clear_covered()
-    drop_paths(mut live)
-}
-
-/// Takes the path labels, or their message, off the blocks.
-priv fn drop_paths(mut live: brex.live.Live) {
+    if !live.paths.is_open() { return }
     live.paths.close()
-    brex.contents.Contents.uncover(mut live.contents)
+    uncover(mut live, mut shortcuts)
 }
 
 /// Labels the paths the blocks show, each looked up from its block's folder.
-priv fn open_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts, mut rex: brex.rex.Control, now: u64)
+priv fn open_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts, mut rex: brex.rex.Control,
+    home: Option<str>, now: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { brex.rex.Error } {
     // The labels go where the blocks end up.
     live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.end_animations(mut splits))
@@ -494,13 +492,13 @@ priv fn open_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcu
         folders.push(brex.actions.cwd_of(mut rex, live.state.session, live.state.view, screen.place.block)?)
     }
 
-    live.paths.open(move screens, folders, now)
+    live.paths.open(move screens, folders, home, now)
     uncover(mut live, mut shortcuts)
 }
 
 /// Takes the path labels away once the blocks are no longer where they were placed.
-priv fn drop_moved_paths(mut live: brex.live.Live) {
-    if live.paths.moved(brex.splits.Splits.places(live.contents.splits)) { drop_paths(mut live) }
+priv fn drop_moved_paths(mut live: brex.live.Live, mut shortcuts: brex.actions.Shortcuts) {
+    if live.paths.moved(brex.splits.Splits.places(live.contents.splits)) { close_paths(mut live, mut shortcuts) }
 }
 
 /// One event for what covers the blocks.
@@ -536,7 +534,7 @@ priv fn paths_take(mut live: brex.live.Live, mut win: ui.Window, mut input: Inpu
     mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, now: u64) -> Option<SessionOutcome>
     needs { ui.WindowHost, std.sys.Net, std.sys.Random } {
     while true {
-        drop_moved_paths(mut live)
+        drop_moved_paths(mut live, mut shortcuts)
         if !live.paths.covers() { return .Some(.Continue) }
 
         let event = match next_covered(mut live, mut win, mut input, mut scene, now) ?? return .None {
@@ -611,7 +609,8 @@ priv fn flush_before_switch(mut live: brex.live.Live, mut rex: brex.rex.Control,
 priv fn run_queued(mut live: brex.live.Live, mut win: ui.Window, mut input: Input,
     mut shortcuts: brex.actions.Shortcuts, mut scene: ui.Scene<Nothing>, mut rex: brex.rex.Control,
     move queued: Vec<brex.rex.ClientAction>, now: u64,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt,
+    home: Option<str> = .None) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     let at = 0u64
@@ -620,7 +619,7 @@ priv fn run_queued(mut live: brex.live.Live, mut win: ui.Window, mut input: Inpu
         flush_before_switch(mut live, mut rex, step.action == brex.actions.SESSION_SELECT, now)?
         let effect = brex.actions.perform(mut rex, live.state.session, live.state.view,
             shortcuts, step.action, step.args)?
-        match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, move effect, now, open)? {
+        match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, move effect, now, open, home)? {
             .Continue => {}
             .Switch(target) => {
                 let next = at + 1u64
@@ -832,7 +831,6 @@ priv fn run_session(move state: brex.live.SessionState, mut win: ui.Window, mut 
     }
 
     let live = brex.live.Live.new(move state)
-    live.paths.home = (appearance.settings.home ?? "").clone()
     // Registered before the scene, so the scene closes first.
     defer live.close()
 
@@ -887,7 +885,8 @@ priv fn run_session(move state: brex.live.SessionState, mut win: ui.Window, mut 
         let batch = std.mem.replace(mut queued, [])
         match session_pass(mut live, mut win, mut rex, mut poll, mut shortcuts, mut scene, colors, mut input, mut drawn_at, move batch,
             { (path: str, session: str, block: str, mut rex: brex.rex.Control, mut win: ui.Window, size_pt: f32) -> brex.live.Attempt =>
-                brex.live.attempt_open(path, session, mut win, mut rex, block, faces, colors, size_pt) })? {
+                brex.live.attempt_open(path, session, mut win, mut rex, block, faces, colors, size_pt) },
+            appearance.settings.home.clone())? {
             .Continue => {}
             outcome => break outcome,
         }
@@ -933,6 +932,7 @@ priv fn follow_and_service(
     mut shortcuts: brex.actions.Shortcuts,
     mut scene: ui.Scene<Nothing>,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt,
+    home: Option<str>,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
@@ -941,7 +941,7 @@ priv fn follow_and_service(
         .Continue => {}
         outcome => return outcome,
     }
-    service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, std.sys.Clock.now(), open)?
+    service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, std.sys.Clock.now(), open, home)?
 }
 
 /// The clock reading and frame state a draw leaves for the wait.
@@ -1014,14 +1014,14 @@ priv fn draw_over_blocks(mut live: brex.live.Live, mut win: ui.Window, mut scene
 
 /// Draws the settings menu or the picker overlay when open, otherwise the terminal frame. Returns the wait inputs, or
 /// `.None` when the open overlay was taken away.
-priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut scene: ui.Scene<Nothing>,
-    mut drawn_at: u64, colors: brex.theme.Colors, window: (f32, f32)) -> Option<Drawn>
+priv fn draw_pass(mut live: brex.live.Live, mut win: ui.Window, mut shortcuts: brex.actions.Shortcuts,
+    mut scene: ui.Scene<Nothing>, mut drawn_at: u64, colors: brex.theme.Colors, window: (f32, f32)) -> Option<Drawn>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let now = std.sys.Clock.now()
     brex.contents.Contents.follow_popup(mut live.contents, live.state.view, window, now, std.sys.Clock.wall())
     brex.contents.Contents.load_pictures(mut live.contents, mut win)
-    if live.paths.expire(now) { brex.contents.Contents.uncover(mut live.contents) }
-    drop_moved_paths(mut live)
+    if live.paths.expired(now) { close_paths(mut live, mut shortcuts) }
+    drop_moved_paths(mut live, mut shortcuts)
     // Here rather than with the other timers, which don't run under a panel or the picker.
     live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.animate(mut splits, now))
 
@@ -1081,18 +1081,19 @@ priv fn session_pass(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex
     mut poll: brex.rex.ControlPoll, mut shortcuts: brex.actions.Shortcuts,
     mut scene: ui.Scene<Nothing>, colors: brex.theme.Colors, mut input: Input,
     mut drawn_at: u64, move pending: Vec<brex.rex.ClientAction>,
-    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt) -> SessionOutcome
+    open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt,
+    home: Option<str> = .None) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     if !pending.is_empty() {
-        match run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, move pending, std.sys.Clock.now(), open)? {
+        match run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, move pending, std.sys.Clock.now(), open, home)? {
             .Continue => {}
             outcome => return outcome,
         }
     }
 
     // 1. Follow the session's view before doing anything with the terminal.
-    match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, open)? {
+    match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, open, home)? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -1103,14 +1104,14 @@ priv fn session_pass(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex
         .None => return .Gone,
     }
     if session_work_pending(mut live, mut rex, input.size().1)? || !output.ended.is_empty() {
-        match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, open)? {
+        match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, open, home)? {
             .Continue => {}
             outcome => return outcome,
         }
     }
 
     // 3. Draw it, or the picker over it while the picker is open.
-    let drawn = match draw_pass(mut live, mut win, mut scene, mut drawn_at, colors, input.size()) {
+    let drawn = match draw_pass(mut live, mut win, mut shortcuts, mut scene, mut drawn_at, colors, input.size()) {
         .Some(drawn) => drawn,
         .None => return .Gone,
     }
@@ -1118,13 +1119,13 @@ priv fn session_pass(mut live: brex.live.Live, mut win: ui.Window, mut rex: brex
     // 4. Wait for keys, the mouse, more output, or the cursor's next blink.
     input.poll(win, wait_ms(live, output.drained, drawn.changed, drawn.now))
     live.contents.with_splits(|mut splits: brex.splits.Splits| brex.splits.Splits.begin_events(mut splits))
-    match drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, std.sys.Clock.now(), open)? {
+    match drive_events(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, std.sys.Clock.now(), open, home)? {
         .Continue => {}
         outcome => return outcome,
     }
 
     // 5. Follow any view change that arrived with the input before keys reach the terminal.
-    match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, open)? {
+    match follow_and_service(mut live, mut win, mut rex, mut poll, mut input, mut shortcuts, mut scene, open, home)? {
         .Continue => {}
         outcome => return outcome,
     }
@@ -1300,7 +1301,7 @@ fn Input.take(mut i: Input, mut shortcuts: brex.actions.Shortcuts, mut win: ui.W
         }
         if quiet_swallows(mut i, event.raw, now) { continue }
         let key = event.raw.kind == ui.engine.EV_KEY || event.raw.kind == ui.engine.EV_TEXT
-        if key && live.paths.has_message() { drop_paths(mut live) }
+        if key && live.paths.has_message() { close_paths(mut live, mut shortcuts) }
         match shortcuts.feed(brex.keys.event_to_bindings(event.raw)) {
             .Wait | .Swallow => {}
             .Forward { events } => {
@@ -1406,6 +1407,7 @@ priv fn apply_effect(
     move effect: brex.actions.Effect,
     now: u64,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt,
+    home: Option<str> = .None,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
@@ -1418,7 +1420,7 @@ priv fn apply_effect(
         .View => live.reread_view(mut win, mut rex, input, open)?,
 
         .Actions(pending) => run_queued(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex,
-            move pending, now, open)?,
+            move pending, now, open, home)?,
         .Font(change) => {
             change_font_size(mut live, mut win, mut input, change)
             .Continue
@@ -1438,7 +1440,7 @@ priv fn apply_effect(
             if live.paths.covers() {
                 close_paths(mut live, mut shortcuts)
             } else if live.overlay is .None && !paneled(live) {
-                open_paths(mut live, mut shortcuts, mut rex, now)?
+                open_paths(mut live, mut shortcuts, mut rex, home, now)?
             }
             .Continue
         }
@@ -1522,6 +1524,7 @@ priv fn service_rex(
     mut rex: brex.rex.Control,
     now: u64,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt,
+    home: Option<str>,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
@@ -1535,7 +1538,7 @@ priv fn service_rex(
         for request in pending {
             flush_before_switch(mut live, mut rex, request.action == brex.actions.SESSION_SELECT, now)?
             let effect = brex.actions.serve_perform(mut rex, live.state.session, live.state.view, shortcuts, request)?
-            match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open)? {
+            match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open, home)? {
                 .Continue => {}
                 outcome => return outcome,
             }
@@ -1598,11 +1601,12 @@ fn drive_events(
     mut rex: brex.rex.Control,
     now: u64,
     open: (str, str, str, mut brex.rex.Control, mut ui.Window, f32) -> brex.live.Attempt,
+    home: Option<str> = .None,
 ) -> SessionOutcome
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { brex.rex.Error } {
     loop {
-        match service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, now, open)? {
+        match service_rex(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, now, open, home)? {
             .Continue => {}
             outcome => return outcome,
         }
@@ -1676,7 +1680,7 @@ fn drive_events(
                 brex.actions.Effect.None
             }
         }
-        match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open)? {
+        match apply_effect(mut live, mut win, mut input, mut shortcuts, mut scene, mut rex, effect, now, open, home)? {
             .Continue => {}
             outcome => return outcome,
         }
@@ -2946,7 +2950,8 @@ test "the draw pass moves a fade on, and the loop wakes for it under the setting
         live.contents.with_splits(|mut s: brex.splits.Splits| brex.splits.Splits.animate(mut s, midway))
         live.menu.open((300.0, 160.0))
         assert brex.window.wait_ms(live, true, false, midway) == 16u64
-        let _ = brex.window.draw_pass(mut live, mut win, mut scene, mut drawn_at, test_colors(), (300.0, 160.0))
+        let shortcuts = brex.actions.Shortcuts.from_bindings([])
+        let _ = brex.window.draw_pass(mut live, mut win, mut shortcuts, mut scene, mut drawn_at, test_colors(), (300.0, 160.0))
         assert drawn_at > 0u64
         assert brex.window.wait_ms(live, true, false, std.sys.Clock.now()) == brex.window.MAX_WAIT_MS
     }
@@ -8413,7 +8418,7 @@ test "the picker takes the settings' look, on its own and over a session" {
             (320.0, 240.0), false, 0u64)
         live.overlay = .Some(brex.session_picker.OpenPicker.new())
         let drawn_at = 0u64
-        let _ = brex.window.draw_pass(mut live, mut win, mut scene, mut drawn_at, test_colors(), (320.0, 240.0))
+        let _ = brex.window.draw_pass(mut live, mut win, mut keys, mut scene, mut drawn_at, test_colors(), (320.0, 240.0))
         let .Some(over) = std.mem.replace(mut live.overlay, .None) else { assert false; return }
         assert test_picker_state(over).density is .Comfortable
     }
@@ -8753,7 +8758,6 @@ priv fn Rig.new(move view: SessionView, ids: (str, str), texts: (str, str), repl
     let win = ui.Window.open(RIG_W, RIG_H, "paths", .Dark, .Headless { scale: .Scale1x })
     let scene = ui.Scene.open<brex.window.Nothing>(512u64, RIG_W, RIG_H)
     let live = live_of_two(mut win, side_by_side(move view), move first, move second, (RIG_W, RIG_H))
-    live.paths.home = "/home/u"
     Rig { win, scene, input: brex.window.Input.new((RIG_W, RIG_H)), shortcuts: paths_shortcuts(), live, rex, server,
         first: first_peer, second: second_peer }
 }
@@ -8775,7 +8779,7 @@ priv fn Rig.give(mut r: Rig, events: Vec<ui.engine.HostEvent>, ago: u64 = 0u64)
     fails { brex.rex.Error } {
     r.input.script(events)
     let _ = brex.window.drive_events(mut r.live, mut r.win, mut r.input, mut r.shortcuts, mut r.scene, mut r.rex,
-        std.sys.Clock.now() - ago, test_open)?
+        std.sys.Clock.now() - ago, test_open, .Some("/home/u"))?
     r.draw()
 }
 
@@ -8813,7 +8817,7 @@ priv fn Rig.press(mut r: Rig)
 
 priv fn Rig.draw(mut r: Rig) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let drawn_at = 0u64
-    let _ = brex.window.draw_pass(mut r.live, mut r.win, mut r.scene, mut drawn_at, test_colors(), (RIG_W, RIG_H))
+    let _ = brex.window.draw_pass(mut r.live, mut r.win, mut r.shortcuts, mut r.scene, mut drawn_at, test_colors(), (RIG_W, RIG_H))
 }
 
 /// The keys held for, or sent to, the program of `block`.
@@ -8905,9 +8909,6 @@ test "the shortcut labels the paths of every block, looked up from each block's 
 
         // Lowest first, home row letters, one each; `one.txt` is no path from the other folder.
         let badges = r.badges()
-        dbg(r.live.paths.has_message())
-        dbg(r.rex.next_id)
-        for b in badges { dbg(b.letters.clone()); dbg(b.at.x); dbg(b.at.y) }
         assert letters_of(badges) == ["a", "s", "d"]
         expect_at(badges[0].at, r.cell("b2", 0, 1))
         expect_at(badges[1].at, r.cell("b1", 4, 0))
@@ -9060,6 +9061,10 @@ test "the last letter highlights every cell of the path, and keys stay back unti
 
         r.give([text_host('a'), text_host('q'), named_key(ui.engine.HOST_KEY_ENTER)])?
         assert r.marks().len() == 2u64
+
+        // With a path chosen there is nothing left to erase.
+        assert !r.live.paths.feed(named_key(ui.engine.HOST_KEY_BACKSPACE))
+        assert !r.live.paths.stale(test_colors())
         assert r.typed("b1") == ""
 
         r.give([escape_key(), text_host('x')])?
@@ -9236,6 +9241,44 @@ test "the labels never show with the menu, the question or the picker" {
                 mut r.rex, .Paths, 0u64, gone_open)? is .Continue
             assert !r.live.paths.covers() && r.rex.next_id == asked
         }
+    }
+}
+
+test "labels that go with the layout drop a half-typed shortcut" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        paths_files(["/p/a.txt"])?
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"),
+            ("a.txt", ""), [in_folder(1, "/p"), in_folder(2, "/p")])?
+        defer r.close()
+        r.shortcuts = brex.actions.Shortcuts.from_bindings([
+            brex.keys.Binding { keys: ["ctrl+shift+f"], action: "client.paths.pick" },
+            brex.keys.Binding { keys: ["ctrl+space", "x"], action: "client.session.pick" },
+        ])
+        r.press()?
+        r.give([ui.engine.HostEvent { mods: raw_ctrl(), ..named_key(ui.engine.HOST_KEY_SPACE) }])?
+
+        r.give([resize_event(RIG_W - 50.0, RIG_H)])?
+
+        assert r.badges().is_empty()
+        match r.shortcuts.feed_covered(text_host('x')) {
+            .Forward { events } => assert events.len() == 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "opening the settings menu with no labels up leaves the blocks as drawn" {
+    provide { std.sys.MemFs, ui.WindowHost, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let r = Rig.new(split_view(1u64, "b1", "horizontal", ["b1", "b2"]), ("b1", "b2"), ("", ""), [])?
+        defer r.close()
+        r.draw()
+        assert !brex.contents.Contents.needs_draw(r.live.contents)
+
+        assert brex.window.apply_effect(mut r.live, mut r.win, mut r.input, mut r.shortcuts, mut r.scene,
+            mut r.rex, .Settings, 0u64, gone_open)? is .Continue
+
+        assert r.live.menu.is_open()
+        assert !brex.contents.Contents.needs_draw(r.live.contents)
     }
 }
 

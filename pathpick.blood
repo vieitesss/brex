@@ -29,21 +29,16 @@ priv struct Label {
 
 priv enum Showing {
     Nothing,
-    Labels(Vec<Label>),
-    Chosen(Label),
+    /// The letters of a label typed so far, and where the blocks were when the labels opened.
+    Labels { labels: Vec<Label>, typed: str, places: Vec<brex.splits.Place> },
+    Chosen { label: Label, places: Vec<brex.splits.Place> },
     /// No path was found: the message stays until this time.
     Message(u64),
 }
 
 pub struct Paths {
-    /// The folder `~/` stands for.
-    pub home: str = "",
     priv showing: Showing = .Nothing,
-    /// The letters of the label typed so far.
-    priv typed: str = "",
-    /// Where the blocks were when the labels opened.
-    priv places: Vec<brex.splits.Place> = [],
-    priv dirty: bool = false,
+    /// The colors what shows was drawn in, or none when it has changed since.
     priv drawn_in: Option<brex.theme.Colors> = .None,
 }
 
@@ -51,7 +46,7 @@ pub fn Paths.new() -> Paths { Paths {} }
 
 /// Whether the labels or the chosen path are over the blocks and have the keys.
 pub fn Paths.covers(p: Paths) -> bool {
-    p.showing is .Labels(_) || p.showing is .Chosen(_)
+    p.showing is .Labels { .. } || p.showing is .Chosen { .. }
 }
 
 /// A path found on a block, where it is drawn.
@@ -61,28 +56,35 @@ priv struct Candidate {
     cells: brex.terminal.CellGrid,
 }
 
-/// Labels the paths on `screens`, each looked up from the folder of its block in
-/// `folders`, or shows that there are none.
-pub fn Paths.open(mut p: Paths, move screens: Vec<brex.splits.Screen>, folders: Vec<Option<str>>, now: u64)
-    needs { std.sys.Fs } {
-    Paths.close(mut p)
+/// Whether the labels, the chosen path or the message shows.
+pub fn Paths.is_open(p: Paths) -> bool { !(p.showing is .Nothing) }
 
+/// Labels the paths on `screens`, each looked up from the folder of its block in
+/// `folders`, or shows that there are none. `home` is the folder `~/` stands for.
+pub fn Paths.open(mut p: Paths, move screens: Vec<brex.splits.Screen>, folders: Vec<Option<str>>, home: Option<str>,
+    now: u64) needs { std.sys.Fs } {
     let lookups = brex.paths.Lookups.new()
     let found: Vec<Candidate> = []
+    let places: Vec<brex.splits.Place> = []
     for i in 0u64..screens.len() {
         let screen = screens[i]
-        for path in brex.paths.find(screen.lines, folders[i].clone(), p.home, mut lookups) {
+        for path in brex.paths.find(screen.lines, folders[i].clone(), home ?? "", mut lookups) {
             let first = path.cells[0u64]
             if !shows(screen, first.row, first.start) { continue }
 
             let key = "${path.line ?? 0u64}:${path.path}"
             found.push(Candidate { key, rects: shown_rects(screen, path.cells), cells: screen.place.cells })
         }
-        p.places.push(screen.place.clone())
+        places.push(screen.place.clone())
     }
 
     let labels = label(move found)
-    p.showing = if labels.is_empty() { Showing.Message(now + MESSAGE_NS) } else { Showing.Labels(move labels) }
+    p.showing = if labels.is_empty() {
+        Showing.Message(now + MESSAGE_NS)
+    } else {
+        Showing.Labels { labels: move labels, typed: "", places: move places }
+    }
+    p.drawn_in = .None
 }
 
 /// Gives each path its label, the lowest on screen first. A path found twice
@@ -161,15 +163,16 @@ priv fn shown_rects(screen: brex.splits.Screen, spans: Vec<brex.paths.Span>) -> 
 /// Takes the labels, the chosen path or the message away.
 pub fn Paths.close(mut p: Paths) {
     p.showing = .Nothing
-    p.typed = ""
-    p.places = []
-    p.dirty = true
     p.drawn_in = .None
 }
 
 /// Whether the blocks are no longer where the labels were placed.
 pub fn Paths.moved(p: Paths, places: Vec<brex.splits.Place>) -> bool {
-    Paths.covers(p) && p.places != places
+    match p.showing {
+        .Labels { places: labelled, .. } => labelled != places,
+        .Chosen { places: labelled, .. } => labelled != places,
+        _ => false,
+    }
 }
 
 /// Takes one event that no shortcut took. Returns whether it cancels: Escape, or
@@ -182,10 +185,7 @@ pub fn Paths.feed(mut p: Paths, event: ui.engine.HostEvent) -> bool {
     let held = (event.mods & ui.engine.MOD_REPEAT) != 0u32
     if event.kind == ui.engine.EV_KEY {
         if event.a == ui.engine.HOST_KEY_ESCAPE { return true }
-        if event.a == ui.engine.HOST_KEY_BACKSPACE && !p.typed.is_empty() {
-            p.typed = ""
-            p.dirty = true
-        }
+        if event.a == ui.engine.HOST_KEY_BACKSPACE { erase(mut p) }
         return false
     }
     if event.kind != ui.engine.EV_TEXT || chord || held { return false }
@@ -207,11 +207,23 @@ priv fn typed_letter(scalar: i32) -> Option<str> {
     .None
 }
 
+/// Takes back the letters typed, so that every label shows again.
+priv fn erase(mut p: Paths) {
+    let .Labels { typed, .. } = p.showing else { return }
+    if !typed.is_empty() { retype(mut p, "") }
+}
+
+priv fn retype(mut p: Paths, typed: str) {
+    let .Labels { labels, typed: _, places } = std.mem.replace(mut p.showing, .Nothing) else { return }
+    p.showing = .Labels { labels, typed: typed.clone(), places }
+    p.drawn_in = .None
+}
+
 /// Adds a letter to what was typed, choosing the path whose label it completes.
 /// A letter that starts no label is dropped.
 priv fn type_letter(mut p: Paths, letter: str) {
-    let .Labels(labels) = p.showing else { return }
-    let typed = "${p.typed}$letter"
+    let .Labels { labels, typed: before, places } = p.showing else { return }
+    let typed = "$before$letter"
     let chosen: Option<u64> = .None
     let starts = false
     for i in 0u64..labels.len() {
@@ -220,22 +232,19 @@ priv fn type_letter(mut p: Paths, letter: str) {
     }
     if !starts { return }
 
-    p.typed = typed
-    p.dirty = true
-    let .Some(i) = chosen else { return }
+    let .Some(i) = chosen else { retype(mut p, typed); return }
     let label = Label { letters: labels[i].letters.clone(), rects: labels[i].rects.clone(), cells: labels[i].cells }
-    p.showing = .Chosen(move label)
+    p.showing = .Chosen { label: move label, places: places.clone() }
+    p.drawn_in = .None
 }
 
 /// Whether the message is on screen.
 pub fn Paths.has_message(p: Paths) -> bool { p.showing is .Message(_) }
 
-/// Takes the message away once its time is up. Returns whether it did.
-pub fn Paths.expire(mut p: Paths, now: u64) -> bool {
+/// Whether the message's time is up.
+pub fn Paths.expired(p: Paths, now: u64) -> bool {
     let .Message(until) = p.showing else { return false }
-    if now < until { return false }
-    Paths.close(mut p)
-    true
+    now >= until
 }
 
 /// How long until the message goes, when it shows.
@@ -247,13 +256,11 @@ pub fn Paths.wait_ms(p: Paths, now: u64) -> Option<u64> {
 
 /// Whether what is over the blocks, or the colors, changed since it was drawn.
 pub fn Paths.stale(p: Paths, colors: brex.theme.Colors) -> bool {
-    if p.dirty { return true }
-    let last = p.drawn_in.clone() ?? return false
+    let last = p.drawn_in.clone() ?? return true
     last != colors
 }
 
 pub fn Paths.drawn(mut p: Paths, colors: brex.theme.Colors) {
-    p.dirty = false
     p.drawn_in = .Some(colors.clone())
 }
 
@@ -269,14 +276,14 @@ pub fn draw<Msg>(p: Paths, colors: brex.theme.Colors, width: f32, mut v: ui.View
     v.stack("brex_paths", ui.Box.fill(), { mut v =>
         match p.showing {
             .Nothing => {}
-            .Labels(labels) => {
+            .Labels { labels, typed, .. } => {
                 let box_style = v.style(ui.Style { bg: .Some(fg), clip_children: true, ..ui.Style.plain() })
                 for i in 0u64..labels.len() {
-                    if !labels[i].letters.starts_with(p.typed) { continue }
+                    if !labels[i].letters.starts_with(typed) { continue }
                     draw_label(labels[i], i, box_style, bg, mut v)
                 }
             }
-            .Chosen(label) => {
+            .Chosen { label, .. } => {
                 let mark = v.style(ui.Style {
                     bg: .Some(colors.focus_mark(fg, bg)),
                     opacity: HIGHLIGHT,
