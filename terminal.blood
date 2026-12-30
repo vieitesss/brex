@@ -60,6 +60,8 @@ pub struct Terminal {
     priv bar: brex.scrollbar.Scrollbar,
     /// The view on its way to a row, while the wheel or a touchpad scrolls it smoothly.
     priv glide: Option<brex.glide.Glide> = .None,
+    /// The cursor as last drawn, while it may glide from there.
+    priv caret: Option<brex.glide.Caret> = .None,
     priv fingers: brex.glide.Fingers = brex.glide.fingers(),
     priv fit: Fit,
     priv ended: bool,
@@ -460,6 +462,8 @@ priv fn local_point(t: Terminal, x: f32, y: f32) -> (f32, f32) {
 /// Tells the terminal whether its app window has keyboard focus.
 pub fn Terminal.set_focus(mut t: Terminal, mut win: ui.Window, focused: bool, now: u64) needs { ui.WindowHost } {
     if !focused { t.cancel_bar() }
+    // A cursor jumps in a pane that gains the focus.
+    rest_cursor(mut t)
 
     let actions: Vec<ui.terminal.PaneAction> = []
     let kind = if focused { ui.engine.EV_FOCUS } else { ui.engine.EV_BLUR }
@@ -589,24 +593,94 @@ pub fn Terminal.stop_glide(mut t: Terminal) {
 /// Ends a movement where it was going.
 pub fn Terminal.end_glide(mut t: Terminal) {
     if t.glide is .Some(g) { rest_on(mut t, g.target()) }
+    rest_cursor(mut t)
 }
 
-/// Moves a movement on to `now`.
-pub fn Terminal.animate(mut t: Terminal, now: u64) {
-    let .Some(g) = t.glide else { return }
-    // Older lines still to come let a flick wait for them at the top.
-    let more = t.scroll.history is .Some(_) && near_top(t.pane)
-    let moving = g.advance(now, t.pane.term.scrollback_len(), more)
-    draw_at(mut t.pane, g.at)
-    t.glide = if moving { .Some(g) } else { .None }
+/// Moves the view and the cursor on to `now`, before a frame is drawn.
+pub fn Terminal.animate(mut t: Terminal, now: u64, glides_cursor: bool = false) {
+    if t.glide is .Some(held) {
+        let g = held
+        // Older lines still to come let a flick wait for them at the top.
+        let more = t.scroll.history is .Some(_) && near_top(t.pane)
+        let moving = g.advance(now, t.pane.term.scrollback_len(), more)
+        draw_at(mut t.pane, g.at)
+        t.glide = if moving { .Some(g) } else { .None }
+    }
+    if glides_cursor { move_cursor(mut t, now) } else { rest_cursor(mut t) }
+}
+
+/// Sends the cursor from where it was drawn last to where the next frame has it.
+priv fn move_cursor(mut t: Terminal, now: u64) {
+    // It jumps into a pane without focus, and while the view is scrolled or scrolling.
+    if !t.pane.focused || t.glide is .Some(_) || t.pane.term.viewport_offset() > 0u64 {
+        rest_cursor(mut t)
+        return
+    }
+    // Nothing on screen has moved yet for a program that holds its drawing back.
+    if t.pane.term.modes().sync_output {
+        if std.mem.replace(mut t.caret, .None) is .Some(c) {
+            let held = move c
+            held.advance(now)
+            show_cursor(mut t, .Some(move held))
+        }
+        return
+    }
+    // All that was printed since the last frame counts as one move.
+    t.pane.flush_snapshot()
+    let .Visible { row, col, .. } = t.pane.snap.cursor else {
+        rest_cursor(mut t)
+        return
+    }
+
+    let size = t.pane.term.size()
+    let field = brex.glide.Field {
+        rows: size.rows, cols: size.cols,
+        width: t.rect.width, height: t.rect.height,
+        cell_w: t.pane.metrics.cell_w, cell_h: t.pane.metrics.cell_h,
+    }
+    let was = std.mem.replace(mut t.caret, .None)
+    // Text that scrolled under the cursor, or another screen, leaves no place to glide from.
+    if was is .Some(c) && (c.row >= size.rows || t.pane.term.row_id(c.row) != c.line
+        || lines_moved(t.pane.term, c.row, c.text)) { was = .None }
+
+    let next = brex.glide.caret(row, col, t.pane.term.row_id(row), move lines_at(t.pane.term, row), field)
+    show_cursor(mut t, .Some(brex.glide.follow(move was, move next, now)))
+}
+
+/// The text of `row` under that of the line above it.
+priv fn lines_at(term: vt.Terminal, row: u64) -> str {
+    let above = if row > 0u64 { term.row_text(row - 1u64) } else { "" }
+    "${above}\n${term.row_text(row)}"
+}
+
+/// Whether the lines `was` on `row` are now on another row. A screen that scrolls in place, such as
+/// the alternate one, keeps each row's id, so only the text tells.
+priv fn lines_moved(term: vt.Terminal, row: u64, was: str) -> bool {
+    // Blank lines are everywhere, and lines typed onto have not gone.
+    if was == "\n" || lines_at(term, row).starts_with(was) { return false }
+    for other in 0u64..term.rows() {
+        if other != row && lines_at(term, other) == was { return true }
+    }
+    false
+}
+
+priv fn rest_cursor(mut t: Terminal) { show_cursor(mut t, .None) }
+
+/// Draws the cursor where `caret` has it, or on its cell.
+priv fn show_cursor(mut t: Terminal, move caret: Option<brex.glide.Caret>) {
+    let (dx, dy): (f32, f32) = if caret is .Some(c) { c.shift() } else { (0.0, 0.0) }
+    t.pane.set_cursor_shift(dx, dy)
+    // A gliding cursor is drawn solid.
+    t.pane.cursor_blink_enabled = !(caret is .Some(c) && c.moving())
+    t.caret = move caret
 }
 
 /// How long the loop may wait before a movement's next step, while one is under way.
 pub fn Terminal.glide_wait_ms(t: Terminal, now: u64) -> Option<u64> {
-    match t.glide {
-        .Some(g) => .Some(g.wait_ms(now)),
-        .None => .None,
-    }
+    let view: Option<u64> = if t.glide is .Some(g) { .Some(g.wait_ms(now)) } else { .None }
+    let .Some(c) = t.caret else { return view }
+    let .Some(wait) = c.wait_ms(now) else { return view }
+    .Some(std.num.min(wait, view ?? wait))
 }
 
 /// Keeps a movement on the same text after output, which left the view `offset_before` rows back
@@ -1140,6 +1214,21 @@ priv fn test_fit_ask(t: Terminal) -> (Option<brex.rex.Size>, u64) { (t.fit.asked
 
 /// Test-only access to what a terminal received, so tests outside this module never touch fields.
 priv fn test_feed(mut t: Terminal, text: str) { t.pane.term.feed_str(text) }
+
+/// Test-only feed by the route the stream's output takes.
+priv fn test_feed_read(mut t: Terminal, win: ui.Window, text: str) needs { ui.WindowHost } {
+    let data = std.bytes.of_str(text)
+    feed(mut t.pane, win, data.view_of(), 0u64)
+}
+
+/// How far from its cell the cursor is drawn, in points.
+priv fn test_cursor_shift(t: Terminal) -> (f32, f32) {
+    if t.caret is .Some(c) { c.shift() } else { (0.0, 0.0) }
+}
+
+priv fn test_resize(mut t: Terminal, cols: u64, rows: u64) { resize(mut t.pane, cols, rows) }
+
+priv fn test_cursor_blinks(t: Terminal) -> bool { t.pane.cursor_blink_enabled }
 
 /// Test-only feed that refreshes the snapshot like real output does.
 priv fn test_feed_shown(mut t: Terminal, text: str) {
@@ -2919,5 +3008,294 @@ test "a long flick waits at the top for older lines, and goes on into them with 
         assert drawn(t) == had + 2.0f64
         let _ = run_out(mut t, lifted + 336 * GLIDE_MS)
         assert drawn(t) == had + 2.0f64
+    }
+}
+
+/// A terminal whose cursor glides, with its cursor on row 3, column 5, drawn there at `GLIDE_AT`.
+priv fn caret_terminal(win: ui.Window) -> brex.terminal.Terminal
+    needs { std.sys.Unix, std.sys.Net, ui.WindowHost } fails { Error } {
+    let t = test_terminal("b", (10, 40))?
+    moved(mut t, win, "\u{1b}[3;5H", GLIDE_AT)
+    t
+}
+
+/// The program prints `text`, and the pane is about to be drawn at `now`.
+priv fn moved(mut t: brex.terminal.Terminal, win: ui.Window, text: str, now: u64) needs { ui.WindowHost } {
+    brex.terminal.test_feed_read(mut t, win, text)
+    t.animate(now, true)
+}
+
+/// How far the cursor is drawn from its cell, in cells across and down.
+priv fn away(t: brex.terminal.Terminal) -> (f32, f32) {
+    let (dx, dy) = brex.terminal.test_cursor_shift(t)
+    let m = brex.terminal.test_metrics(t)
+    (dx / m.cell_w, dy / m.cell_h)
+}
+
+priv fn off_by(t: brex.terminal.Terminal, across: f32, down: f32) -> bool {
+    let (x, y) = away(t)
+    x - across < 0.01 && across - x < 0.01 && y - down < 0.01 && down - y < 0.01
+}
+
+test "the cursor glides to its new cell in 80 ms, fast at first, asking for frames only meanwhile" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+        assert off_by(t, 0.0, 0.0) && t.glide_wait_ms(GLIDE_AT) is .None
+
+        moved(mut t, win, "\u{1b}[7;15H", GLIDE_AT)
+        assert off_by(t, -10.0, -4.0)
+        assert t.glide_wait_ms(GLIDE_AT) == .Some(16u64)
+
+        t.animate(GLIDE_AT + 40 * GLIDE_MS, true)
+        assert off_by(t, -2.5, -1.0)
+        t.animate(GLIDE_AT + 70 * GLIDE_MS, true)
+        assert t.glide_wait_ms(GLIDE_AT + 70 * GLIDE_MS) == .Some(10u64)
+        t.animate(GLIDE_AT + 80 * GLIDE_MS, true)
+        assert off_by(t, 0.0, 0.0) && t.glide_wait_ms(GLIDE_AT + 80 * GLIDE_MS) is .None
+    }
+}
+
+test "a move midway goes on from where the cursor is drawn" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+
+        moved(mut t, win, "\u{1b}[3;15H", GLIDE_AT)
+        t.animate(GLIDE_AT + 40 * GLIDE_MS, true)
+        assert off_by(t, -2.5, 0.0)
+        moved(mut t, win, "\u{1b}[3;25H", GLIDE_AT + 40 * GLIDE_MS)
+        assert off_by(t, -12.5, 0.0)
+        t.animate(GLIDE_AT + 120 * GLIDE_MS, true)
+        assert off_by(t, 0.0, 0.0)
+    }
+}
+
+test "moves closer together than frames don't leave the cursor more than 80 ms behind" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+
+        // A cell every 10 ms, so 8 cells are 80 ms.
+        for i in 1u64..31u64 { moved(mut t, win, "x", GLIDE_AT + i * 10u64 * GLIDE_MS) }
+        let (across, _) = away(t)
+        assert across < 0.0 && across > -8.0
+    }
+}
+
+test "moves printed between two frames are one glide, from the cell drawn last" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+
+        brex.terminal.test_feed_read(mut t, win, "\u{1b}[9;30H")
+        brex.terminal.test_feed_read(mut t, win, "\u{1b}[3;10H")
+        t.animate(GLIDE_AT, true)
+        assert off_by(t, -5.0, 0.0)
+    }
+}
+
+test "a full-screen program's cursor glides too, whatever its shape" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        for shape in ["\u{1b}[2 q", "\u{1b}[4 q", "\u{1b}[6 q"] {
+            let t = caret_terminal(win)?
+            defer t.close()
+            moved(mut t, win, "\u{1b}[?1049h${shape}\u{1b}[1;1H", GLIDE_AT)
+            moved(mut t, win, "\u{1b}[10;21H", GLIDE_AT)
+            assert off_by(t, -20.0, -9.0)
+        }
+    }
+}
+
+test "a line that doesn't scroll the screen is a move like any other" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+
+        moved(mut t, win, "\r\n", GLIDE_AT)
+        assert off_by(t, 4.0, -1.0)
+    }
+}
+
+test "the cursor jumps when text scrolls under it, the screen changes or it was hidden" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        // What is drawn first, and then what moves the cursor.
+        for (before, after) in [
+            // A new line at the bottom of the screen.
+            ("\u{1b}[10;9H", "\r\n"),
+            // The same in a full-screen program, whole and under a status line.
+            ("\u{1b}[?1049h\u{1b}[10;1Htyped", "\r\n"),
+            ("\u{1b}[?1049h\u{1b}[1;9r\u{1b}[9;1Htyped", "\r\n"),
+            ("", "\u{1b}[?1049h\u{1b}[7;15H"),
+            ("\u{1b}[?1049h\u{1b}[7;15H", "\u{1b}[?1049l"),
+            ("\u{1b}[?25l", "\u{1b}[7;15H\u{1b}[?25h"),
+        ] {
+            let t = caret_terminal(win)?
+            defer t.close()
+            moved(mut t, win, before, GLIDE_AT)
+            moved(mut t, win, after, GLIDE_AT + 100 * GLIDE_MS)
+            assert off_by(t, 0.0, 0.0) && t.glide_wait_ms(GLIDE_AT + 100 * GLIDE_MS) is .None
+        }
+    }
+}
+
+test "a full-screen program's cursor glides when typing at a repeated prompt or leaving a blank line" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let typed = caret_terminal(win)?
+        defer typed.close()
+        moved(mut typed, win, "\u{1b}[?1049h\u{1b}[1;1Ha\r\n>\u{1b}[5;1Ha\r\n>", GLIDE_AT)
+        moved(mut typed, win, "l", GLIDE_AT)
+        assert off_by(typed, -1.0, 0.0)
+
+        let left = caret_terminal(win)?
+        defer left.close()
+        moved(mut left, win, "\u{1b}[?1049h\u{1b}[3;5H", GLIDE_AT)
+        moved(mut left, win, "\u{1b}[2;1Habc\u{1b}[7;5H", GLIDE_AT)
+        assert off_by(left, 0.0, -4.0)
+    }
+}
+
+test "the cursor of a program that holds its drawing back stays, and jumps if the text it then shows has scrolled" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+        moved(mut t, win, "\u{1b}[?1049h\u{1b}[10;1Htyped", GLIDE_AT)
+
+        moved(mut t, win, "\u{1b}[?2026h\r\nab", GLIDE_AT + 100 * GLIDE_MS)
+        assert off_by(t, 0.0, 0.0)
+        moved(mut t, win, "\u{1b}[?2026l", GLIDE_AT + 116 * GLIDE_MS)
+        assert off_by(t, 0.0, 0.0) && t.glide_wait_ms(GLIDE_AT + 116 * GLIDE_MS) is .None
+    }
+}
+
+test "text that scrolls under a gliding cursor ends the glide" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+
+        moved(mut t, win, "\u{1b}[10;1H", GLIDE_AT)
+        moved(mut t, win, "\n", GLIDE_AT + 10 * GLIDE_MS)
+        assert off_by(t, 0.0, 0.0) && t.glide_wait_ms(GLIDE_AT + 10 * GLIDE_MS) is .None
+    }
+}
+
+test "the cursor jumps in a pane just shown, focused or resized, and in one without focus" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let shown = test_terminal("b", (10, 40))?
+        defer shown.close()
+        moved(mut shown, win, "\u{1b}[7;15H", GLIDE_AT)
+        assert off_by(shown, 0.0, 0.0)
+
+        let t = caret_terminal(win)?
+        defer t.close()
+        t.set_focus(mut win, false, GLIDE_AT)
+        moved(mut t, win, "\u{1b}[7;15H", GLIDE_AT)
+        moved(mut t, win, "\u{1b}[5;9H", GLIDE_AT)
+        assert off_by(t, 0.0, 0.0)
+        brex.terminal.test_feed_read(mut t, win, "\u{1b}[1;1H")
+        t.set_focus(mut win, true, GLIDE_AT)
+        t.animate(GLIDE_AT, true)
+        assert off_by(t, 0.0, 0.0)
+
+        // Another size of the pane, of its grid, or of its cells.
+        t.place(brex.terminal.Rect { x: 0.0, y: 0.0, width: 300.0, height: 160.0 })
+        moved(mut t, win, "\u{1b}[5;5H", GLIDE_AT)
+        assert off_by(t, 0.0, 0.0)
+        brex.terminal.test_resize(mut t, 30, 8)
+        moved(mut t, win, "\u{1b}[2;2H", GLIDE_AT)
+        assert off_by(t, 0.0, 0.0)
+        t.set_font_size(mut win, 22.0)
+        moved(mut t, win, "\u{1b}[6;9H", GLIDE_AT)
+        assert off_by(t, 0.0, 0.0)
+    }
+}
+
+test "the cursor jumps while the view is scrolled back or on its way" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = glide_terminal()?
+        defer t.close()
+        let scroller = glide_window()
+        defer scroller.close()
+        moved(mut t, win, "\u{1b}[3;5H", GLIDE_AT)
+
+        brex.terminal.test_scroll_back(mut t, 2u64)
+        moved(mut t, win, "\u{1b}[5;9H", GLIDE_AT)
+        assert off_by(t, 0.0, 0.0)
+        brex.terminal.test_scroll_back(mut t, 0u64)
+        moved(mut t, win, "\u{1b}[7;15H", GLIDE_AT)
+        assert off_by(t, 0.0, 0.0)
+
+        glide_feed(mut t, mut scroller, finger_event(0.25), GLIDE_AT)
+        moved(mut t, win, "\u{1b}[2;2H", GLIDE_AT)
+        assert off_by(t, 0.0, 0.0)
+    }
+}
+
+test "a gliding cursor is drawn solid, and blinks again once there" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+
+        assert brex.terminal.test_cursor_blinks(t)
+        moved(mut t, win, "\u{1b}[7;15H", GLIDE_AT)
+        assert !brex.terminal.test_cursor_blinks(t)
+        t.animate(GLIDE_AT + 80 * GLIDE_MS, true)
+        assert brex.terminal.test_cursor_blinks(t)
+    }
+}
+
+test "without animations the cursor jumps" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let t = caret_terminal(win)?
+        defer t.close()
+
+        brex.terminal.test_feed_read(mut t, win, "\u{1b}[7;15H")
+        t.animate(GLIDE_AT)
+        assert off_by(t, 0.0, 0.0) && t.glide_wait_ms(GLIDE_AT) is .None
+    }
+}
+
+test "the cursor jumps while a flick still carries the view" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, ui.WindowHost } {
+        let win = glide_window()
+        defer win.close()
+        let scroller = glide_window()
+        defer scroller.close()
+        let t = glide_terminal()?
+        defer t.close()
+        moved(mut t, win, "\u{1b}[3;5H", GLIDE_AT)
+
+        let lifted = flick(mut t, mut scroller, 0.4, GLIDE_AT)
+        moved(mut t, win, "\u{1b}[5;9H", lifted + 16 * GLIDE_MS)
+        assert t.glide_wait_ms(lifted + 16 * GLIDE_MS) is .Some(_)
+        assert off_by(t, 0.0, 0.0)
     }
 }
