@@ -1,0 +1,93 @@
+/// The programs brex starts to open a path in its default app. It never waits for one: each pass
+/// of the loop asks which ended, and one still running when brex quits stays open.
+namespace brex.viewers
+
+/// What opens a path with the desktop's default app.
+pub const OPENER: str = "xdg-open"
+/// How long after it starts a failure still says that no app opens the path.
+priv const SOON_NS: u64 = 2_000_000_000u64
+/// How often the loop looks while a failure would still be told.
+priv const POLL_MS: u64 = 50
+
+priv linear struct Viewer {
+    child: std.sys.IoChild,
+    path: str,
+    soon_until: u64,
+}
+
+pub linear struct Viewers {
+    priv program: str,
+    priv running: Vec<Viewer>,
+}
+
+/// Opens paths with `program`.
+pub fn Viewers.new(program: str) -> Viewers { Viewers { program: program.clone(), running: Vec.new_linear() } }
+
+/// Starts the program on `path`. False when it can't be run.
+pub fn Viewers.open(mut v: Viewers, path: str, now: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(v.program)
+    std.sys.arg(mut cmd, path)
+    // In a session of its own, so that it stays open when brex quits.
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true,
+    }
+
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    v.running.push_linear(Viewer { child, path: path.clone(), soon_until: now + SOON_NS })
+    true
+}
+
+/// Reaps the programs that ended. Returns the path of one that failed soon after it started.
+pub fn Viewers.reap(mut v: Viewers, now: u64) -> Option<str> needs { std.sys.Process } {
+    let failed: Option<str> = .None
+    let running = std.mem.replace(mut v.running, Vec.new_linear())
+    std.Vec.drain_with(move running, { |move viewer: Viewer| {
+        let Viewer { child, path, soon_until } = move viewer
+        // One that can't be asked about is let go of.
+        let exit = try {
+            std.sys.IoChild.try_wait(mut child)?
+        } catch {
+            std.sys.IoError { .. } => Option.Some(std.sys.Exit.Code { code: 0 }),
+        }
+        let ended = exit ?? {
+            v.running.push_linear(Viewer { child: move child, path: move path, soon_until })
+            return
+        }
+
+        let_go(move child)
+        if now < soon_until && !(ended is .Code { code: 0 }) { failed = .Some(move path) }
+    } })
+    failed
+}
+
+/// How soon the loop looks again, while a failure would still be told.
+pub fn Viewers.wait_ms(v: Viewers, now: u64) -> Option<u64> {
+    for i in 0u64..v.running.len_linear() {
+        if now < v.running[i].soon_until { return .Some(POLL_MS) }
+    }
+    .None
+}
+
+/// Leaves the programs that still run to themselves.
+pub fn Viewers.close(move v: Viewers) needs { std.sys.Process } {
+    let Viewers { program: _, running } = move v
+    std.Vec.drain_with(move running, { |move viewer: Viewer| {
+        let Viewer { child, path: _, soon_until: _ } = move viewer
+        let_go(move child)
+    } })
+}
+
+priv fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        // Only Windows can refuse to let go of a child.
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: kept, error: _ } = move refused
+            std.sys.IoChild.abort(move kept)
+        }
+    }
+}
