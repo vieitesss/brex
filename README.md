@@ -10,6 +10,7 @@
 [![Checks](https://img.shields.io/github/actions/workflow/status/vieitesss/brex/check.yml?branch=main&label=checks&labelColor=0e0e0e)](https://github.com/vieitesss/brex/actions/workflows/check.yml)
 [![Made in Blood](https://img.shields.io/badge/made_in-Blood-dc1f3a?labelColor=0e0e0e)](https://blood-lang.org)
 [![MIT license](https://img.shields.io/github/license/vieitesss/brex?color=dc1f3a&labelColor=0e0e0e)](LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/vieitesss/brex.svg)](https://bloodpkg.org/pkg/vieitesss/brex/)
 
 </div>
 
